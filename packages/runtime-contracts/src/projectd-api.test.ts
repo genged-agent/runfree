@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest";
 
 import {
+  parseLiveSessions,
   PROJECTD_MAX_REQUEST_BYTES,
   PROJECTD_PROTOCOL_VERSION,
   parseHelloReply,
@@ -54,6 +55,29 @@ describe("replies", () => {
     expect(parseHelloReply({ ...good, proxyBuild: "b-1" })).toMatchObject({ proxyBuild: "b-1" });
     for (const bad of [{ ...good, ok: false }, { ...good, protocol: "1" }, { ...good, build: "" }, { ...good, proxyBuild: 3 }, { ...good, sessions: -1 }, { ...good, pid: 1.5 }]) {
       expect(parseHelloReply(bad)).toBeUndefined();
+    }
+  });
+});
+
+describe("parseLiveSessions (plan WP5.1)", () => {
+  const one = { key: "a".repeat(64), sessionId: "rf-20261124-abcdef", agent: "claude", name: "live" };
+  test("accepts exact entries", () => {
+    expect(parseLiveSessions({ ok: true, liveSessions: [one] })).toEqual([one]);
+    expect(parseLiveSessions({ ok: true, liveSessions: [] })).toEqual([]);
+  });
+  test("anything malformed is no list at all, so no caller picks a session from a partial view", () => {
+    for (const reply of [
+      { ok: false, liveSessions: [one] },
+      { ok: true },
+      { ok: true, liveSessions: {} },
+      { ok: true, liveSessions: [{ ...one, key: "A".repeat(64) }] },
+      { ok: true, liveSessions: [{ ...one, sessionId: "x" }] },
+      { ok: true, liveSessions: [{ ...one, agent: "" }] },
+      { ok: true, liveSessions: [{ ...one, name: 7 }] },
+      { ok: true, liveSessions: [one, { ...one }] },
+      { ok: true, liveSessions: [one, null] },
+    ]) {
+      expect(parseLiveSessions(reply), JSON.stringify(reply)).toBeUndefined();
     }
   });
 });

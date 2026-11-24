@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { Duplex } from "node:stream";
 
-import { PROJECTD_PROTOCOL_VERSION } from "@runfree/runtime-contracts/projectd-api";
+import { parseLiveSessions, PROJECTD_PROTOCOL_VERSION } from "@runfree/runtime-contracts/projectd-api";
 import { SESSION_ELIGIBILITY_PATH, sessionFilePath } from "@runfree/runtime-contracts/session-file";
 import { MUX_SERVICES } from "@runfree/runtime-contracts/vm-mux-frames";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
@@ -178,6 +178,32 @@ describe("session ops on projectd.sock", () => {
     expect(f.vms[0]?.killed).toBe(true);
     expect(f.files.has(sessionFilePath(key))).toBe(false);
     expect(f.events.slice(-3)).toEqual(["kill 1", `remove ${sessionFilePath(key)}`, `remove ${SESSION_ELIGIBILITY_PATH}`]);
+  });
+
+  test("status lists live sessions only (key, session id, agent, name), in a shape parseLiveSessions accepts; starting and ended ones are not listed (plan WP5.1)", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const launch = f.hooks.launchAgentVm;
+    f.hooks = { ...f.hooks, launchAgentVm: async (l) => {
+        await gate;
+        return launch(l);
+      } };
+    const d = await start();
+    const c = await connect();
+    const observer = await connect();
+    const adding = c.call(ADD);
+    await until(() => d.sessions === 1, "the session to start");
+    const starting = await observer.call({ op: "status" });
+    expect(starting.liveSessions).toEqual([]);
+    release();
+    const { key } = await adding;
+    const live = await observer.call({ op: "status" });
+    expect(live.liveSessions).toEqual([{ key, sessionId: ADD.sessionId, agent: "codex", name: "run" }]);
+    expect(parseLiveSessions(live as { ok: boolean })).toEqual(live.liveSessions);
+    c.socket.destroy();
+    await until(() => d.sessions === 0, "the session to end");
+    expect((await observer.call({ op: "status" })).liveSessions).toEqual([]);
+    observer.socket.destroy();
   });
 
   test("removeSession only from the owning connection; stop without force refuses while it lives", async () => {

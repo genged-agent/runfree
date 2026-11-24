@@ -56,6 +56,7 @@ import {
   type AddSessionReply,
   type ProjectdError,
   projectdError,
+  type ProjectdLiveSession,
   type RemoveSessionReply,
 } from "@runfree/runtime-contracts/projectd-api";
 import {
@@ -287,6 +288,16 @@ export class SessionTable {
   /** Relayed egress streams over all sessions. */
   get relayed(): number {
     return this.#relay.live;
+  }
+
+  /** Live sessions only (not starting, not ending), for `status` (plan WP5.1 one-live-session rule). */
+  live(): readonly ProjectdLiveSession[] {
+    const out: ProjectdLiveSession[] = [];
+    for (const s of this.#sessions.values()) {
+      if (s.state !== "live") continue;
+      out.push(Object.freeze({ key: s.key, sessionId: s.identity.sessionId, agent: s.agent, name: s.identity.name }));
+    }
+    return Object.freeze(out);
   }
 
   owned(owner: object): number {

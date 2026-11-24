@@ -115,7 +115,17 @@ export type StatusReply = Readonly<{
   sessions: number;
   clients: number;
   proxy: ProxyVmStatus;
+  /** Live sessions (state live, not starting or ending), for the one-live-session rule of `forward` and `vnc` (plan WP5.1). */
+  liveSessions: readonly ProjectdLiveSession[];
 }>;
+/**
+ * One live session as `status` lists it. `key` is what `openStream` names;
+ * every client of `projectd.sock` is the user (0700 folder, VM-PD-1), who
+ * may already exec into any session, so listing it grants nothing new.
+ */
+export type ProjectdLiveSession = Readonly<{ key: string; sessionId: string; agent: string; name: string }>;
+/** The most sessions a `status` reply lists (the slot range, VM-BR-5). */
+export const PROJECTD_MAX_LIVE_SESSIONS = 4096;
 export type StopReply = Readonly<{ ok: true; stopping: true }>;
 
 /**
@@ -197,6 +207,34 @@ export function parseProjectdReply(line: string): Readonly<Record<string, unknow
     return projectdError("bad-request", "projectd sent a refusal without code and message");
   }
   return value as Record<string, unknown> & { ok: boolean };
+}
+
+const LIVE_SESSION_KEY = /^[a-f0-9]{64}$/;
+const LIVE_SESSION_ID = /^rf-[0-9]{8}-[a-z0-9]{6,32}$/;
+const LIVE_SESSION_LABEL = /^[\x21-\x7e]{1,128}$/;
+
+/**
+ * The shape check a CLI applies to a `status` reply's `liveSessions` before
+ * it acts on one; `undefined` for anything malformed, so no caller picks a
+ * session from a partial list.
+ */
+export function parseLiveSessions(reply: Readonly<Record<string, unknown>>): readonly ProjectdLiveSession[] | undefined {
+  if (reply.ok !== true) return undefined;
+  const list = reply.liveSessions;
+  if (!Array.isArray(list) || list.length > PROJECTD_MAX_LIVE_SESSIONS) return undefined;
+  const out: ProjectdLiveSession[] = [];
+  const keys = new Set<string>();
+  for (const item of list) {
+    if (!isPlainObject(item)) return undefined;
+    const { key, sessionId, agent, name } = item;
+    if (typeof key !== "string" || !LIVE_SESSION_KEY.test(key) || keys.has(key)) return undefined;
+    if (typeof sessionId !== "string" || !LIVE_SESSION_ID.test(sessionId)) return undefined;
+    if (typeof agent !== "string" || !LIVE_SESSION_LABEL.test(agent)) return undefined;
+    if (typeof name !== "string" || name.length > 256) return undefined;
+    keys.add(key);
+    out.push(Object.freeze({ key, sessionId, agent, name }));
+  }
+  return Object.freeze(out);
 }
 
 /** The shape check a CLI applies to a `hello` reply before trusting any field. */

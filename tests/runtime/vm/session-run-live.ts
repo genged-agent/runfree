@@ -26,7 +26,7 @@ import type { AgentVmShare } from "../../../packages/cli/src/vm/agent-vm-spec.ts
 import { captureExec, type ExecRequest } from "../../../packages/cli/src/vm/exec-client.ts";
 import { connectProjectd, type ProjectdConnection } from "../../../packages/cli/src/vm/projectd/client.ts";
 import { parseImageConfig, type VmImageConfig } from "../../../packages/cli/src/vm/session-env.ts";
-import { projectdSessionDaemon, runVmSession, type VmSessionDaemon, vmSessionEntry } from "../../../packages/cli/src/vm/session-run.ts";
+import { projectdSessionDaemon, runVmSession, type VmSessionDaemon, type VmSessionRunInput, vmSessionEntry } from "../../../packages/cli/src/vm/session-run.ts";
 import { HostMux } from "../../../packages/cli/src/vm/mux.ts";
 import { proveEmptyNetns } from "../../../packages/cli/src/vm/netns-proof.ts";
 import { ProjectdChildren } from "../../../packages/cli/src/vm/projectd/children.ts";
@@ -219,6 +219,8 @@ export type LiveSessionOptions = Readonly<{
   env?: Readonly<Record<string, string>>;
   image?: VmImageConfig;
   graceMs?: number;
+  /** runVmSession's MCP OAuth callback (WP5.1). */
+  callback?: VmSessionRunInput["callback"];
 }>;
 
 /**
@@ -260,6 +262,7 @@ export async function startLiveSession(o: LiveSessionOptions) {
     signals: signals as never,
     report: (l) => reports.push(l),
     graceMs: o.graceMs ?? 5_000,
+    ...(o.callback === undefined ? {} : { callback: o.callback }),
   });
   result.catch(() => undefined);
   return {

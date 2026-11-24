@@ -10,6 +10,9 @@
 //   openStream exec (a new connection each) ─▶ the VM's rf.ctl exec stream
 //     1. root: mount the share tag, bind each share into place (ro ones ro), unmount the tag
 //     2. root: install the project proxy CA (session-env.ts)
+//     2b. only with `callback`: bind this session's MCP OAuth callback on host
+//         127.0.0.1:P (ingress.ts, its own key only, MCP-6), then write the port
+//         file as uid 1000; closed before the connection on every path out
 //     3. uid 1000: the session entry with today's argv, pty or pipes
 //   entry exits ─▶ close the owning connection ─▶ projectd kills the VM
 //
@@ -51,6 +54,7 @@ import {
   runPipedExec,
 } from "./exec-client.ts";
 import type { ProjectdConnection, ProjectdReply } from "./projectd/client.ts";
+import { callbackPortFileRequest, type IngressListener, projectdIngressOpener, startSessionCallback } from "./ingress.ts";
 import { GUEST_BUSYBOX, GUEST_RF_DIR, guestCaInstall, VM_DEFAULT_PATH, vmSessionExecRequest, type VmImageConfig } from "./session-env.ts";
 
 /** Today's `docker stop` grace for a session container. */
@@ -102,6 +106,8 @@ export type VmSessionDaemon = Readonly<{
   close(): void;
   /** A new connection, turned into an exec stream on the session's VM (openStream, D29). */
   openExec(key: string): Promise<Duplex>;
+  /** A new connection, turned into an ingress stream to the session VM's 127.0.0.1:port (WP5.1). */
+  openIngress(key: string, port: number): Promise<Duplex>;
 }>;
 
 /** The production daemon side: `owner` adds the session; each exec stream gets its own connection. */
@@ -114,7 +120,12 @@ export function projectdSessionDaemon(owner: ProjectdConnection, connect: () => 
       const connection = await connect();
       return connection.openStream({ key, service: "exec" });
     },
+    openIngress: projectdIngressStream(connect),
   });
+}
+
+function projectdIngressStream(connect: () => Promise<ProjectdConnection>): (key: string, port: number) => Promise<Duplex> {
+  return (key, port) => projectdIngressOpener(connect, key)(port);
 }
 
 // ---------------------------------------------------------------- guest setup
@@ -224,6 +235,21 @@ export type VmSessionRunInput = Readonly<{
   report(line: string): void;
   graceMs?: number;
   setupTimeoutMs?: number;
+  /**
+   * The session's MCP OAuth callback (MCP-6, plan WP5.1): a host listener
+   * bound to this session's key only, set up after the CA and before the
+   * entry, closed before the daemon connection on every path out. Given only
+   * when the project has an OAuth-capable MCP server (today's
+   * `sessionMcpCallbackRequired`).
+   */
+  callback?: Readonly<{
+    /** Ordered host ports to try (today's `sessionCallbackPortCandidates`). */
+    candidates: readonly number[];
+    registeredHostPorts?: ReadonlySet<number>;
+    ipv6Free?: (port: number) => Promise<boolean>;
+    /** Told the port once the listener and the port file are in place. */
+    onReady?: (port: number) => void;
+  }>;
 }>;
 
 export type VmSessionOutcome =
@@ -328,6 +354,7 @@ export async function runVmSession(input: VmSessionRunInput): Promise<VmSessionR
   };
 
   let key: string | undefined;
+  let callback: IngressListener | undefined;
   try {
     // 1. addSession: projectd boots the VM and proves it; closing the connection aborts that.
     let reply: ProjectdReply;
@@ -356,6 +383,33 @@ export async function runVmSession(input: VmSessionRunInput): Promise<VmSessionR
     }
     if (stop !== undefined) return stopped(key);
 
+    // 2b. The MCP OAuth callback: this session's key only; the port file before any agent process runs.
+    if (input.callback !== undefined) {
+      const sessionKey = key;
+      try {
+        callback = await startSessionCallback({
+          open: async (port) => {
+            const transport = await daemon.openIngress(sessionKey, port);
+            if (closedByUs || daemonClosed) {
+              transport.destroy();
+              throw new Error("the session is ending");
+            }
+            return transport;
+          },
+          candidates: input.callback.candidates,
+          ...(input.callback.registeredHostPorts === undefined ? {} : { registeredHostPorts: input.callback.registeredHostPorts }),
+          ...(input.callback.ipv6Free === undefined ? {} : { ipv6Free: input.callback.ipv6Free }),
+          writePortFile: (port) => setup(sessionKey, "the MCP OAuth callback port file", callbackPortFileRequest(port)),
+        });
+      } catch (error) {
+        if (stop !== undefined) return stopped(key);
+        if (daemonClosed && !closedByUs) return daemonGone(key);
+        throw new VmSessionRefused(error instanceof Error ? error.message : String(error));
+      }
+      if (stop !== undefined) return stopped(key);
+      input.callback.onReady?.(callback.port);
+    }
+
     // 3. The session entry as uid 1000, with a pty or pipes.
     const transport = await openExec(key);
     const onStarted = (started: ExecChannel): void => {
@@ -378,6 +432,8 @@ export async function runVmSession(input: VmSessionRunInput): Promise<VmSessionR
     if (stop !== undefined) return stopped(key);
     throw error;
   } finally {
+    // MCP-6: the callback route goes before the session (closing the connection ends the VM).
+    void callback?.close();
     closeAll();
     for (const [signal, handler] of handlers) input.signals.off(signal, handler);
     input.cancellation?.signal.removeEventListener("abort", onCancel);

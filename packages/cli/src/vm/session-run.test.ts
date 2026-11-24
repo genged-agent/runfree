@@ -145,6 +145,17 @@ class FakeDaemon implements VmSessionDaemon {
     this.guests.push(new Guest(guestEnd, behaviour));
     return host;
   }
+
+  /** Every ingress open: the key and port it named, and the guest's end. */
+  readonly ingress: { key: string; port: number; end: Duplex }[] = [];
+  async openIngress(key: string, port: number): Promise<Duplex> {
+    this.events.push(`openIngress:${key.slice(0, 4)}:${port}`);
+    if (this.closedBy !== undefined) throw new Error("connection refused");
+    const [host, guestEnd] = duplexPair();
+    this.#ends.push(guestEnd);
+    this.ingress.push({ key, port, end: guestEnd });
+    return host;
+  }
 }
 
 class Sink implements ExecSink {
@@ -164,7 +175,7 @@ function entry(o: { tty?: boolean; headless?: boolean } = {}) {
   return vmSessionEntry(target, TEMPLATE, IMAGE);
 }
 
-function setup(o: { tty?: boolean; headless?: boolean; graceMs?: number; cancellation?: VmSessionRunInput["cancellation"]; stdin?: PassThrough | null } = {}) {
+function setup(o: { tty?: boolean; headless?: boolean; graceMs?: number; cancellation?: VmSessionRunInput["cancellation"]; stdin?: PassThrough | null; callback?: VmSessionRunInput["callback"] } = {}) {
   const daemon = new FakeDaemon();
   const signals = new EventEmitter();
   const stdout = new Sink();
@@ -186,6 +197,7 @@ function setup(o: { tty?: boolean; headless?: boolean; graceMs?: number; cancell
       report: (l) => reports.push(l),
       graceMs: o.graceMs ?? 10_000,
       ...(o.cancellation === undefined ? {} : { cancellation: o.cancellation }),
+      ...(o.callback === undefined ? {} : { callback: o.callback }),
     });
   return { daemon, signals, stdout, stderr, reports, terminal, run };
 }
@@ -446,5 +458,98 @@ describe("ends the CLI does not choose", () => {
     expect(r.exitCode).not.toBe(EXEC_LOST_EXIT_CODE);
     expect(s.reports.join("\n")).toMatch(/lost the agent VM .* the next `runfree` starts a fresh VM/);
     expect(s.daemon.closedBy).toBe("cli");
+  });
+});
+
+// ---------------------------------------------------------------- MCP OAuth callback (WP5.1, MCP-6)
+
+describe("the session's MCP OAuth callback (plan WP5.1, MCP-6)", () => {
+  const net = () => import("node:net");
+  /** A free 127.0.0.1 port, found by binding 0. */
+  async function freePort(): Promise<number> {
+    const { default: n } = await net();
+    return new Promise((resolve) => {
+      const s = n.createServer().listen(0, "127.0.0.1", () => {
+        const port = (s.address() as { port: number }).port;
+        s.close(() => resolve(port));
+      });
+    });
+  }
+  async function connects(port: number): Promise<boolean> {
+    const { default: n } = await net();
+    return new Promise((resolve) => {
+      const c = n.connect(port, "127.0.0.1");
+      c.once("connect", () => {
+        c.destroy();
+        resolve(true);
+      });
+      c.once("error", () => resolve(false));
+    });
+  }
+
+  test("set up after the CA and before the entry: the port file exec names the bound port, runs as uid 1000, and the callback opens ingress on this session's key only", async () => {
+    const port = await freePort();
+    let ready: number | undefined;
+    const s = setup({ callback: { candidates: [port], ipv6Free: async () => true, onReady: (p) => (ready = p) } });
+    s.daemon.behaviours = [exits(0), exits(0), exits(0), () => {}];
+    const running = s.run();
+    await until(() => s.daemon.guests[3]?.start !== undefined);
+    // Order: mount, CA, port file, entry.
+    const portFile = s.daemon.guests[2]?.start;
+    expect(portFile?.argv.slice(-2)).toEqual([String(port), "/tmp/runfree-mcp-oauth-callback-port"]);
+    expect([portFile?.uid, portFile?.gid]).toEqual([1000, 1000]);
+    expect(ready).toBe(port);
+    // A browser's callback request reaches this session's ingress stream, port P → guest P.
+    const { default: n } = await net();
+    const c = n.connect(port, "127.0.0.1");
+    await until(() => s.daemon.ingress.length === 1);
+    expect(s.daemon.ingress.map((i) => [i.key, i.port])).toEqual([[KEY, port]]);
+    c.write("GET /callback?code=x&state=y HTTP/1.1\r\n\r\n");
+    const got: Buffer[] = [];
+    s.daemon.ingress[0]?.end.on("data", (d: Buffer) => got.push(d));
+    await until(() => Buffer.concat(got).toString().includes("state=y"));
+    c.destroy();
+    s.daemon.guests[3]?.exit(0);
+    expect((await running).exitCode).toBe(0);
+    // Reclaim: the route is gone with the session; the host port is free again.
+    expect(await connects(port)).toBe(false);
+  });
+
+  test("no candidate is free (busy, a registered host service, or [::1] taken): refused before the entry, the VM stopped, nothing left listening", async () => {
+    const { default: n } = await net();
+    const busy = await freePort();
+    const holder = n.createServer().listen(busy, "127.0.0.1");
+    await new Promise((r) => holder.once("listening", r));
+    const registered = await freePort();
+    const v6 = await freePort();
+    const s = setup({ callback: { candidates: [busy, registered, v6], registeredHostPorts: new Set([registered]), ipv6Free: async (p) => p !== v6 } });
+    s.daemon.behaviours = [exits(0), exits(0), exits(0), () => {}];
+    await expect(s.run()).rejects.toThrow(VmSessionRefused);
+    holder.close();
+    expect(s.daemon.guests).toHaveLength(2);
+    expect(s.daemon.ingress).toEqual([]);
+    expect(s.daemon.closedBy).toBe("cli");
+    expect(await connects(registered)).toBe(false);
+    expect(await connects(v6)).toBe(false);
+  });
+
+  test("the port file exec fails: refused, the listener closed (its port free again), the entry never runs", async () => {
+    const port = await freePort();
+    const s = setup({ callback: { candidates: [port], ipv6Free: async () => true } });
+    s.daemon.behaviours = [exits(0), exits(0), exits(1, "no /tmp"), () => {}];
+    await expect(s.run()).rejects.toThrow(/MCP OAuth callback for this session could not be set up: .*port file exited 1/);
+    expect(s.daemon.guests).toHaveLength(3);
+    expect(s.daemon.closedBy).toBe("cli");
+    expect(await connects(port)).toBe(false);
+  });
+
+  test("no callback asked: no port file exec and no ingress", async () => {
+    const s = setup();
+    const running = s.run();
+    await until(() => entryRunning(s));
+    s.daemon.guests[2]?.exit(0);
+    await running;
+    expect(s.daemon.events.filter((e) => e.startsWith("openIngress"))).toEqual([]);
+    expect(s.daemon.guests[2]?.start?.argv).not.toContain("/tmp/runfree-mcp-oauth-callback-port");
   });
 });
