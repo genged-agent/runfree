@@ -10,6 +10,7 @@ import childProcess from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { claudeJsonPath } from "../claude-json.ts";
 import { LIFECYCLE_OPERATION_BUDGET_MS, withLifecycleOperationBudget } from "../runtime/lifecycle-operation-budget.ts";
 import { assertSessionDisruptionAuthorized } from "../runtime/session-disruption.ts";
 import { tryAcquireProjectLifecycleLockWithRetry, type ProjectLifecycleLock } from "../runtime/sessions.ts";
@@ -2231,7 +2232,7 @@ function adminProjectInfo(): ProjectInfo {
       ...base.paths,
       ...projectControlPaths(adminStateDir),
       agentEnvPath: adminState.agentEnvPath,
-      claudeConfigPath: childEnv().RUNFREE_CLAUDE_JSON ?? path.join(adminStateDir, "claude.json"),
+      claudeConfigPath: childEnv().RUNFREE_CLAUDE_JSON ?? claudeJsonPath(adminStateDir),
       claudeMcpConfigPath: childEnv().RUNFREE_CLAUDE_MCP_CONFIG_HOST_PATH
         ?? path.join(mountsDir, "claude-mcp.json"),
       claudeDir: childEnv().RUNFREE_CLAUDE_DIR ?? path.join(adminStateDir, "claude"),

@@ -380,6 +380,21 @@ source failed: run the source command yourself and check it prints a token.
 A native Claude or Codex login is a different thing and does not appear here.
 See the login steps in [the README](../README.md#3-run-an-agent).
 
+## Claude forgot its onboarding or trusted folders
+
+Runfree keeps each project's `~/.claude.json` for Claude between sessions. Two
+cases start it fresh:
+
+- Runfree found something other than a plain file in its place (a link, a hard
+  link, a special file, or an oversized file). The launch prints "moved ...
+  aside ... and started a fresh one". The old entry is kept in the project's
+  `claude-json-refused` state folder and is never read again.
+- A session was running while you upgraded from a version that kept the file
+  directly in the project's state folder. The first launch after the upgrade
+  moves the file; changes the older session makes after that are not kept.
+
+In both cases, finish Claude's setup once more in the next session.
+
 ## Dependencies behave oddly inside the container
 
 Dependency directories live in Runfree-owned volumes, not in the host checkout.

@@ -1200,8 +1200,11 @@ These are the only exceptions:
 
 ### FILE-3. Host code treats agent-writable state as hostile input.
 
-- Agent-writable state is Codex config, the Claude session registry, and
-  Codex rollout and session-index files.
+- Agent-writable state is Codex config, the Claude session registry, Codex
+  rollout and session-index files, and Claude's `~/.claude.json`.
+- `~/.claude.json` lives alone in a Runfree-owned folder. Before each launch,
+  Runfree moves aside a link, a hard link, a special file, an oversized file,
+  or any other name in that folder, and starts a fresh empty file in its place.
 - Host code opens only fixed directories, or directories that it derives
   from its own session timestamps. It never lists `sessions/` to find one.
 - Every directory entry counts against an entry budget and a time limit.
@@ -1213,8 +1216,8 @@ These are the only exceptions:
 
 Why: the agent can write any content, names, and links into this state.
 
-Enforced: [codex-rollouts.ts](../packages/cli/src/runtime/codex-rollouts.ts) `scanCodexThreads`, [resume-selection.ts](../packages/cli/src/runtime/resume-selection.ts) `sanitizeAgentText`  
-Tests: [codex-rollouts.test.ts](../packages/cli/src/runtime/codex-rollouts.test.ts), [resume-selection.test.ts](../packages/cli/src/runtime/resume-selection.test.ts)
+Enforced: [codex-rollouts.ts](../packages/cli/src/runtime/codex-rollouts.ts) `scanCodexThreads`, [resume-selection.ts](../packages/cli/src/runtime/resume-selection.ts) `sanitizeAgentText`, [claude-json.ts](../packages/cli/src/claude-json.ts) `ensureClaudeJson`, `updateClaudeJson`  
+Tests: [codex-rollouts.test.ts](../packages/cli/src/runtime/codex-rollouts.test.ts), [resume-selection.test.ts](../packages/cli/src/runtime/resume-selection.test.ts), [claude-json.test.ts](../packages/cli/src/claude-json.test.ts)
 
 ### FILE-4. Runfree reads terminal identifiers only from the host launcher's own environment.
 
