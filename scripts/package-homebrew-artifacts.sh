@@ -77,16 +77,46 @@ done
 shopt -u nullglob
 rm -f "${out_dir}/runfree-${version}.sha256"
 
+# A target with VM parts needs the folder `make vm-parts` built (D22). Check
+# it before anything is built, so a missing or drifted folder costs nothing.
+for target in "${targets[@]}"; do
+  if "${script_dir}/stage-release-archive.sh" has-vm-parts "${target}"; then
+    [ -n "${RUNFREE_VM_PARTS_DIR:-}" ] || {
+      printf '%s ships VM parts: set RUNFREE_VM_PARTS_DIR to the folder `make vm-parts` built\n' "${target}" >&2
+      exit 1
+    }
+    "${script_dir}/stage-release-archive.sh" check-vm-parts "${RUNFREE_VM_PARTS_DIR}"
+  fi
+done
+
 pnpm --dir "${repo_root}" build:runtime
 pnpm --dir "${repo_root}" generate:assets
 
+# Each binary compiles in the parts manifest of its own target (VM-AST-3).
+# The generated module is put back afterwards, so packaging leaves the tree
+# as it found it.
+manifest_module="${repo_root}/packages/cli/src/vm/parts-manifest.generated.ts"
+manifest_backup="$(mktemp)"
+cp "${manifest_module}" "${manifest_backup}"
+restore_manifest_module() {
+  cp "${manifest_backup}" "${manifest_module}"
+  rm -f "${manifest_backup}"
+}
+trap restore_manifest_module EXIT
+
 for target in "${targets[@]}"; do
   build_dir="${out_dir}/build/${target}"
-  binary="${build_dir}/runfree"
+  binary="${build_dir}/$("${script_dir}/stage-release-archive.sh" binary-member)"
   archive="${out_dir}/runfree-${version}-${target}.tar.gz"
 
   rm -rf "${build_dir}"
-  mkdir -p "${build_dir}"
+  mkdir -p "$(dirname "${binary}")"
+
+  if "${script_dir}/stage-release-archive.sh" has-vm-parts "${target}"; then
+    pnpm --dir "${repo_root}" exec tsx scripts/vm-parts-manifest.ts module "${RUNFREE_VM_PARTS_DIR}" "${version}"
+  else
+    pnpm --dir "${repo_root}" exec tsx scripts/vm-parts-manifest.ts module-empty
+  fi
 
   bun_cwd="$(mktemp -d)"
   if ! (
@@ -102,13 +132,8 @@ for target in "${targets[@]}"; do
   fi
   rm -rf "${bun_cwd}"
 
-  "${script_dir}/stage-release-archive.sh" stage "${build_dir}"
-  archive_members=()
-  while IFS= read -r member; do
-    [ -n "${member}" ] || continue
-    archive_members+=("${member}")
-  done < <("${script_dir}/stage-release-archive.sh" members)
-  tar -C "${build_dir}" -czf "${archive}" "${archive_members[@]}"
+  "${script_dir}/stage-release-archive.sh" stage "${build_dir}" "${target}" "${version}"
+  "${script_dir}/stage-release-archive.sh" pack "${build_dir}" "${target}" "${version}" "${archive}"
   printf 'built %s\n' "${target}"
 done
 

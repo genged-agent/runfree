@@ -1066,13 +1066,14 @@ function writeRuntimeInputLock(runtimeRoot: string): void {
       },
     },
   }, null, 2)}\n`);
-  fs.writeFileSync(path.join(runtimeRoot, "proxy", "package-lock.json"), "{\"lockfileVersion\":3}\n");
+  fs.writeFileSync(path.join(runtimeRoot, "proxy", "bun.lock"), "{\"lockfileVersion\":2}\n");
   fs.writeFileSync(path.join(runtimeRoot, "runtime-inputs.lock.json"), `${JSON.stringify({
     schemaVersion: 1,
     images: {
       agentBase: { ref: "ubuntu:26.04@sha256:f3d28607ddd78734bb7f71f117f3c6706c666b8b76cbff7c9ff6e5718d46ff64" },
       uv: { ref: "ghcr.io/astral-sh/uv:0.5.27@sha256:5adf09a5a526f380237408032a9308000d14d5947eafa687ad6c6a2476787b4f" },
       proxyBase: { ref: "ubuntu:26.04@sha256:f3d28607ddd78734bb7f71f117f3c6706c666b8b76cbff7c9ff6e5718d46ff64" },
+      bun: { ref: `oven/bun:1.4.4-slim@sha256:${"b".repeat(64)}` },
     },
     apt: {
       family: "ubuntu",
@@ -1124,7 +1125,7 @@ function writeRuntimeInputLock(runtimeRoot: string): void {
     },
     npm: {
       agentToolsPackageLock: "agent/agent-tools/package-lock.json",
-      proxyPackageLock: "proxy/package-lock.json",
+      proxyBunLock: "proxy/bun.lock",
       pnpmVersion: "10.28.0",
     },
   }, null, 2)}\n`);

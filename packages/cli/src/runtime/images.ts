@@ -1,3 +1,4 @@
+import childProcess from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -53,7 +54,7 @@ import {
   readApprovedNarrowImageBuild,
 } from "../control/image-approval.ts";
 import { RUNFREE_RUNTIME_COMPONENTS, RUNFREE_VERSION } from "../embedded-assets.generated.ts";
-import { die } from "../errors.ts";
+import { CliError, die } from "../errors.ts";
 import { runtimeInputBuildArgFlags } from "../runtime-inputs.ts";
 import { flushWarnings, runfreeLog, warn } from "../warnings.ts";
 import {
@@ -84,7 +85,8 @@ import {
 } from "./session-template-artifact.ts";
 import type { RuntimeContext, RuntimeIO } from "./types.ts";
 import { dockerClientEnvOptions, type RuntimeDocker } from "./docker.ts";
-import { createDockerClient } from "./docker-client.ts";
+import { createDockerClient, type DockerIo, dockerExportCommand } from "./docker-client.ts";
+import type { ConverterDocker, ConverterContainer, ImageExport } from "../vm/image-convert.ts";
 import { inspectReusableManagedImage, reusableManagedImage } from "./image-identity.ts";
 import {
   accountSessionAgentImageReferences,
@@ -1222,5 +1224,101 @@ export function projectAgentImageMissing(context: RuntimeContext, docker: Runtim
     inputDigest: selected.digest,
     projectId: projectHash(context.projectRoot),
     roles: [AGENT_PROJECT_IMAGE_ROLE],
+  });
+}
+
+// ---------------------------------------------------------------- VM image converter
+
+/** On every container the VM image converter creates (VM runtime spec VM-IC-2, plan WP2.2). */
+export const IMAGE_CONVERTER_LABEL = "runfree.image-converter";
+/** The converting process, `<pid>:<start time>`, so a later run can tell a leftover from a live run's container. */
+export const IMAGE_CONVERTER_OWNER_LABEL = "runfree.image-converter.owner";
+const CONTAINER_ID = /^[0-9a-f]{64}$/;
+
+function converterOutput(r: Readonly<{ status: number; stdout: string; stderr: string }>, what: string): string {
+  if (r.status !== 0) throw new CliError(`docker ${what} failed (exit ${r.status}): ${r.stderr.trim().slice(0, 500)}`);
+  return r.stdout.trim();
+}
+
+/**
+ * The Docker side of the VM image converter (D6, D23): inspect the image by
+ * ID, create (never start) a container from it, stream its export, remove it,
+ * and list leftovers. Image building is this module's job, so the converter
+ * reaches Docker here (backend import boundary, review S5). `base` is read
+ * per call: the Docker client env follows the process env.
+ */
+export function imageConverterDocker(
+  io: DockerIo,
+  base: () => childProcess.SpawnSyncOptions,
+  spawn: typeof childProcess.spawn = childProcess.spawn,
+): ConverterDocker {
+  const client = () => createDockerClient(io, base());
+  return Object.freeze({
+    inspectImage(imageId: string) {
+      // One line: `<id> <size> <Config as JSON>` (the JSON holds no newline).
+      const out = converterOutput(client().inspect([imageId], { type: "image", format: "{{.Id}} {{.Size}} {{json .Config}}" }), "image inspect");
+      const m = /^(\S+) (\S+) (.*)$/s.exec(out);
+      let config: unknown;
+      try {
+        config = JSON.parse(m?.[3] ?? "");
+      } catch {
+        throw new CliError(`docker image inspect gave no config JSON for ${imageId}`);
+      }
+      return { id: m?.[1] ?? "", size: Number(m?.[2]), config };
+    },
+    createContainer(imageId: string, owner: string) {
+      // Never started: the entrypoint only has to make `create` accept an image without a command.
+      return converterOutput(client().createContainer([
+        ["--network", "none"],
+        ["--label", `${IMAGE_CONVERTER_LABEL}=1`],
+        ["--label", `${IMAGE_CONVERTER_OWNER_LABEL}=${owner}`],
+        ["--entrypoint", "/runfree-export-only"],
+      ], imageId), "container create");
+    },
+    containerImage(containerId: string) {
+      return converterOutput(client().inspect([containerId], { type: "container", format: "{{.Image}}" }), "container inspect");
+    },
+    exportContainer(containerId: string): ImageExport {
+      const { command, args } = dockerExportCommand(containerId);
+      const child = spawn(command, [...args], { stdio: ["ignore", "pipe", "pipe"], env: base().env });
+      let stderr = "";
+      child.stderr?.on("data", (chunk: Buffer) => {
+        if (stderr.length < 2048) stderr += chunk.toString("utf8");
+      });
+      const stream = child.stdout;
+      if (stream === null) throw new CliError("docker container export has no output stream");
+      const done = new Promise<void>((resolve, reject) => {
+        child.once("error", reject);
+        child.once("close", (code, signal) => {
+          if (code === 0) resolve();
+          else reject(new CliError(`docker export exited ${code ?? signal}: ${stderr.trim().slice(0, 500)}`));
+        });
+      });
+      // Unobserved when the conversion already failed for another reason.
+      done.catch(() => undefined);
+      const destroy = stream.destroy.bind(stream);
+      stream.destroy = (error?: Error) => {
+        child.kill("SIGKILL");
+        return destroy(error);
+      };
+      return { stream, done };
+    },
+    removeContainer(containerId: string) {
+      converterOutput(client().removeContainers([containerId], { force: true }), "container rm");
+    },
+    listConverterContainers(): ConverterContainer[] {
+      const out = converterOutput(client().listContainers({
+        all: true,
+        noTrunc: true,
+        filters: [`label=${IMAGE_CONVERTER_LABEL}`],
+        format: `{{.ID}} {{.Label "${IMAGE_CONVERTER_OWNER_LABEL}"}}`,
+      }), "ps");
+      const found: ConverterContainer[] = [];
+      for (const line of out.split("\n")) {
+        const [id = "", owner = ""] = line.trim().split(" ");
+        if (CONTAINER_ID.test(id)) found.push({ id, owner });
+      }
+      return found;
+    },
   });
 }

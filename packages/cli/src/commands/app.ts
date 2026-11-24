@@ -8,7 +8,8 @@ import type { ArgumentsCamelCase, Argv } from "yargs";
 
 import { resolveDefaultAgentName } from "../config.ts";
 import { CliError } from "../errors.ts";
-import { nodeRuntimeIO, runAgentCommand } from "../runtime.ts";
+import { nodeRuntimeIO, type runAgentCommand } from "../runtime.ts";
+import { runtimeBackend } from "../runtime/backend.ts";
 import { withControlPlaneRebindRefusal } from "../runtime/control-plane-rebind-refusal.ts";
 import { runtimeDryRun } from "../runtime/front.ts";
 import { HEADLESS_RUN_EXIT } from "../runtime/headless-run.ts";
@@ -149,7 +150,8 @@ export async function runAgentCommandWithControlPlaneRebindRefusal(
   io: Parameters<typeof runAgentCommand>[1],
   agent: string | undefined,
   options: Parameters<typeof runAgentCommand>[3],
-  run: typeof runAgentCommand = runAgentCommand,
+  run: typeof runAgentCommand = (runContext, runIO, runAgent, runOptions) =>
+    runtimeBackend().startSession({ mode: "interactive", context: runContext, io: runIO, agent: runAgent, options: runOptions }),
 ): Promise<number> {
   const agentName = agent === undefined || agent === "" || agent === "default"
     ? resolveDefaultAgentName(context.project.config)

@@ -128,8 +128,8 @@ function writeRuntimeAssets(runtimeRoot: string): void {
     path.join(runtimeRoot, "agent", "agent-tools", "package-lock.json"),
   );
   fs.copyFileSync(
-    path.join(sourceRoot, "packages", "proxy", "package-lock.json"),
-    path.join(runtimeRoot, "proxy", "package-lock.json"),
+    path.join(sourceRoot, "packages", "proxy", "bun.lock"),
+    path.join(runtimeRoot, "proxy", "bun.lock"),
   );
 }
 

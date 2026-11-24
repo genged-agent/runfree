@@ -432,6 +432,11 @@ socket.on("error", (error) => finish("error", error.code || error.message));
 
 type ExchangeOutcome = Readonly<{ outcome: "echoed" | "closed-with-data" | "closed-without-data" | "error" | "timeout"; data: string; detail: string | null }>;
 
+/** A refusal: closed, or reset by the peer, with no byte received. */
+function refusedWithoutData(o: ExchangeOutcome): boolean {
+  return o.data === "" && (o.outcome === "closed-without-data" || (o.outcome === "error" && o.detail === "ECONNRESET"));
+}
+
 function sessionExchange(sessionId: string, host: string, port: number, text: string, timeoutMs = 8000): ExchangeOutcome {
   const result = docker(["exec", sessionId, "env", ...PROXY_ENV_UNSET, "node", "-e", EXCHANGE_PROGRAM, host, String(port), text, String(timeoutMs)]);
   const line = result.stdout.trim().split("\n").at(-1) ?? "";
@@ -1608,7 +1613,7 @@ describe("approved host services", () => {
       }
 
       const afterRemove = sessionExchange(sessionId, "127.0.0.1", port, nonce("removed"));
-      expect(afterRemove.outcome, `the relay still reached a removed service: ${JSON.stringify(afterRemove)}`).toBe("closed-without-data");
+      expect(refusedWithoutData(afterRemove), `the relay still reached a removed service: ${JSON.stringify(afterRemove)}`).toBe(true);
     } finally {
       client.stop();
     }
@@ -1892,7 +1897,8 @@ describe("approved host services", () => {
       expect(response.startsWith("HTTP/1.1 403"), `a changed gateway did not refuse: ${describeOutput(response)}`).toBe(true);
       expect(response, "the refusal does not name the changed gateway").toContain("gateway address changed");
       const viaRelay = sessionExchange(before.session.containerId, "127.0.0.1", port, nonce("refused"));
-      expect(viaRelay.outcome, `the relay reached the service past a changed gateway: ${JSON.stringify(viaRelay)}`).toBe("closed-without-data");
+      // The relay refuses by closing; with the request still unread the kernel may send a reset. Either way: no data.
+      expect(refusedWithoutData(viaRelay), `the relay reached the service past a changed gateway: ${JSON.stringify(viaRelay)}`).toBe(true);
     } finally {
       client.stop();
     }

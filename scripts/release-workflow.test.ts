@@ -152,6 +152,28 @@ describe("release workflow", () => {
     expect(uploadIndex).toBeGreaterThan(acceptIndex);
   });
 
+  test("builds the VM parts twice and compares them before linux-x64 packaging (D22)", () => {
+    const build = releaseJobs.build;
+    const partsIndex = build.indexOf("make vm-parts-reproducible");
+    const packageIndex = build.indexOf("run: scripts/package-homebrew-artifacts.sh");
+    expect(partsIndex).toBeGreaterThan(0);
+    expect(build.lastIndexOf("if: matrix.target == 'linux-x64'", partsIndex)).toBeGreaterThan(build.lastIndexOf("- name:", partsIndex));
+    expect(packageIndex).toBeGreaterThan(partsIndex);
+    expect(build.slice(build.lastIndexOf("- name:", packageIndex), packageIndex)).toContain(
+      "RUNFREE_VM_PARTS_DIR: ${{ github.workspace }}/dist/vm-parts/libexec/runfree/${{ needs.resolve.outputs.version }}",
+    );
+  });
+
+  test("until the cutover the VM parts are checked, then discarded; the release never flips the layout switch (D33)", () => {
+    const build = releaseJobs.build;
+    const step = build.slice(build.indexOf("make vm-parts-reproducible"));
+    expect(step.slice(0, step.indexOf("- name:"))).toMatch(
+      /make vm-parts-reproducible\n\s+if ! scripts\/stage-release-archive\.sh has-vm-parts linux-x64; then\n\s+make vm-parts-clean\n\s+fi/,
+    );
+    expect(releaseWorkflow).not.toContain("RUNFREE_VM_RELEASE_LAYOUT");
+    expect(fs.readFileSync(path.join(repoRoot, "scripts/stage-release-archive.sh"), "utf8")).toMatch(/^vm_release_layout="\$\{RUNFREE_VM_RELEASE_LAYOUT:-0\}"$/m);
+  });
+
   test("signs the candidate ad-hoc, with no Apple credentials anywhere in the release", () => {
     expect(shellBodies(releaseWorkflow).filter((body) => body.includes("sign-adhoc-macos-target.sh"))).toHaveLength(1);
     // An ad-hoc binary has no publisher identity and no notarization ticket, so

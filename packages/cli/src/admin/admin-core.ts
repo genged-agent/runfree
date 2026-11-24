@@ -113,6 +113,7 @@ import {
   runtimeContainerInspectFormat,
 } from "../runtime/docker.ts";
 import { createDockerClient, type DockerClient } from "../runtime/docker-client.ts";
+import { runtimeBackend } from "../runtime/backend.ts";
 import {
   LOCK_PIDLESS_GRACE_MS,
   lockAgeMs,
@@ -364,7 +365,13 @@ type TokenDueDecision =
   | { due: true; key?: string; reason: string; sourceFingerprint?: string }
   | { due: false; key: string; nextDueAt?: number; reason: string; sourceFingerprint: string };
 
-const defaultAdminState = createAdminState();
+// Built on first use, not at import: a hidden subcommand that never touches
+// admin (the VM dialer, under an empty env with no home folder) must load.
+let defaultAdminStateValue: AdminState | undefined;
+function defaultAdminState(): AdminState {
+  defaultAdminStateValue ??= createAdminState();
+  return defaultAdminStateValue;
+}
 // Blocking sleep for the synchronous admin flows (lock waits, readiness and
 // convergence polls). One shared buffer; the value never changes, so wait
 // always times out after ms.
@@ -385,7 +392,7 @@ const PROXY_RUNTIME_USER = "1001:1001";
 const SERVICE_AGENT_ENV_NAMES = new Set(serviceAgentEnvNames(SERVICES));
 
 export function currentAdminState(): AdminState {
-  return adminStateStorage.getStore() ?? defaultAdminState;
+  return adminStateStorage.getStore() ?? defaultAdminState();
 }
 
 export function projectRoot(): string {
@@ -2541,7 +2548,7 @@ function assertDockerClientNotSignaled(result: CaptureResult, write?: Readonly<{
   if (write && (result.timedOut || result.signal)) throw new ProxyTokenWriteOutcomeUnknown(write.tokenName, result.timedOut ? "its time bound" : result.signal as string);
 }
 
-function writeProxyRuntimeToken(proxyId: string, name: string, value: string): void {
+export function writeProxyRuntimeToken(proxyId: string, name: string, value: string): void {
   assertTokenFilename(name);
   const command = proxyTokenWriteScript(`${CONTAINER_SECRET_DIR}/${name}`, Buffer.byteLength(value, "utf8"));
   // The token reaches the process only through `input` (stdin), never argv
@@ -2583,7 +2590,7 @@ function tokenConfigNamesForCleanup(): string[] {
 function cleanupProxyRuntimeTokens(proxyId: string, tokenNames: Iterable<string>): boolean {
   let changed = false;
   for (const tokenName of Array.from(new Set(tokenNames)).sort((left, right) => left.localeCompare(right))) {
-    removeProxyRuntimeToken(proxyId, tokenName);
+    runtimeBackend().removeToken(proxyId, tokenName);
     changed = true;
   }
   return changed;
@@ -3726,7 +3733,7 @@ function syncTokensUnderLock(
       assertActive();
       if (runtime.id) {
         try {
-          removeProxyRuntimeToken(runtime.id, tokenName);
+          runtimeBackend().removeToken(runtime.id, tokenName);
           changed = true;
           heldTokens?.delete(tokenName);
         } catch (removalError) {
@@ -3833,7 +3840,7 @@ function syncTokensUnderLock(
       // Intentional local state change (source removed): immediate delete and
       // receipt retraction, never receipt-gated.
       if (runtime.id) {
-        removeProxyRuntimeToken(runtime.id, tokenName);
+        runtimeBackend().removeToken(runtime.id, tokenName);
         changed = true;
         heldTokens?.delete(tokenName);
       }
@@ -3932,7 +3939,7 @@ function syncTokensUnderLock(
       if (runtime.id) {
         adminVerbose(options, `${tokenName}: writing token value to proxy-only tmpfs`);
         try {
-          writeProxyRuntimeToken(runtime.id, tokenName, value);
+          runtimeBackend().setToken(runtime.id, tokenName, value);
         } catch (error) {
           // A write whose client failed after the watch stopped has an
           // unknown outcome: never compensated, never recorded.
@@ -4051,7 +4058,7 @@ function syncTokensUnderLock(
       fence();
       if (runtime.id) {
         try {
-          removeProxyRuntimeToken(runtime.id, tokenName);
+          runtimeBackend().removeToken(runtime.id, tokenName);
           changed = true;
           heldTokens?.delete(tokenName);
         } catch (removalError) {
@@ -4078,7 +4085,7 @@ function syncTokensUnderLock(
     if (runtime.id) {
       assertActive();
       try {
-        removeProxyRuntimeToken(runtime.id, tokenName);
+        runtimeBackend().removeToken(runtime.id, tokenName);
         changed = true;
         heldTokens?.delete(tokenName);
       } catch (error) {

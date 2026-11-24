@@ -30,8 +30,8 @@ export type DockerLiteralAllowlistEntry = Readonly<{
 
 export const DOCKER_LITERAL_ALLOWLIST: Readonly<Record<string, DockerLiteralAllowlistEntry>> = {
   "packages/cli/src/runtime/docker-client.ts": {
-    reason: "owner: builds every non-session docker argv, sync and async",
-    count: 4,
+    reason: "owner: builds every non-session docker argv, sync and async, and the streamed export command",
+    count: 5,
   },
 
   // sealed-session: every "docker" literal is either the SessionDockerCommand
@@ -81,6 +81,12 @@ export const DOCKER_LITERAL_ALLOWLIST: Readonly<Record<string, DockerLiteralAllo
   },
   "packages/cli/src/runtime/session-admission-docker-gateway.ts": {
     reason: "classifier: types the gateway's accepted executable, compares `command !== \"docker\"` to pass through non-Docker calls (sync and async), and labels histogram categories; builds no argv itself",
+    count: 5,
+  },
+
+  // classifier: the backend seam names its backends; builds no argv.
+  "packages/cli/src/runtime/backend.ts": {
+    reason: "classifier: `RuntimeBackendName = \"docker\" | \"vm\"`, its list, and the RUNFREE_BACKEND parse compare and return the backend name; builds no argv",
     count: 5,
   },
 

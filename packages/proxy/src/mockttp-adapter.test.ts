@@ -26,6 +26,18 @@ describe("mockttp adapter boot contract", () => {
     expect(offenders).toEqual([]);
   });
 
+  // mockttp turns `ignoreHostHttpsErrors` into an OpenSSL `@SECLEVEL=0`
+  // cipher string, which Bun's BoringSSL rejects: every upstream TLS dial
+  // would then fail on the compiled proxy. It would also drop upstream
+  // certificate checks. No proxy source may name it.
+  test("no proxy source sets ignoreHostHttpsErrors", () => {
+    const sourceDir = path.resolve("packages/proxy/src");
+    const offenders = fs.readdirSync(sourceDir, { recursive: true, encoding: "utf8" })
+      .filter((name) => name.endsWith(".ts") && !name.endsWith("mockttp-adapter.test.ts"))
+      .filter((name) => fs.readFileSync(path.join(sourceDir, name), "utf8").includes("ignoreHostHttpsErrors"));
+    expect(offenders).toEqual([]);
+  });
+
   test("passes against the pinned dependency's live TLS and request behavior", async () => {
     await expect(runMockttpAdapterSelfTest(ca)).resolves.toBeUndefined();
   });

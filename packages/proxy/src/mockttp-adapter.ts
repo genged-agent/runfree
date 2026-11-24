@@ -1,14 +1,22 @@
-import { createRequire } from "node:module";
 import net from "node:net";
 import tls from "node:tls";
 import * as mockttp from "mockttp";
+// Default imports of the CommonJS modules bind the same exports objects that
+// mockttp's own `require` calls return, so the bundle keeps one mockttp
+// instance. A runtime `createRequire` would not survive `bun build --compile`:
+// the compiled proxy binary carries no `node_modules` to resolve from.
+import requestUtilsModule from "mockttp/dist/util/request-utils";
+import socketExtensionsModule from "mockttp/dist/util/socket-extensions";
+import socketMetadataModule from "mockttp/dist/util/socket-metadata";
+import webSocketStepImplsModule from "mockttp/dist/rules/websockets/websocket-step-impls";
 import { getCA } from "mockttp/dist/util/certificates";
+import tlsClientHelloModule from "read-tls-client-hello";
 
 import { AdmissionRegistry, type AdmissionRecord, type AdmissionObservation } from "./admission.js";
 import type { ProxyRequest } from "./policy.js";
+import type { ProxyUpstream } from "./proxy-upstream.js";
 
-const require = createRequire(import.meta.url);
-const tlsClientHello = require("read-tls-client-hello") as typeof import("read-tls-client-hello");
+const tlsClientHello = tlsClientHelloModule as unknown as typeof import("read-tls-client-hello");
 const trustedAdmissionSerial = Symbol("runfree.trusted-admission-serial");
 
 type TrustedSocketMetadata = Record<PropertyKey, unknown> & {
@@ -59,16 +67,13 @@ function loadMockttpInternals(): {
   socketExtensions: SocketExtensionsModule;
   webSocketSteps: WebSocketStepImplsModule;
 } {
-  try {
-    return {
-      metadata: require("mockttp/dist/util/socket-metadata") as SocketMetadataModule,
-      requestUtils: require("mockttp/dist/util/request-utils") as RequestUtilsModule,
-      socketExtensions: require("mockttp/dist/util/socket-extensions") as SocketExtensionsModule,
-      webSocketSteps: require("mockttp/dist/rules/websockets/websocket-step-impls") as WebSocketStepImplsModule,
-    };
-  } catch (error) {
-    throw new MockttpAdapterContractError(`cannot load pinned mockttp adapter internals: ${String(error)}`);
-  }
+  // Typed loosely here; `installSecurityPatches` checks each shape at startup.
+  return {
+    metadata: socketMetadataModule as unknown as SocketMetadataModule,
+    requestUtils: requestUtilsModule as unknown as RequestUtilsModule,
+    socketExtensions: socketExtensionsModule as unknown as SocketExtensionsModule,
+    webSocketSteps: webSocketStepImplsModule as unknown as WebSocketStepImplsModule,
+  };
 }
 
 function serialFromOngoingRequest(request: unknown): number | undefined {
@@ -384,6 +389,15 @@ export type MockttpAdapter = {
   revalidateAdmission(admission: AdmissionRecord, request: ProxyRequest): AdmissionRecord | undefined;
 };
 
+/**
+ * The pass-through options the upstream seam adds (spec VM-PX-2): mockttp's
+ * `proxyConfig` when an upstream proxy is set, and nothing at all otherwise,
+ * so the Docker runtime calls mockttp exactly as before.
+ */
+export function upstreamPassThroughOptions(upstream: ProxyUpstream | undefined): { proxyConfig?: { proxyUrl: string } } {
+  return upstream === undefined ? {} : { proxyConfig: { proxyUrl: upstream.proxyUrl } };
+}
+
 function requestSerial(request: ProxyRequest): number | undefined {
   const serial = (request as RawRequest)[trustedAdmissionSerial];
   return typeof serial === "number" ? serial : undefined;
@@ -397,9 +411,12 @@ export async function createMockttpAdapter(options: {
   onMissingWebSocket: (request: ProxyRequest) => void;
   onProxyAuthRefused: () => void;
   onSniObservation: (observation: AdmissionObservation) => void;
+  // The proxy VM's dialer (proxy-upstream.ts). Absent in the Docker runtime.
+  upstream?: ProxyUpstream;
 }): Promise<MockttpAdapter> {
   installSecurityPatches();
   const raw = mockttp.getLocal({ https: { cert: options.cert, key: options.key } });
+  const upstreamOptions = upstreamPassThroughOptions(options.upstream);
   let registeredPort: number | undefined;
 
   const resolveAdmission = (request: ProxyRequest): AdmissionRecord | undefined => {
@@ -427,6 +444,7 @@ export async function createMockttpAdapter(options: {
             return await ruleOptions.beforeRequest?.(admission, request);
           },
           ...(ruleOptions.beforeResponse ? { beforeResponse: ruleOptions.beforeResponse } : {}),
+          ...upstreamOptions,
         } as never);
       },
     };
@@ -447,7 +465,9 @@ export async function createMockttpAdapter(options: {
         return wrapped;
       },
       async thenPassThrough() {
-        return await builder.thenPassThrough();
+        return options.upstream === undefined
+          ? await builder.thenPassThrough()
+          : await builder.thenPassThrough(upstreamOptions);
       },
       async thenRejectConnection(statusCode, statusMessage, headers, body) {
         return await builder.thenRejectConnection(statusCode, statusMessage, headers, body);

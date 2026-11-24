@@ -19,7 +19,8 @@ import {
   CLI_BUNDLE_PATH,
   CREDENTIAL_WATCH_HARNESS_BUNDLE_PATH,
   CREDENTIAL_WATCH_HARNESS_ENTRY_SOURCE,
-  PROXY_SERVER_BUNDLE_PATH,
+  PROXY_TEST_BINARY_PATH,
+  PROXY_TEST_ENTRY_SOURCE,
   repoRoot,
   SESSION_ADMISSION_CRASH_BUNDLE_PATH,
   SESSION_ADMISSION_CRASH_ENTRY_SOURCE,
@@ -30,45 +31,23 @@ import {
 // The bundle entry is the real CLI module, not the `src/cli.ts` delegate,
 // mirroring `scripts/build-bin.ts`.
 const CLI_BUNDLE_ENTRY = path.join(repoRoot, "packages", "cli", "src", "cli.ts");
-const PROXY_SERVER_BUNDLE_ENTRY = path.join(repoRoot, "packages", "proxy", "src", "server.ts");
 
-export type BundleSpec = Readonly<{ entry: string; outfile: string; external: readonly string[] }>;
+// `compile`: a standalone `bun build --compile` executable instead of a
+// bundle for Node.
+export type BundleSpec = Readonly<{ entry: string; outfile: string; external: readonly string[]; compile?: true }>;
 
 // Fully bundled, mirroring the shipped binary. Workspace package exports
 // point at TypeScript sources, so the CLI's dependencies cannot be
 // externalized anyway.
 const CLI_BUNDLE: BundleSpec = { entry: CLI_BUNDLE_ENTRY, outfile: CLI_BUNDLE_PATH, external: [] };
 
-/**
- * A package's third-party dependencies, as `bun build --external` patterns.
- *
- * Workspace dependencies are left out, so they are bundled: their exports
- * point at TypeScript sources that plain Node cannot load (NodeNext `.js`
- * specifiers name files that exist only as `.ts`).
- */
-function thirdPartyExternals(packageDir: string): readonly string[] {
-  const manifest = JSON.parse(fs.readFileSync(path.join(packageDir, "package.json"), "utf8")) as {
-    dependencies?: Record<string, string>;
-  };
-  return Object.entries(manifest.dependencies ?? {})
-    .filter(([, version]) => !version.startsWith("workspace:"))
-    .flatMap(([name]) => [name, `${name}/*`]);
-}
-
 /** What the ordinary (non-Docker) suite spawns. */
 export const UNIT_BUNDLES: readonly BundleSpec[] = [
   CLI_BUNDLE,
-  // Third-party dependencies stay external: `mockttp-adapter.ts` pins mockttp
-  // internals through `createRequire`, and a bundled second mockttp instance
-  // would not share the trusted-socket metadata of the one loaded from disk
-  // (the server startup self-test catches exactly that). External resolution
-  // from the bundle's location reaches `packages/proxy/node_modules`, matching
-  // how the tsx-run server resolved the same modules.
-  {
-    entry: PROXY_SERVER_BUNDLE_ENTRY,
-    outfile: PROXY_SERVER_BUNDLE_PATH,
-    external: thirdPartyExternals(path.join(repoRoot, "packages", "proxy")),
-  },
+  // The proxy under test: the compiled Bun build (spec VM-T-7). Everything is
+  // bundled, mockttp included, as in the shipped binary: the adapter binds
+  // mockttp's internals through static imports, so there is one instance.
+  { entry: PROXY_TEST_ENTRY_SOURCE, outfile: PROXY_TEST_BINARY_PATH, external: [], compile: true },
   // Each credential watcher cancellation case boots it twice (session parent
   // and watcher); through tsx that was most of the case's time.
   { entry: CREDENTIAL_WATCH_HARNESS_ENTRY_SOURCE, outfile: CREDENTIAL_WATCH_HARNESS_BUNDLE_PATH, external: [] },
@@ -99,19 +78,21 @@ export function resolveDeclaredBun(bunw: string = BUNW_PATH): BunResolution {
   return { unavailable: firstLine?.trim() ?? String(probe.error ?? `exit ${probe.status}`) };
 }
 
-function buildBundle(bun: string, entry: string, outfile: string, external: readonly string[]): void {
+function buildBundle(bun: string, spec: BundleSpec): void {
+  const { entry, outfile, external } = spec;
   fs.mkdirSync(path.dirname(outfile), { recursive: true });
-  // Build to a temporary name and rename into place: a concurrently running
-  // Vitest invocation spawning the bundle must see the previous complete file
-  // or the new one, never a partial write.
-  const staging = `${outfile}.building-${process.pid}`;
+  // Build to a staging directory and rename into place: a concurrently
+  // running Vitest invocation spawning the bundle must see the previous
+  // complete file or the new one, never a partial write. A compiled binary
+  // keeps its final basename while staged, because Bun embeds that name.
+  const stagingDir = fs.mkdtempSync(`${outfile}.building-${process.pid}-`);
+  const staging = path.join(stagingDir, path.basename(outfile));
   const result = childProcess.spawnSync(
     bun,
     [
       "build",
       entry,
-      "--target=node",
-      "--packages=bundle",
+      ...(spec.compile === true ? ["--compile"] : ["--target=node", "--packages=bundle"]),
       ...external.map((pattern) => `--external=${pattern}`),
       "--sourcemap=inline",
       `--outfile=${staging}`,
@@ -119,7 +100,7 @@ function buildBundle(bun: string, entry: string, outfile: string, external: read
     { cwd: repoRoot, encoding: "utf8" },
   );
   if (result.error || result.status !== 0) {
-    fs.rmSync(staging, { force: true });
+    fs.rmSync(stagingDir, { recursive: true, force: true });
     // The declared Bun is present but cannot bundle the entry. Fail the run
     // instead of silently falling back: the release binary is built the same
     // way, so this is a real breakage worth surfacing here.
@@ -128,6 +109,7 @@ function buildBundle(bun: string, entry: string, outfile: string, external: read
     );
   }
   fs.renameSync(staging, outfile);
+  fs.rmSync(stagingDir, { recursive: true, force: true });
 }
 
 export function buildAll(bundles: readonly BundleSpec[], bunw: string = BUNW_PATH): void {
@@ -141,7 +123,7 @@ export function buildAll(bundles: readonly BundleSpec[], bunw: string = BUNW_PAT
     );
     return;
   }
-  for (const { entry, outfile, external } of bundles) buildBundle(resolution.bun, entry, outfile, external);
+  for (const spec of bundles) buildBundle(resolution.bun, spec);
 }
 
 const builtThisInvocation = new Set<string>();

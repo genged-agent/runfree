@@ -101,14 +101,22 @@ const runtimeSeams = vi.hoisted(() => ({
   resumeRecoveryRuntime: undefined as undefined | ((...args: never[]) => Promise<number>),
 }));
 
-vi.mock("../runtime.ts", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../runtime.ts")>();
+// `runfree resume` reaches `resumeRecoveryRuntime` through the Docker runtime
+// backend, so the seam wraps the backend's resume start.
+vi.mock("../runtime/backend-docker.ts", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../runtime/backend-docker.ts")>();
+  const { resumeRecoveryRuntime } = await import("../runtime.ts");
   return {
     ...actual,
-    resumeRecoveryRuntime: (...args: Parameters<typeof actual.resumeRecoveryRuntime>) => {
-      runtimeSeams.resumeRecoveryRuntimeCalls += 1;
-      const stub = runtimeSeams.resumeRecoveryRuntime as undefined | typeof actual.resumeRecoveryRuntime;
-      return stub ? stub(...args) : actual.resumeRecoveryRuntime(...args);
+    dockerRuntimeBackend: {
+      ...actual.dockerRuntimeBackend,
+      startSession: (request: Parameters<typeof actual.dockerRuntimeBackend.startSession>[0]) => {
+        if (request.mode !== "resume") return actual.dockerRuntimeBackend.startSession(request);
+        runtimeSeams.resumeRecoveryRuntimeCalls += 1;
+        const args = [request.context, request.io, request.item, request.options] as const;
+        const stub = runtimeSeams.resumeRecoveryRuntime as undefined | typeof resumeRecoveryRuntime;
+        return stub ? stub(...args) : resumeRecoveryRuntime(...args);
+      },
     },
   };
 });

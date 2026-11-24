@@ -135,7 +135,7 @@ describe("runtime environment", () => {
       "packages/agent-runtime/agent/agent-tools/package-lock.json",
       path.join(runtimeRoot, "agent", "agent-tools", "package-lock.json"),
     );
-    fs.copyFileSync("packages/proxy/package-lock.json", path.join(runtimeRoot, "proxy", "package-lock.json"));
+    fs.copyFileSync("packages/proxy/bun.lock", path.join(runtimeRoot, "proxy", "bun.lock"));
 
     expect(runtimeInputBuildEnvironment(runtimeRoot)).toMatchObject({
       RUNFREE_AGENT_BASE_IMAGE: expect.stringMatching(/^.+@sha256:[a-f0-9]{64}$/),

@@ -1,5 +1,5 @@
-// `doctor` typed intent + proxy log diagnosis (split from options.ts). Shared
-// docker/proxy machinery lives in admin-core.ts.
+// `doctor` typed intent + proxy log diagnosis (split from options.ts). The
+// proxy log read goes through the runtime backend (runtime/backend.ts).
 
 import {
   countBlockedHostDiagnoses,
@@ -15,35 +15,18 @@ import { projectInfo, resolveAgentCommand } from "../config.ts";
 import { remedy } from "../remedies.ts";
 import { RUNFREE_RUNTIME_TARGETS } from "../runtime/mount-target-policy.ts";
 import { combinedServiceRegistry } from "../user-services.ts";
+import { runtimeBackend } from "../runtime/backend.ts";
 import {
-  adminDockerClient,
-  composeProject,
   currentAdminState,
   die,
-  dockerAvailable,
   type DoctorInput,
   loadPolicy,
-  proxyContainerId,
 } from "./admin-core.ts";
 
 function parseTailOption(value: string | undefined): number {
   if (value === undefined) return 300;
   if (!/^[1-9][0-9]{0,4}$/.test(value)) die("--tail must be a positive integer");
   return Number(value);
-}
-
-function readRecentProxyLogs(tail: number): { ok: true; logs: string } | { ok: false; message: string } {
-  if (!dockerAvailable()) return { ok: false, message: "docker unavailable" };
-  const project = composeProject();
-  if (!project) return { ok: false, message: "no agent compose project found; try 'runfree up' first" };
-  const id = proxyContainerId(project);
-  if (!id) return { ok: false, message: "no proxy container found; try 'runfree up' first" };
-
-  const logs = adminDockerClient().logs(id, { tail });
-  if (logs.status !== 0) {
-    return { ok: false, message: logs.stderr.trim() || "failed to read proxy logs" };
-  }
-  return { ok: true, logs: `${logs.stdout}${logs.stderr}` };
 }
 
 function claudeInboxGrantWarning(): string | undefined {
@@ -64,7 +47,7 @@ export function doctorIntent(input: DoctorInput): void {
   const policy = loadPolicy();
   const inboxGrantWarning = claudeInboxGrantWarning();
   if (inboxGrantWarning && !postFailure) console.log(inboxGrantWarning);
-  const logs = readRecentProxyLogs(tail);
+  const logs = runtimeBackend().logs({ kind: "tail", tail });
 
   if (!logs.ok) {
     if (!postFailure) {

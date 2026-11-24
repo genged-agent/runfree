@@ -53,7 +53,7 @@ describe("installable runfree CLI: typescript runtime", () => {
     expect(fs.existsSync(path.join(tmpBase, "xdg-data/runfree/current/runtime/proxy/contracts/network-policy.js"))).toBe(true);
     expect(fs.existsSync(path.join(tmpBase, "xdg-data/runfree/current/runtime/runtime-inputs.lock.json"))).toBe(true);
     expect(fs.existsSync(path.join(tmpBase, "xdg-data/runfree/current/runtime/agent/agent-tools/package-lock.json"))).toBe(true);
-    expect(fs.existsSync(path.join(tmpBase, "xdg-data/runfree/current/runtime/proxy/package-lock.json"))).toBe(true);
+    expect(fs.existsSync(path.join(tmpBase, "xdg-data/runfree/current/runtime/proxy/bun.lock"))).toBe(true);
     const agentDockerfile = fs.readFileSync(path.join(tmpBase, "xdg-data/runfree/current/runtime/agent/Dockerfile"), "utf8");
     expect(agentDockerfile).toContain("ARG RUNFREE_UV_IMAGE");
     expect(agentDockerfile).not.toContain("ghcr.io/astral-sh/uv:latest");

@@ -1,6 +1,6 @@
 SHELL := /bin/bash
 
-.PHONY: help test test-all test-release test-static test-unit test-agent test-proxy test-security test-property-soak test-mutation test-templates test-cli-e2e test-cli-e2e-live test-runtime test-runtime-core test-runtime-extended test-runtime-smoke test-runtime-live test-runtime-live-topology test-runtime-live-managed-launch test-runtime-live-egress test-runtime-live-connect-guard test-runtime-live-request-shape test-runtime-live-audit test-runtime-live-allowlist test-runtime-live-policy-mutation test-runtime-live-mcp-enable test-runtime-live-helper-reclaim test-runtime-live-host-service test-live-session-admission-docker-desktop test-live-session-admission-negative-docker-desktop test-live-session-admission-attached-docker-desktop test-live-session-renewal-docker-desktop test-live-session-independence-docker-desktop test-live-session-admission-crash-docker-desktop test-live-session-admission-drift-docker-desktop test-live-session-entry-gate-docker-desktop reclaim-runtime-sandbox reclaim-runtime-sandbox-apply test-watch test-git test-git-build git-bins-add git-bins-pin
+.PHONY: help test test-all test-release test-static test-unit test-agent test-proxy test-security test-property-soak test-mutation test-templates test-cli-e2e test-cli-e2e-live test-runtime test-runtime-core test-runtime-extended test-runtime-smoke test-runtime-live test-runtime-live-topology test-runtime-live-managed-launch test-runtime-live-egress test-runtime-live-connect-guard test-runtime-live-request-shape test-runtime-live-audit test-runtime-live-allowlist test-runtime-live-policy-mutation test-runtime-live-mcp-enable test-runtime-live-helper-reclaim test-runtime-live-host-service test-live-session-admission-docker-desktop test-live-session-admission-negative-docker-desktop test-live-session-admission-attached-docker-desktop test-live-session-renewal-docker-desktop test-live-session-independence-docker-desktop test-live-session-admission-crash-docker-desktop test-live-session-admission-drift-docker-desktop test-live-session-entry-gate-docker-desktop reclaim-runtime-sandbox reclaim-runtime-sandbox-apply test-watch test-vm-crates test-runtime-vm vm-parts vm-parts-reproducible vm-parts-clean test-git test-git-build git-bins-add git-bins-pin
 
 help:
 	@printf '%s\n' \
@@ -37,6 +37,11 @@ help:
 		'  make reclaim-runtime-sandbox  List Docker resources left by kept live runs' \
 		'  make reclaim-runtime-sandbox-apply  Remove what reclaim-runtime-sandbox lists' \
 		'  make test-watch           Vitest watch mode' \
+		'  make test-vm-crates       VM runtime Rust crates: cargo fmt --check, clippy -D warnings, cargo test --locked (runs rfconfine for real)' \
+		'  make vm-parts             Build the VM parts the release ships (pinned, Docker) into dist/vm-parts and compile their manifest in' \
+		'  make vm-parts-reproducible  vm-parts twice (second --no-cache); fails unless every part is byte-identical' \
+		'  make vm-parts-clean       Put back the committed (empty) parts manifest and remove dist/vm-parts' \
+		'  make test-runtime-vm      VM live suite (tests/runtime/vm): runs vm-parts, then boots real agent VMs; needs KVM (no TCG yet)' \
 		'  make test-git             Git-dependent tests on every pinned Git (GIT=<version> one lane, GIT_TEST=<file> one file)' \
 		'  make test-git-build GIT=<version>  Build one pinned Git from source into the cache (needs cc and libcurl dev files)' \
 		'  make git-bins-add GIT=<version> [REPLACE=<version>]  Lock a new pinned Git from its signed kernel.org tarball' \
@@ -327,6 +332,46 @@ reclaim-runtime-sandbox:
 
 reclaim-runtime-sandbox-apply:
 	tests/runtime/reclaim-sandbox-runtimes.sh --apply
+
+# The VM runtime's Rust crates (one Cargo workspace, one Cargo.lock). The
+# rfconfine tests run the real binary, so they need user namespaces and
+# Landlock ABI 6 on this host. Not part of `pnpm test`.
+VM_CRATES := packages/vm-runtime/crates
+CARGO ?= $(shell command -v cargo 2>/dev/null || echo $(HOME)/.cargo/bin/cargo)
+test-vm-crates:
+	cd $(VM_CRATES) && $(CARGO) fmt --all --check
+	cd $(VM_CRATES) && $(CARGO) clippy --locked --all-targets -- -D warnings
+	cd $(VM_CRATES) && $(CARGO) test --locked
+
+# VM parts (VM runtime spec VM-AST-2, VM-AST-5, D22): the same pinned build
+# the release job runs, never run by runfree itself. Writes
+# dist/vm-parts/libexec/runfree/<version>/ and regenerates
+# packages/cli/src/vm/parts-manifest.generated.ts from it, so a binary built
+# afterwards (`pnpm build:bin`) trusts exactly these parts; it finds them when
+# it sits at dist/vm-parts/bin/runfree. Do not commit the regenerated module:
+# `make vm-parts-clean` puts back the committed one. Needs Docker; downloads
+# the pinned debs into dist/vm-parts-cache once.
+vm-parts:
+	pnpm exec tsx scripts/build-vm-parts.ts
+
+# Release check (plan WP1.3): two builds, the second with --no-cache, must give
+# byte-identical parts. Too slow for `pnpm test`.
+vm-parts-reproducible:
+	pnpm exec tsx scripts/build-vm-parts.ts --reproducible
+
+vm-parts-clean:
+	pnpm exec tsx scripts/vm-parts-manifest.ts module-empty
+	rm -rf dist/vm-parts
+
+# The VM live suite (VM runtime spec VM-T-4; plan WP1.6): boots real agent
+# VMs from the parts `make vm-parts` builds (and compiles in), with the
+# rfconfine probe and the hostile-guest tool from the crates' examples. KVM
+# only: TCG is out of the first VM release (D27), so there is no TCG target.
+# Like vm-parts, it leaves the regenerated parts manifest in place;
+# `make vm-parts-clean` puts back the committed one.
+test-runtime-vm: vm-parts
+	cd $(VM_CRATES) && $(CARGO) build --locked --examples
+	pnpm exec vitest run --project runtime-vm
 
 test-watch:
 	pnpm run test:watch

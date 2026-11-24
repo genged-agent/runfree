@@ -26,6 +26,8 @@ const RELAY_SOURCE = path.join(AGENT_PACKAGE, "dist", "host-service-relay.cjs");
 
 type RelayModule = Readonly<{
   PROXY_PORT: number;
+  PROXY_PORT_ENV: string;
+  parseProxyPort: (value: string | undefined) => number | undefined;
   RELAY_LOG_PATH: string;
   DEFAULT_HANDSHAKE_TIMEOUT_MS: number;
   parseRelayServices: (value: string) => Array<{ name: string; port: number }>;
@@ -210,6 +212,59 @@ test("relays through the proxy port the session environment routes the agent's o
   const match = /:(\d+)$/.exec(BASE_AGENT_ENVIRONMENT.HTTPS_PROXY);
   expect(match).not.toBeNull();
   expect(relayModule.PROXY_PORT).toBe(Number(match?.[1]));
+});
+
+describe("proxy port env (VM runtime spec VM-AG-9)", () => {
+  test("is read from RUNFREE_HOST_SERVICE_RELAY_PROXY_PORT; unset or empty keeps the Docker port 8080", () => {
+    expect(relayModule.PROXY_PORT_ENV).toBe("RUNFREE_HOST_SERVICE_RELAY_PROXY_PORT");
+    expect(relayModule.parseProxyPort(undefined)).toBe(8080);
+    expect(relayModule.parseProxyPort("")).toBe(8080);
+    expect(relayModule.parseProxyPort("61080")).toBe(61080);
+    expect(relayModule.parseProxyPort("65535")).toBe(65535);
+  });
+
+  test.each(["0", "65536", "08080", "8080 ", "-1", "1e3", "0x50", "runfree-placeholder"])("refuses %j", (value) => {
+    expect(relayModule.parseProxyPort(value)).toBeUndefined();
+  });
+
+  test("the running relay dials the port the env names", async () => {
+    const proxy = await fakeProxy(200);
+    const port = await unusedPort();
+    const child = childProcess.spawn("node", [RELAY_SOURCE], {
+      env: {
+        PATH: process.env.PATH ?? "",
+        PROXY_IP: "127.0.0.1",
+        RUNFREE_HOST_SERVICES: `svc:${port}`,
+        RUNFREE_HOST_SERVICE_RELAY_PROXY_PORT: String(proxy.port),
+      },
+      stdio: ["ignore", "ignore", "ignore"],
+    });
+    try {
+      expect(await waitFor(port, true, 2_000), "the relay never started listening").toBe(true);
+      const socket = await connectOnce(port);
+      socket.write("ping");
+      const echoed = await new Promise<string>((resolve) => socket.once("data", (chunk: Buffer) => resolve(chunk.toString("utf8"))));
+      socket.destroy();
+      expect(echoed).toBe("ping");
+      // The readiness poll above opened a connection of its own, so every request is this head.
+      expect(proxy.requests.length).toBeGreaterThan(0);
+      expect(new Set(proxy.requests)).toEqual(new Set([`CONNECT svc.runfree.internal:${port} HTTP/1.1\r\nHost: svc.runfree.internal:${port}\r\n\r\n`]));
+    } finally {
+      child.kill("SIGKILL");
+    }
+  });
+
+  test("a bad port env exits 0 with a warning and binds nothing", async () => {
+    const port = await unusedPort();
+    const result = childProcess.spawnSync("node", [RELAY_SOURCE], {
+      encoding: "utf8",
+      env: { PATH: process.env.PATH ?? "", PROXY_IP: "127.0.0.1", RUNFREE_HOST_SERVICES: `svc:${port}`, RUNFREE_HOST_SERVICE_RELAY_PROXY_PORT: "nope" },
+      timeout: 5_000,
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stderr).toContain("RUNFREE_HOST_SERVICE_RELAY_PROXY_PORT must be a TCP port");
+    expect(await isListening(port)).toBe(false);
+  });
 });
 
 test("defaults the handshake deadline somewhat above the proxy's own host-service dial timeout (5000 ms)", () => {

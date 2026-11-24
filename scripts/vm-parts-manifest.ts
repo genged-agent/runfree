@@ -1,0 +1,33 @@
+// Writes the VM parts manifest compiled into runfree (VM-AST-3, D22; plan
+// WP1.3). Called by release packaging and `make vm-parts`, never by runfree.
+//
+//   check <parts-folder> <version>    folder == its SHA256SUMS, both ways
+//   module <parts-folder> <version>   check, then write parts-manifest.generated.ts
+//   module-empty                      write the `null` manifest (a build without parts)
+
+import fs from "node:fs";
+
+import { checkVmPartsFolder, MANIFEST_MODULE_PATH, renderManifestModule } from "./vm-parts.ts";
+
+function main(argv: readonly string[]): number {
+  const [command, folder, version] = argv;
+  if (command === "module-empty" && argv.length === 1) {
+    fs.writeFileSync(MANIFEST_MODULE_PATH, renderManifestModule(null));
+    return 0;
+  }
+  if ((command === "check" || command === "module") && argv.length === 3 && folder !== undefined && version !== undefined) {
+    const manifest = checkVmPartsFolder(folder, version);
+    if (command === "module") fs.writeFileSync(MANIFEST_MODULE_PATH, renderManifestModule(manifest));
+    console.log(`VM parts ${command === "module" ? "manifest written" : "checked"}: ${Object.keys(manifest.parts).length} files for ${version}`);
+    return 0;
+  }
+  console.error("usage: vm-parts-manifest.ts <check|module> <parts-folder> <version> | module-empty");
+  return 2;
+}
+
+try {
+  process.exitCode = main(process.argv.slice(2));
+} catch (error) {
+  console.error(error instanceof Error ? error.message : String(error));
+  process.exitCode = 1;
+}

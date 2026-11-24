@@ -22,13 +22,19 @@
 // is its own container with its own network namespace, so loopback is
 // per-session). Each inbound connection opens
 // `CONNECT <name>.runfree.internal:<port> HTTP/1.1` to the request proxy at
-// `PROXY_IP:PROXY_PORT` (the fixed proxy port, like `session-ready-probe`'s)
-// and, once the proxy answers `200`, pipes bytes in both directions. Any
+// `PROXY_IP:<proxy port>` and, once the proxy answers `200`, pipes bytes in both directions. Any
 // other status, or a response that never completes, closes both sockets
 // before any byte crosses. The relay carries no credential or authority of
 // its own (SR12): clients inside the sandbox point at `127.0.0.1:<port>`,
 // never at the `.runfree.internal` name, and the proxy alone decides whether
 // the pair is approved.
+//
+// The proxy port is `PROXY_PORT` (8080, the Docker backend's fixed proxy
+// port) unless `RUNFREE_HOST_SERVICE_RELAY_PROXY_PORT` names another, read
+// the same way `session-ready-probe` reads its port env. The VM backend sets
+// it to the in-guest proxy shim's 61080, so the agent keeps 8080 for its own
+// servers (VM runtime spec D11, VM-AG-9); the Docker session template never
+// renders it.
 //
 // `RUNFREE_HOST_SERVICES` is the host-owned env list the session template
 // renders (`name:port` pairs, sorted by name — `formatHostServicesEnv`). This
@@ -55,6 +61,7 @@ import fs from "node:fs";
 import net from "node:net";
 
 export const PROXY_PORT = 8080;
+export const PROXY_PORT_ENV = "RUNFREE_HOST_SERVICE_RELAY_PROXY_PORT";
 export const RELAY_LOG_PATH = "/tmp/runfree-host-service-relay.log";
 const RESERVED_SUFFIX = "runfree.internal";
 const PROXY_HEAD_LIMIT_BYTES = 8_192;
@@ -258,6 +265,13 @@ function appendLogLine(line: string): void {
   }
 }
 
+/** The proxy port from `PROXY_PORT_ENV`: unset or empty → `PROXY_PORT`; anything but a plain 1..65535 → undefined. */
+export function parseProxyPort(value: string | undefined): number | undefined {
+  if (value === undefined || value === "") return PROXY_PORT;
+  if (!/^[1-9][0-9]{0,4}$/.test(value) || Number(value) > 65_535) return undefined;
+  return Number(value);
+}
+
 /** See `TERMINAL_SIGNALS_TO_IGNORE`. */
 function installTerminalSignalGuards(): void {
   for (const signal of TERMINAL_SIGNALS_TO_IGNORE) {
@@ -282,6 +296,12 @@ async function main(): Promise<void> {
     process.exit(0);
   }
 
+  const proxyPort = parseProxyPort(process.env[PROXY_PORT_ENV]);
+  if (proxyPort === undefined) {
+    process.stderr.write(`host-service-relay: ${PROXY_PORT_ENV} must be a TCP port\n`);
+    process.exit(0);
+  }
+
   const raw = process.env.RUNFREE_HOST_SERVICES;
   if (typeof raw !== "string" || raw === "") {
     // The entry only starts this binary when `RUNFREE_HOST_SERVICES` is set
@@ -301,7 +321,7 @@ async function main(): Promise<void> {
   const result = await startRelay({
     services,
     proxyHost,
-    proxyPort: PROXY_PORT,
+    proxyPort,
     log: appendLogLine,
   });
 

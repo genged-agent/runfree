@@ -21,7 +21,8 @@ import { fileURLToPath } from "node:url";
 export const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 
 export const CLI_ENTRY_SOURCE = path.join(repoRoot, "src", "cli.ts");
-export const PROXY_SERVER_ENTRY_SOURCE = path.join(repoRoot, "packages", "proxy", "src", "server.ts");
+// The proxy under test (spec VM-T-7): `main.ts` plus the test preloads.
+export const PROXY_TEST_ENTRY_SOURCE = path.join(repoRoot, "packages", "proxy", "src", "server.test-entry.ts");
 
 // The CLI bundle must sit exactly four directories below the repo root:
 // `admin/context.ts` falls back to resolving the package root four directories
@@ -29,18 +30,17 @@ export const PROXY_SERVER_ENTRY_SOURCE = path.join(repoRoot, "packages", "proxy"
 // after bundling the executing module is the bundle itself.
 export const CLI_BUNDLE_PATH = path.join(repoRoot, "node_modules", ".cache", "runfree-tests", "cli", "cli.mjs");
 
-// The proxy bundle must live under `packages/proxy/`: `mockttp-adapter.ts`
-// loads pinned mockttp internals through `createRequire(import.meta.url)`,
-// which Bun leaves as runtime requires, so bare specifiers resolve relative to
-// the bundle location and must reach `packages/proxy/node_modules`.
-export const PROXY_SERVER_BUNDLE_PATH = path.join(
+// The proxy under test is not a Node bundle: it is the compiled Bun build of
+// `server.test-entry.ts` (`bun build --compile`), the same runtime and bundle
+// shape as the shipped `runfree-proxy` binary, with the read observer and the
+// umask preload compiled in (Bun ignores Node `--import` preloads).
+export const PROXY_TEST_BINARY_PATH = path.join(
   repoRoot,
-  "packages",
-  "proxy",
   "node_modules",
   ".cache",
   "runfree-tests",
-  "server.mjs",
+  "proxy",
+  "runfree-proxy-test",
 );
 
 // The live session-admission runners (`tests/runtime/session-admission-*.ts`)
@@ -67,9 +67,17 @@ export function cliEntryArgv(): readonly string[] {
   return entryArgv(CLI_BUNDLE_PATH, CLI_ENTRY_SOURCE);
 }
 
-/** Node argv (before server arguments) that runs the proxy server under test. */
-export function proxyServerEntryArgv(): readonly string[] {
-  return entryArgv(PROXY_SERVER_BUNDLE_PATH, PROXY_SERVER_ENTRY_SOURCE);
+export type ProxyServerCommand = Readonly<{ command: string; args: readonly string[] }>;
+
+/**
+ * The command that runs the proxy server under test: the compiled test build,
+ * or, when Bun was unavailable to build it, the same entry under Node and tsx
+ * (slower, and not the shipped runtime).
+ */
+export function proxyServerCommand(): ProxyServerCommand {
+  return fs.existsSync(PROXY_TEST_BINARY_PATH)
+    ? { command: PROXY_TEST_BINARY_PATH, args: ["server"] }
+    : { command: process.execPath, args: ["--import", "tsx", PROXY_TEST_ENTRY_SOURCE, "server"] };
 }
 
 /** Node argv (before harness arguments) that runs the credential watcher cancellation harness. */

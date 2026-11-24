@@ -148,11 +148,27 @@ jobs:
             exit 1
           fi
 
+      # VM parts (spec D22): built here from the pinned inputs in
+      # runtime-inputs.lock.json, with no network after the crate vendor step,
+      # twice (the second without cache), and refused unless every part is
+      # byte-identical. Until the cutover (spec D33, vm_release_layout in
+      # scripts/stage-release-archive.sh) no archive carries them, so they are
+      # discarded after the check. From the cutover on, only linux-x64 ships
+      # them and packaging compiles their manifest into that target's binary.
+      - name: Build VM parts and check the build is reproducible
+        if: matrix.target == 'linux-x64'
+        run: |
+          make vm-parts-reproducible
+          if ! scripts/stage-release-archive.sh has-vm-parts linux-x64; then
+            make vm-parts-clean
+          fi
+
       - name: Build release artifact
         env:
           RUNFREE_ARTIFACT_DIR: dist/release
           RUNFREE_ARTIFACT_TARGETS: ${{ matrix.target }}
           RUNFREE_SKIP_CHECKSUM: "1"
+          RUNFREE_VM_PARTS_DIR: ${{ github.workspace }}/dist/vm-parts/libexec/runfree/${{ needs.resolve.outputs.version }}
         run: scripts/package-homebrew-artifacts.sh
 
       - name: Ad-hoc sign and package macOS artifact

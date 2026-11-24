@@ -9,33 +9,20 @@
 
 import type { ArgumentsCamelCase } from "yargs";
 
-import {
-  destroyRuntime,
-  logsRuntime,
-  nodeRuntimeIO,
-  resourcesRuntime,
-  sessionsRuntime,
-  shellRuntime,
-  statusRuntime,
-  stopRuntime,
-} from "../runtime.ts";
+import { nodeRuntimeIO } from "../runtime.ts";
 import { createRuntimeAdapters } from "../runtime/adapters.ts";
-import {
-  type ApprovalsInput,
-  type ApproveInput,
-  approvalsRuntime,
-  approveRuntime,
-} from "../runtime/approvals.ts";
-import { type AuditInput, auditRuntime, enableAuditMode, parseAuditDuration, type UpOptions } from "../runtime/audit.ts";
+import { type ApprovalsInput, type ApproveInput } from "../runtime/approvals.ts";
+import { type AuditInput, parseAuditDuration, type UpOptions } from "../runtime/audit.ts";
+import { runtimeBackend } from "../runtime/backend.ts";
 import { type DepsInput, depsRuntime } from "../runtime/dependency-overlays.ts";
 import { runtimeDryRun } from "../runtime/front.ts";
 import { repairWorktreeLinks } from "../runtime/git-layout.ts";
 import { normalizeSessionName, renameSessionMetadata } from "../runtime/sessions.ts";
 import { withControlPlaneRebindRefusal } from "../runtime/control-plane-rebind-refusal.ts";
-import { startRuntime, up } from "../runtime/startup.ts";
+import { startRuntime, type up } from "../runtime/startup.ts";
 import type { RuntimeContext, RuntimeIO } from "../runtime/types.ts";
-import { type ForwardArgs, forwardOptionsFromArgs, forwardRuntime } from "../runtime/forward.ts";
-import { type VncArgs, vncOptionsFromArgs, vncRuntime } from "../runtime/vnc.ts";
+import { type ForwardArgs, forwardOptionsFromArgs } from "../runtime/forward.ts";
+import { type VncArgs, vncOptionsFromArgs } from "../runtime/vnc.ts";
 import type { RunfreeCommandContext } from "./context.ts";
 import { withExamples } from "./examples.ts";
 import type { CommandHandlerFactory, CommandModule } from "./types.ts";
@@ -64,7 +51,9 @@ export function runtimeContextWithSessionName(
 export async function runUp(
   rc: RuntimeContext,
   options: UpOptions & { useApprovedPolicy?: boolean },
-  start: typeof up = up,
+  start: typeof up = (context, io, removeExisting, startOptions) => removeExisting
+    ? runtimeBackend().rebuild(context, io, startOptions ?? {})
+    : runtimeBackend().up(context, io, startOptions ?? {}),
 ): Promise<number> {
   const status = await withControlPlaneRebindRefusal({
     subject: "The runtime did not start",
@@ -72,7 +61,7 @@ export async function runUp(
     verbose: options.verbose === true,
   }, () => start(rc, nodeRuntimeIO, false, options));
   if (status !== 0 || options.auditDurationMs === undefined) return status;
-  return enableAuditMode(rc, nodeRuntimeIO, options);
+  return runtimeBackend().audit({ kind: "enable", options }, rc, nodeRuntimeIO);
 }
 
 export const upCommand: CommandModule = {
@@ -127,15 +116,14 @@ export const upCommand: CommandModule = {
     ),
 };
 
-// Materialize the runtime context, honor the dry-run front, then assert
-// Docker and run the typed approvals core.
+// Materialize the runtime context, honor the dry-run front, then run the
+// backend's approvals operation.
 async function runApprovals(context: RunfreeCommandContext, input: ApprovalsInput): Promise<number> {
   const rc = context.runtimeContext();
   const dry = runtimeDryRun(rc, nodeRuntimeIO, "approvals");
   if (dry !== undefined) return dry;
-  const adapters = createRuntimeAdapters(rc, nodeRuntimeIO);
-  adapters.docker.assertAvailable();
-  return approvalsRuntime(input, rc, nodeRuntimeIO);
+  if (input.kind === "clear-deny") return runtimeBackend().clearDeny(rc, nodeRuntimeIO);
+  return runtimeBackend().pending(input, rc, nodeRuntimeIO);
 }
 
 type ApprovalsArgs = {
@@ -233,9 +221,7 @@ export const approveCommand: CommandModule = {
           const rc = context.runtimeContext();
           const dry = runtimeDryRun(rc, nodeRuntimeIO, "approve");
           if (dry !== undefined) return dry;
-          const adapters = createRuntimeAdapters(rc, nodeRuntimeIO);
-          adapters.docker.assertAvailable();
-          return approveRuntime(input, rc, nodeRuntimeIO);
+          return runtimeBackend().decide(input, rc, nodeRuntimeIO);
         })();
       }),
     ),
@@ -247,9 +233,7 @@ function runAudit(context: RunfreeCommandContext, input: AuditInput): number {
   const rc = context.runtimeContext();
   const dry = runtimeDryRun(rc, nodeRuntimeIO, "audit");
   if (dry !== undefined) return dry;
-  const adapters = createRuntimeAdapters(rc, nodeRuntimeIO);
-  adapters.docker.assertAvailable();
-  return auditRuntime(input, rc, nodeRuntimeIO);
+  return runtimeBackend().audit(input, rc, nodeRuntimeIO);
 }
 
 export const auditCommand: CommandModule = {
@@ -333,7 +317,7 @@ export const rebuildCommand: CommandModule = {
         const rc = context.runtimeContext();
         const dry = runtimeDryRun(rc, nodeRuntimeIO, "rebuild");
         if (dry !== undefined) return dry;
-        return up(rc, nodeRuntimeIO, true, { assumeYes: Boolean(argv.yes), verbose: Boolean(argv.verbose) });
+        return runtimeBackend().rebuild(rc, nodeRuntimeIO, { assumeYes: Boolean(argv.yes), verbose: Boolean(argv.verbose) });
       }),
     ),
 };
@@ -356,7 +340,7 @@ export const logsCommand: CommandModule = {
         const rc = context.runtimeContext();
         const dry = runtimeDryRun(rc, nodeRuntimeIO, "logs");
         if (dry !== undefined) return dry;
-        return logsRuntime(rc, nodeRuntimeIO, { service: argv.service, verbose: Boolean(argv.verbose) });
+        return runtimeBackend().logs({ kind: "follow", context: rc, io: nodeRuntimeIO, input: { service: argv.service, verbose: Boolean(argv.verbose) } });
       }),
     ),
 };
@@ -415,7 +399,7 @@ export const vncCommand: CommandModule = {
         const dry = runtimeDryRun(rc, nodeRuntimeIO, "vnc");
         if (dry !== undefined) return dry;
         const options = vncOptionsFromArgs(argv, rc.env ?? {});
-        return vncRuntime(options, rc, nodeRuntimeIO, createRuntimeAdapters(rc, nodeRuntimeIO));
+        return runtimeBackend().vnc(options, rc, nodeRuntimeIO);
       }),
     ),
 };
@@ -440,7 +424,7 @@ export const forwardCommand: CommandModule = {
         const dry = runtimeDryRun(rc, nodeRuntimeIO, "forward");
         if (dry !== undefined) return dry;
         const options = forwardOptionsFromArgs(argv);
-        return forwardRuntime(options, rc, nodeRuntimeIO, createRuntimeAdapters(rc, nodeRuntimeIO));
+        return runtimeBackend().forward(options, rc, nodeRuntimeIO);
       }),
     ),
 };
@@ -483,7 +467,7 @@ export const statusCommand: CommandModule = {
         const rc = context.runtimeContext();
         const dry = runtimeDryRun(rc, nodeRuntimeIO, "status");
         if (dry !== undefined) return dry;
-        return statusRuntime(rc, nodeRuntimeIO, { verbose: Boolean(argv.verbose) });
+        return runtimeBackend().status(rc, nodeRuntimeIO, { verbose: Boolean(argv.verbose) });
       }),
     ),
 };
@@ -493,7 +477,7 @@ export const resourcesCommand = simpleRuntimeCommand({
   command: "resources",
   dryRunKey: "resources",
   describe: "Show runtime container resource usage",
-  core: resourcesRuntime,
+  core: (rc, io) => runtimeBackend().resources(rc, io),
 });
 
 export const sessionsCommand: CommandModule = {
@@ -532,7 +516,7 @@ export const sessionsCommand: CommandModule = {
         const rc = context.runtimeContext();
         const dry = runtimeDryRun(rc, nodeRuntimeIO, "sessions");
         if (dry !== undefined) return dry;
-        return sessionsRuntime(rc, nodeRuntimeIO);
+        return runtimeBackend().inspectActiveSessions(rc, nodeRuntimeIO);
       }),
     ),
 };
@@ -546,7 +530,7 @@ export const stopCommand: CommandModule = {
       const rc = context.runtimeContext();
       const dry = runtimeDryRun(rc, nodeRuntimeIO, "stop");
       if (dry !== undefined) return dry;
-      return stopRuntime(rc, nodeRuntimeIO, { force: argv.force });
+      return runtimeBackend().stop(rc, nodeRuntimeIO, { force: argv.force });
     }),
   ),
 };
@@ -572,7 +556,7 @@ export const destroyCommand: CommandModule = {
         const rc = context.runtimeContext();
         const dry = runtimeDryRun(rc, nodeRuntimeIO, "destroy");
         if (dry !== undefined) return dry;
-        return destroyRuntime(rc, nodeRuntimeIO, { force: argv.force });
+        return runtimeBackend().destroy(rc, nodeRuntimeIO, { force: argv.force });
       }),
     ),
 };
@@ -597,7 +581,7 @@ export const shellCommand: CommandModule = {
         const rc = runtimeContextWithSessionName(context.runtimeContext(), argv["session-name"]);
         const dry = runtimeDryRun(rc, nodeRuntimeIO, "shell");
         if (dry !== undefined) return dry;
-        return shellRuntime(rc, nodeRuntimeIO, { verbose: Boolean(argv.verbose) });
+        return runtimeBackend().startSession({ mode: "shell", context: rc, io: nodeRuntimeIO, options: { verbose: Boolean(argv.verbose) } });
       }),
     ),
 };

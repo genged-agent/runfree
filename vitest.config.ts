@@ -37,6 +37,13 @@ const binWrapperTests = ["scripts/installable-cli-wrapper.test.ts"];
 // from the parallel project's `**/*.test.ts` glob regardless.
 const liveRuntimeTests = ["tests/runtime/**/*.live.test.ts"];
 
+// The VM live suite (`make test-runtime-vm`, VM runtime plan WP1.6) boots
+// real KVM guests. Like the live tranches, its project exists only when the
+// command line names it, so `pnpm test` never runs it.
+const VM_RUNTIME_PROJECT = "runtime-vm";
+const vmRuntimeTests = ["tests/runtime/vm/**/*.vm.test.ts"];
+const vmRuntimeSelected = process.argv.slice(2).some((arg, index, args) => arg === `--project=${VM_RUNTIME_PROJECT}` || (arg === "--project" && args[index + 1] === VM_RUNTIME_PROJECT));
+
 // Every project runs on the pinned Git, never the host's
 // (tests/support/pinned-git.ts). Declared per project like the bundle setups;
 // it is idempotent, so running once per project costs a version check.
@@ -92,6 +99,7 @@ const {
 
 const commonExclude = [
   ...liveRuntimeTests,
+  ...vmRuntimeTests,
   ...cliE2eTests,
   "projects/**",
   // Maintainer-only and gitignored; it has its own local/scripts/vitest.config.ts.
@@ -154,6 +162,25 @@ const liveRuntimeProject: TestProjectConfiguration = {
     // of the run's 100+ spawns boots through tsx at ~1.5s.
     globalSetup: [pinnedGitSetup, "tests/support/build-live-bundles.ts"],
     sequence: { groupOrder: 3 },
+  },
+};
+
+const vmRuntimeProject: TestProjectConfiguration = {
+  extends: true,
+  test: {
+    name: VM_RUNTIME_PROJECT,
+    include: vmRuntimeTests,
+    exclude: commonExclude.filter((pattern) => !vmRuntimeTests.includes(pattern)),
+    // One file at a time: each file boots 2 GiB guests (VM-AG-10), and the
+    // leak check after each file must not see a sibling file's helpers.
+    pool: "forks",
+    maxWorkers: 1,
+    fileParallelism: false,
+    isolate: true,
+    // Hang backstops only; every wait in the fixture has its own deadline.
+    testTimeout: 5 * 60_000,
+    hookTimeout: 5 * 60_000,
+    sequence: { groupOrder: 6 },
   },
 };
 
@@ -242,6 +269,7 @@ export default defineConfig({
         },
       },
       ...(liveRuntimeEnabled ? [liveRuntimeProject] : []),
+      ...(vmRuntimeSelected ? [vmRuntimeProject] : []),
       ...(cliE2eEnabled ? [cliE2eProject] : []),
       ...(cliE2eLiveEnabled ? [cliE2eLiveProject] : []),
     ],

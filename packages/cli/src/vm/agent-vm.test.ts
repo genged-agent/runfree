@@ -1,0 +1,408 @@
+// The agent VM launch inside addSession (plan WP3.1): fake processes, real
+// files. Refusals come before any folder, copy or spawn; a failure after the
+// spawn kills both helpers and removes the session folder.
+
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { Duplex, PassThrough } from "node:stream";
+
+import { afterEach, describe, expect, test, vi } from "vitest";
+
+import { type AgentVmAttach, type AgentVmDeps, AgentVmLauncher, defaultAgentVmDeps, type LaunchedAgentVm, notBuiltAttach, VM_VOLUMES_FOLDER } from "./agent-vm.ts";
+import type { AgentVmShare } from "./agent-vm-spec.ts";
+import { locateVmParts, parseVmPartsManifest } from "./assets.ts";
+import { ProjectdChildren } from "./projectd/children.ts";
+import type { AgentVmLaunch } from "./projectd/sessions.ts";
+import { projectdPathsForVmDir } from "./projectd/state.ts";
+import { SessionFolders } from "./session-folder.ts";
+
+const uid = process.getuid?.() ?? 0;
+const dirs: string[] = [];
+
+afterEach(() => {
+  for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true });
+});
+
+class FakeChild extends EventEmitter {
+  static next = 5000;
+  readonly pid: number;
+  readonly stdout = new PassThrough();
+  readonly stderr = new PassThrough();
+  exitCode: number | null = null;
+  signalCode: NodeJS.Signals | null = null;
+  constructor(readonly argv: readonly string[]) {
+    super();
+    FakeChild.next += 10;
+    this.pid = FakeChild.next;
+  }
+  kill(): boolean {
+    this.die("SIGKILL");
+    return true;
+  }
+  die(signal: NodeJS.Signals | null = null, code: number | null = null): void {
+    if (this.exitCode !== null || this.signalCode !== null) return;
+    this.exitCode = code;
+    this.signalCode = signal;
+    this.emit("exit", code, signal);
+    this.stdout.end();
+    this.stderr.end();
+    setImmediate(() => this.emit("close", code, signal));
+  }
+}
+
+function setup(o: { attach?: AgentVmAttach; socketAppears?: boolean; host?: AgentVmDeps["host"] } = {}) {
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "rf-agent-vm-")));
+  dirs.push(base);
+  const prefix = path.join(base, "prefix");
+  const assetsRoot = path.join(prefix, "libexec/runfree/0.7.0");
+  const partFiles: Record<string, string> = {
+    vmlinuz: "k",
+    "agent-initrd.cpio.gz": "i",
+    "converter-initrd.cpio.gz": "ci",
+    "proxy.squashfs": "px",
+    rfconfine: "r",
+    "virtiofsd/lib64/ld-linux-x86-64.so.2": "ld",
+    "virtiofsd/lib/x86_64-linux-gnu/libc.so.6": "c",
+    "virtiofsd/usr/libexec/virtiofsd": "v",
+  };
+  fs.mkdirSync(path.join(prefix, "bin"), { recursive: true });
+  fs.writeFileSync(path.join(prefix, "bin/runfree"), "b", { mode: 0o755 });
+  for (const [name, content] of Object.entries(partFiles)) {
+    fs.mkdirSync(path.dirname(path.join(assetsRoot, name)), { recursive: true });
+    fs.writeFileSync(path.join(assetsRoot, name), content, { mode: 0o644 });
+  }
+  for (let p = assetsRoot; p !== base; p = path.dirname(p)) fs.chmodSync(p, 0o755);
+  const manifest = parseVmPartsManifest(
+    { version: "0.7.0", target: "linux-x64", parts: Object.fromEntries(Object.entries(partFiles).map(([n, c]) => [n, createHash("sha256").update(c).digest("hex")])) },
+    "test",
+  );
+
+  const stateDir = path.join(base, "state");
+  const vmDir = path.join(stateDir, "vm");
+  fs.mkdirSync(vmDir, { recursive: true, mode: 0o700 });
+  fs.chmodSync(vmDir, 0o700);
+  const paths = projectdPathsForVmDir(stateDir, vmDir);
+  const work = path.join(base, "work");
+  fs.mkdirSync(work);
+  fs.writeFileSync(path.join(stateDir, "gitconfig"), "[user]\n\tname = agent\n", { mode: 0o600 });
+  // The read-write file alone in its own folder (claude-json.ts).
+  fs.mkdirSync(path.join(stateDir, "claude-json"), { mode: 0o700 });
+  fs.writeFileSync(path.join(stateDir, "claude-json", "claude.json"), "{}\n", { mode: 0o600 });
+  // The state folder's private neighbours: never in any helper's view.
+  fs.mkdirSync(path.join(stateDir, "control"));
+  const disk = path.join(base, "agent.img");
+  fs.writeFileSync(disk, "disk");
+
+  const spawned: FakeChild[] = [];
+  const killed: number[] = [];
+  const logs: string[] = [];
+  const closed: string[] = [];
+  const launched: LaunchedAgentVm[] = [];
+  /** Helper pids that ignore SIGKILL (stuck in the kernel). */
+  const stuck = new Set<number>();
+  const children = new ProjectdChildren({
+    pid: 77,
+    spawn: (command, args) => {
+      const c = new FakeChild([command, ...args]);
+      spawned.push(c);
+      return c as never;
+    },
+  });
+  const deps: AgentVmDeps = {
+    paths,
+    uid,
+    host: o.host ?? { platform: "linux", arch: "x64" },
+    parentPid: 77,
+    folders: new SessionFolders(vmDir, { uid, randomBytes: (n) => Buffer.alloc(n, 0xab), log: (l) => logs.push(l) }),
+    children,
+    parts: () => locateVmParts(manifest, path.join(prefix, "bin/runfree")),
+    accel: () => "kvm",
+    // The helper's host pid: its waiter's + 1.
+    helperPid: (waiter) => waiter + 1,
+    kill: (pid) => {
+      killed.push(pid);
+      spawned.find((c) => c.pid === pid)?.die("SIGKILL");
+    },
+    // A fake helper (waiter + 1) is gone once killed, unless it is stuck.
+    alive: (pid) => stuck.has(pid),
+    isSocket: (file) => (o.socketAppears ?? true) && spawned.length > 0 && file.endsWith("/fs/s"),
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, Math.min(ms, 1))),
+    now: () => Date.now(),
+    attach:
+      o.attach ??
+      (async (vm) => {
+        launched.push(vm);
+        return {
+          openCtl: () => new Duplex({ read() {}, write(_c, _e, cb) { cb(); } }),
+          close: () => closed.push("muxes"),
+        };
+      }),
+    log: (l) => logs.push(l),
+    deadlines: { socketMs: 200, exitMs: 500 },
+  };
+  const shares: AgentVmShare[] = [
+    { name: "m0", kind: "dir", source: work, target: "/workspace", readOnly: false },
+    { name: "m1", kind: "file", source: path.join(stateDir, "gitconfig"), target: "/home/agent/.gitconfig", readOnly: true },
+    { name: "m2", kind: "file", source: path.join(stateDir, "claude-json", "claude.json"), target: "/home/agent/.claude.json", readOnly: false },
+    { name: "m3", kind: "volume", source: "runfree-0123456789ab_deps", target: "/workspace/node_modules", readOnly: false },
+  ];
+  const launch = (over: Partial<AgentVmLaunch["vm"]> = {}): AgentVmLaunch => ({
+    slot: 3,
+    key: "k".repeat(64),
+    agent: "claude",
+    launchMode: "interactive",
+    vm: { disk, shares, ...over },
+    onNetOpen: () => {},
+  });
+  const sessionEntries = () => fs.readdirSync(vmDir).filter((n) => n.startsWith("s-") || n.startsWith(".trash-"));
+  return { base, assetsRoot, stateDir, vmDir, work, disk, shares, deps, spawned, killed, logs, closed, stuck, launched, launch, sessionEntries, launcher: new AgentVmLauncher(deps) };
+}
+
+const FOLDER = "s-3-ababab";
+
+describe("launch (D30, D31, VM-AG-5a, VM-AG-6, VM-AG-10)", () => {
+  test("virtiofsd then QEMU, both under rfconfine with projectd as parent; shares mapped one to one, file shares alone in their folder", async () => {
+    const s = setup();
+    const vm = await s.launcher.launch(s.launch());
+    const folder = path.join(s.vmDir, FOLDER);
+    expect(s.spawned).toHaveLength(2);
+    const [fsArgv, qemuArgv] = s.spawned.map((c) => c.argv) as [string[], string[]];
+
+    // virtiofsd: its asset folder ro, its socket folder, each share bound at /share/<name>, ro shares ro.
+    expect(fsArgv.slice(0, 3)).toEqual([`${s.assetsRoot}/rfconfine`, "run", "77"]);
+    const sep = fsArgv.indexOf("--");
+    expect(fsArgv.slice(3, sep)).toEqual([
+      "--ro", `${s.assetsRoot}/virtiofsd`,
+      "--rw", `${folder}/fs`,
+      "--dev", "/dev/null",
+      "--share-rw", "m0", s.work,
+      "--share-ro", "m1", `${folder}/f/m1`,
+      "--share-rw", "m2", path.join(s.stateDir, "claude-json"),
+      "--share-rw", "m3", path.join(s.stateDir, VM_VOLUMES_FOLDER, "runfree-0123456789ab_deps"),
+    ]);
+    expect(fsArgv.slice(sep + 1)).toEqual([
+      `${s.assetsRoot}/virtiofsd/lib64/ld-linux-x86-64.so.2`, "--inhibit-cache", "--library-path", `${s.assetsRoot}/virtiofsd/lib/x86_64-linux-gnu`,
+      `${s.assetsRoot}/virtiofsd/usr/libexec/virtiofsd`, "--socket-path", `${folder}/fs/s`, "--shared-dir", "/share", "--sandbox", "none",
+    ]);
+    // VM-AG-5a: each file share is a Runfree-owned folder holding only that file, never the state folder:
+    // a read-only one a copy, the read-write one its own folder, so the guest's writes persist.
+    expect(fs.readdirSync(`${folder}/f`)).toEqual(["m1"]);
+    expect(fs.readdirSync(`${folder}/f/m1`)).toEqual([".gitconfig"]);
+    expect(fs.readFileSync(`${folder}/f/m1/.gitconfig`, "utf8")).toBe("[user]\n\tname = agent\n");
+    expect(s.launched[0]?.shares.map((sh) => [sh.name, sh.file])).toEqual([["m0", undefined], ["m1", ".gitconfig"], ["m2", "claude.json"], ["m3", undefined]]);
+    expect(fs.lstatSync(`${folder}/f/m1/.gitconfig`).nlink).toBe(1);
+    expect(fsArgv).not.toContain(s.stateDir);
+    expect(fsArgv.some((a) => a.endsWith("/control"))).toBe(false);
+    // Volume folders are made once, private.
+    expect(fs.lstatSync(path.join(s.stateDir, VM_VOLUMES_FOLDER, "runfree-0123456789ab_deps")).mode & 0o777).toBe(0o700);
+
+    // QEMU: 2 GiB, 2 vCPUs, the disk snapshot=on, one share tag, its sockets in the session folder only.
+    expect(qemuArgv.slice(0, 3)).toEqual([`${s.assetsRoot}/rfconfine`, "run", "77"]);
+    expect(qemuArgv).toContain(`--sock`);
+    expect(qemuArgv[qemuArgv.indexOf("--sock") + 1]).toBe(folder);
+    const q = qemuArgv.slice(qemuArgv.indexOf("--") + 1);
+    expect(q[q.indexOf("-m") + 1]).toBe("2048");
+    expect(q[q.indexOf("-smp") + 1]).toBe("2");
+    expect(q).toContain(`id=image,file=${s.disk},format=raw,if=none,snapshot=on,werror=report,rerror=report`);
+    expect(q).toContain(`socket,id=fs-share,path=${folder}/fs/s`);
+    expect(q).toContain("vhost-user-fs-device,chardev=fs-share,tag=share");
+    for (const sock of ["ctl", "net", "qmp"]) expect(q.some((a) => a.includes(`path=${folder}/${sock},server=on,wait=off`))).toBe(true);
+    expect(fs.existsSync(`${folder}/console`)).toBe(true);
+
+    await vm.kill();
+    expect(s.closed).toEqual(["muxes"]);
+    expect(s.sessionEntries()).toEqual([]);
+    expect(s.spawned.every((c) => c.signalCode === "SIGKILL")).toBe(true);
+    // Both the waiter and the helper itself got SIGKILL (the helper's parent-death target is projectd, not the waiter).
+    for (const c of s.spawned) expect(s.killed).toEqual(expect.arrayContaining([c.pid, c.pid + 1]));
+    await vm.kill();
+    expect(await vm.exited).toMatch(/exited \(SIGKILL\)/);
+  });
+
+  test.each<[string, (s: ReturnType<typeof setup>) => Partial<AgentVmLaunch["vm"]> | undefined, RegExp]>([
+    ["a missing disk", (s) => ({ disk: path.join(s.base, "missing.img") }), /image disk .* cannot be read/],
+    [
+      "a disk that is a link",
+      (s) => {
+        fs.symlinkSync(s.disk, path.join(s.base, "link.img"));
+        return { disk: path.join(s.base, "link.img") };
+      },
+      /is not a regular file/,
+    ],
+    ["a dir share that is a file", (s) => ({ shares: [{ ...(s.shares[0] as AgentVmShare), source: s.disk }] }), /is not a folder/],
+    [
+      "a file share that is a link",
+      (s) => {
+        fs.symlinkSync(path.join(s.stateDir, "control"), path.join(s.stateDir, "evil"));
+        return { shares: [{ ...(s.shares[1] as AgentVmShare), source: path.join(s.stateDir, "evil") }] };
+      },
+      /not a regular, single-link file/,
+    ],
+    [
+      "a hard-linked file share",
+      (s) => {
+        fs.linkSync(path.join(s.stateDir, "gitconfig"), path.join(s.base, "second-name"));
+        return undefined;
+      },
+      /not a regular, single-link file/,
+    ],
+    [
+      "a read-write file share whose folder holds anything else (VM-AG-5a)",
+      (s) => {
+        fs.writeFileSync(path.join(s.stateDir, "claude-json", "extra"), "x");
+        return undefined;
+      },
+      /must hold only claude.json to be shared read-write/,
+    ],
+    [
+      "a read-write file share directly in the state folder (never shared with its neighbours)",
+      (s) => ({ shares: [{ ...(s.shares[2] as AgentVmShare), source: path.join(s.stateDir, "gitconfig") }] }),
+      /must hold only gitconfig to be shared read-write/,
+    ],
+    [
+      "a read-write file share swapped for a link (guest root, VM-AG-5a)",
+      (s) => {
+        const file = path.join(s.stateDir, "claude-json", "claude.json");
+        fs.rmSync(file);
+        fs.symlinkSync(path.join(s.stateDir, "gitconfig"), file);
+        return undefined;
+      },
+      /not a regular, single-link file/,
+    ],
+    [
+      "a part that does not match the manifest",
+      (s) => {
+        fs.writeFileSync(path.join(s.assetsRoot, "rfconfine"), "tampered");
+        return undefined;
+      },
+      /rfconfine does not match this build's manifest/,
+    ],
+  ])("%s: refused before any folder, copy or spawn", async (_what, change, reason) => {
+    const s = setup();
+    const over = change(s);
+    await expect(s.launcher.launch(s.launch(over ?? {}))).rejects.toThrow(reason);
+    expect(s.spawned).toEqual([]);
+    expect(s.sessionEntries()).toEqual([]);
+    expect(fs.existsSync(path.join(s.stateDir, VM_VOLUMES_FOLDER))).toBe(false);
+  });
+
+  test("a share that would expose the vm/ folder's sockets (S1): refused by the profile check before any folder or spawn (review F3)", async () => {
+    const s = setup();
+    fs.mkdirSync(path.join(s.vmDir, "proxy"), { mode: 0o700 });
+    await expect(s.launcher.launch(s.launch({ shares: [{ ...(s.shares[0] as AgentVmShare), source: path.join(s.vmDir, "proxy") }] }))).rejects.toThrow(/inside .*vm but outside the helper's own folder|would expose/);
+    await expect(s.launcher.launch(s.launch({ shares: [{ ...(s.shares[0] as AgentVmShare), source: s.stateDir }] }))).rejects.toThrow(/would expose/);
+    expect(s.spawned).toEqual([]);
+    expect(s.sessionEntries()).toEqual([]);
+  });
+
+  test("a state folder reached through a link (review F4): refused before any folder or spawn", async () => {
+    const s = setup();
+    const link = path.join(s.base, "state-link");
+    fs.symlinkSync(s.stateDir, link);
+    const linked = new AgentVmLauncher({ ...s.deps, paths: projectdPathsForVmDir(link, path.join(link, "vm")) });
+    await expect(linked.launch(s.launch())).rejects.toThrow(/is reached through a link/);
+    expect(s.spawned).toEqual([]);
+    expect(s.sessionEntries()).toEqual([]);
+  });
+
+  test("not Linux x86_64: refused before any folder or spawn", async () => {
+    const s = setup({ host: { platform: "darwin", arch: "arm64" } });
+    await expect(s.launcher.launch(s.launch())).rejects.toThrow(/Linux/);
+    expect(s.spawned).toEqual([]);
+    expect(s.sessionEntries()).toEqual([]);
+  });
+});
+
+describe("failures after the spawn: both helpers killed, the folder removed", () => {
+  test("WP3.3 seam not built (production): the attach refuses, the VM is killed and its folder removed", async () => {
+    const s = setup({ attach: notBuiltAttach });
+    await expect(s.launcher.launch(s.launch())).rejects.toThrow(/not built yet \(VM runtime plan WP3.3\)/);
+    expect(s.spawned).toHaveLength(2);
+    expect(s.spawned.every((c) => c.signalCode === "SIGKILL")).toBe(true);
+    expect(s.sessionEntries()).toEqual([]);
+  });
+
+  test("virtiofsd exits before its socket: QEMU is never spawned", async () => {
+    const s = setup({ socketAppears: false });
+    const launching = s.launcher.launch(s.launch());
+    await new Promise((r) => setImmediate(r));
+    s.spawned[0]?.stderr.write("bad share\n");
+    s.spawned[0]?.die(null, 1);
+    await expect(launching).rejects.toThrow(/virtiofsd exited \(code 1\): bad share/);
+    expect(s.spawned).toHaveLength(1);
+    expect(s.sessionEntries()).toEqual([]);
+  });
+
+  test("no socket within the deadline: refused, nothing left", async () => {
+    const s = setup({ socketAppears: false });
+    await expect(s.launcher.launch(s.launch())).rejects.toThrow(/timed out .* virtiofsd's socket/);
+    expect(s.spawned).toHaveLength(1);
+    expect(s.sessionEntries()).toEqual([]);
+  });
+
+  test("a helper that ends by itself ends the VM: the other is killed, exited names why, the folder goes", async () => {
+    const s = setup();
+    const vm = await s.launcher.launch(s.launch());
+    s.spawned[1]?.die(null, 0);
+    expect(await vm.exited).toBe("QEMU exited (code 0)");
+    expect(s.spawned[0]?.signalCode).toBe("SIGKILL");
+    expect(s.sessionEntries()).toEqual([]);
+  });
+
+  test("a helper that outlives its kill: its folder stays live and unwalked, even by gc; reclaim once it is gone", async () => {
+    const s = setup();
+    const vm = await s.launcher.launch(s.launch());
+    const virtiofsd = (s.spawned[0] as FakeChild).pid + 1;
+    s.stuck.add(virtiofsd);
+    const removeTree = vi.spyOn(fs, "rmdirSync");
+    await vm.kill();
+    expect(s.killed).toContain(virtiofsd);
+    expect(s.logs.join("\n")).toMatch(/a helper outlived its kill; its folder stays until it is gone/);
+    fs.mkdirSync(path.join(s.vmDir, "s-1-000000"));
+    s.deps.folders.gc();
+    // gc removed the dead neighbour but never walked the stuck VM's folder.
+    expect(s.sessionEntries()).toEqual([FOLDER]);
+    expect(removeTree.mock.calls.some(([p]) => String(p).includes(FOLDER))).toBe(false);
+    removeTree.mockRestore();
+    // Reclaim: the helper goes, the folder follows.
+    s.stuck.clear();
+    for (let i = 0; i < 200 && s.sessionEntries().length > 0; i++) await new Promise((r) => setTimeout(r, 5));
+    expect(s.sessionEntries()).toEqual([]);
+  });
+
+  test("gc after a kill removes dead folders and never a live one", async () => {
+    const s = setup();
+    const a = await s.launcher.launch(s.launch());
+    fs.mkdirSync(path.join(s.vmDir, "s-1-000000"));
+    const b = await s.launcher.launch({ ...s.launch(), slot: 4 });
+    await a.kill();
+    // s-1-000000 was dead, s-3 was removed by its kill, s-4 is live.
+    expect(s.sessionEntries()).toEqual(["s-4-ababab"]);
+    await b.kill();
+    expect(s.sessionEntries()).toEqual([]);
+  });
+});
+
+describe("defaultAgentVmDeps", () => {
+  test("alive: this process runs; an exited child (zombie or reaped) does not", async () => {
+    const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "rf-agent-vm-")));
+    dirs.push(base);
+    const deps = defaultAgentVmDeps({ paths: projectdPathsForVmDir(base, path.join(base, "vm")), uid, children: new ProjectdChildren(), log: () => {}, manifest: null });
+    expect(deps.alive(process.pid)).toBe(true);
+    // Exited: a zombie until Node reaps it, then gone; neither can touch a file.
+    const child = spawn("true", { stdio: "ignore" });
+    const pid = child.pid as number;
+    for (let i = 0; i < 200 && fs.readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]?.[0] !== "Z"; i++) {
+      await new Promise((r) => setTimeout(r, 5));
+      if (!fs.existsSync(`/proc/${pid}`)) break;
+    }
+    expect(deps.alive(pid)).toBe(false);
+    await new Promise((r) => (child.exitCode === null ? child.once("exit", r) : r(undefined)));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(deps.alive(pid)).toBe(false);
+  });
+});

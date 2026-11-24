@@ -2,7 +2,13 @@ import childProcess from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { gzipSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
+
+import { createHash } from "node:crypto";
+
+import { inReleaseUrl, packagesIndexUrls, UBUNTU_ARCHIVE_KEY } from "./vm-input-refresh.ts";
+import { VM_UBUNTU_SUITES } from "./vm-parts.ts";
 
 const repoRoot = path.resolve(new URL("..", import.meta.url).pathname);
 const runtimeRoot = path.join(repoRoot, "dist", "runtime");
@@ -25,6 +31,8 @@ function runUpdateRuntimeInputs(mockFetchPath: string): childProcess.SpawnSyncRe
     encoding: "utf8",
     env: {
       ...process.env,
+      // A fake `gpgv` (writeMockFetch): the mock archive is not signed by Ubuntu.
+      PATH: `${path.join(tmp, "bin")}${path.delimiter}${process.env.PATH ?? ""}`,
       CI: "1",
     },
   });
@@ -32,6 +40,7 @@ function runUpdateRuntimeInputs(mockFetchPath: string): childProcess.SpawnSyncRe
 
 function writeMockFetch(): string {
   const lock = JSON.parse(originalLock) as {
+    vm: { images: Record<string, { ref: string }>; debs: Record<string, { package: string; version: string; filename: string; sha256: string }> };
     images: Record<string, { ref: string }>;
     releaseArtifacts: {
       githubCli: {
@@ -42,7 +51,7 @@ function writeMockFetch(): string {
     };
   };
   const manifestDigests = new Map<string, string>();
-  for (const image of Object.values(lock.images)) {
+  for (const image of [...Object.values(lock.images), ...Object.values(lock.vm.images)]) {
     const [nameAndTag, digest] = image.ref.split("@");
     const tagIndex = nameAndTag.lastIndexOf(":");
     const tag = nameAndTag.slice(tagIndex + 1);
@@ -67,10 +76,36 @@ function writeMockFetch(): string {
     `${lock.releaseArtifacts.githubCli.linuxAmd64Deb.sha256}  gh_${lock.releaseArtifacts.githubCli.version}_linux_amd64.deb`,
     `${lock.releaseArtifacts.githubCli.linuxArm64Deb.sha256}  gh_${lock.releaseArtifacts.githubCli.version}_linux_arm64.deb`,
   ].join("\n");
+  // The Ubuntu indexes offer exactly the locked debs, plus the kernel meta
+  // package naming the locked kernel, so a refresh changes nothing.
+  const abi = /^linux-image-(.+)-generic$/.exec(lock.vm.debs.kernelImage.package)?.[1];
+  const stanzas = [
+    ...Object.values(lock.vm.debs).map((d) => `Package: ${d.package}\nVersion: ${d.version}\nFilename: ${d.filename}\nSHA256: ${d.sha256}\n`),
+    `Package: linux-image-generic\nVersion: ${lock.vm.debs.kernelImage.version}\nDepends: linux-image-${abi}-generic, linux-firmware\nFilename: pool/main/l/linux-meta/x.deb\nSHA256: ${"0".repeat(64)}\n`,
+  ];
+  const packagesBytes = gzipSync(stanzas.join("\n"));
+  const packagesIndex = packagesBytes.toString("base64");
+  const packagesSha = createHash("sha256").update(packagesBytes).digest("hex");
+  const inReleases = Object.fromEntries(
+    VM_UBUNTU_SUITES.map((suite) => [
+      inReleaseUrl(suite),
+      `Suite: ${suite}\nDate: ${new Date().toUTCString()}\nSHA256:\n ${packagesSha} ${packagesBytes.length} main/binary-amd64/Packages.gz\n ${packagesSha} ${packagesBytes.length} universe/binary-amd64/Packages.gz\n`,
+    ]),
+  );
+  // Fake gpgv: "verifies" by copying the signed file and reporting the pinned key.
+  fs.mkdirSync(path.join(tmp, "bin"));
+  fs.writeFileSync(
+    path.join(tmp, "bin", "gpgv"),
+    `#!/usr/bin/env bash\nset -eu\nwhile [ "$#" -gt 1 ]; do case "$1" in --output) out="$2"; shift 2 ;; *) shift ;; esac; done\ncp "$1" "$out"\necho "[GNUPG:] VALIDSIG ${UBUNTU_ARCHIVE_KEY.fingerprint} 2026-11-23 0 0 4 0 1 10 01 ${UBUNTU_ARCHIVE_KEY.fingerprint}"\n`,
+    { mode: 0o755 },
+  );
   const mockPath = path.join(tmp, "mock-fetch.mjs");
   fs.writeFileSync(mockPath, `
 const manifestDigests = new Map(${JSON.stringify([...manifestDigests])});
 const checksums = ${JSON.stringify(checksums)};
+const packagesIndexUrls = ${JSON.stringify(packagesIndexUrls())};
+const packagesIndex = ${JSON.stringify(packagesIndex)};
+const inReleases = ${JSON.stringify(inReleases)};
 
 globalThis.fetch = async (input, init = {}) => {
   const url = String(input);
@@ -82,6 +117,12 @@ globalThis.fetch = async (input, init = {}) => {
   }
   if (url.endsWith("_checksums.txt")) {
     return new Response(checksums, { status: 200 });
+  }
+  if (Object.hasOwn(inReleases, url)) {
+    return new Response(inReleases[url], { status: 200 });
+  }
+  if (packagesIndexUrls.includes(url)) {
+    return new Response(Buffer.from(packagesIndex, "base64"), { status: 200 });
   }
   throw new Error("unexpected fetch " + url);
 };
@@ -128,5 +169,9 @@ describe("runtime input lock updater", () => {
     expect(fs.readFileSync(embeddedAssetsPath, "utf8")).toContain(
       `"content": ${JSON.stringify(fs.readFileSync(lockPath, "utf8"))}`,
     );
+    // Same digests and the same debs in the index: the VM inputs stay as locked.
+    expect(fs.readFileSync(lockPath, "utf8")).toBe(originalLock);
+    expect(result.stdout).toContain("changed: none");
+    expect(result.stdout).toContain("release checklist: run `cargo audit`");
   });
 });

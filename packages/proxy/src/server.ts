@@ -98,6 +98,7 @@ import { createWriteApprovalManager } from "./approvals.js";
 import { assertSourceIpSessionIdentityConfig } from "./session-identity-config.js";
 import { SessionFileRegistry } from "./session-file-registry.js";
 import { SessionIpAssignments } from "./session-ip-reuse.js";
+import { proxyUpstreamFromEnv } from "./proxy-upstream.js";
 import {
   createSessionAdmissionWatch,
   sessionAdmissionWatchEnabled,
@@ -181,6 +182,10 @@ const SESSION_ADMISSION_PROVISIONING_REQUEST_BYTES = Buffer.from(SESSION_ADMISSI
 // Refuses before any listener binds: source-ip-v1 is the only identity mode,
 // and a proxy without complete session-identity configuration must not start.
 const sessionIdentityConfig = assertSourceIpSessionIdentityConfig();
+// The VM seam (proxy-upstream.ts): read once, here, before any listener.
+// Absent in the Docker runtime; a malformed value refuses the start.
+const PROXY_UPSTREAM = proxyUpstreamFromEnv();
+if (PROXY_UPSTREAM !== undefined) console.log(`proxy: upstream connections go through ${PROXY_UPSTREAM.proxyUrl}`);
 // Audit mode: the marker is host-written via root docker exec into a
 // root-owned tmpfs dir this UID-1001 process can only read; the spool is the
 // UID-1001 → root observation channel; the audit snapshot is the supervisor's
@@ -462,6 +467,7 @@ const blockedLeaf = await generateProxyLeaf({ cert, key }, "blocked.invalid");
 let refusedProxyAuthMetadata = 0;
 const server = await createMockttpAdapter({
   admissions: admissionRegistry,
+  ...(PROXY_UPSTREAM === undefined ? {} : { upstream: PROXY_UPSTREAM }),
   cert,
   key,
   missingAdmissionResponse,

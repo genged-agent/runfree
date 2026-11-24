@@ -43,7 +43,6 @@ import {
   type ProxyRuntime,
   proxyRuntime,
   type ProxyRuntimeState,
-  removeProxyRuntimeToken,
   retractPersistedTokenReceipts,
   saveTokenConfig,
   saveTokenSource,
@@ -73,6 +72,7 @@ import {
   settleHostSignals,
 } from "./credential-cancellation.ts";
 import { type CredentialReadInput } from "./credential-source-reader.ts";
+import { runtimeBackend } from "../runtime/backend.ts";
 import {
   TOKEN_SYNC_DEFERRED_STATUS,
   TOKEN_SYNC_REPREPARE_STATUS,
@@ -628,7 +628,7 @@ export function revokeDesiredCredentialState(name: string): "removed" | "not-pre
   let present = false;
   withTokenStoreLock(() => {
     if (runtime.id) {
-      removeProxyRuntimeToken(runtime.id, name);
+      runtimeBackend().removeToken(runtime.id, name);
       present = true;
     }
     const config = loadTokenConfig();
@@ -683,7 +683,7 @@ export async function credentialClearSourceIntent(input: CredentialClearSourceIn
     let proxyValue: "removed" | "none held" = "none held";
     if (runtime.id) {
       try {
-        removeProxyRuntimeToken(runtime.id, input.name);
+        runtimeBackend().removeToken(runtime.id, input.name);
         proxyValue = "removed";
       } catch (error) {
         die([
