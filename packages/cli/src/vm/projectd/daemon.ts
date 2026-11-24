@@ -14,9 +14,10 @@
 // Sessions are connection-scoped (VM-PD-4, VM-PD-4a): a session lives as long
 // as the connection that added it; when it closes, the session table kills
 // its agent VMs and removes their sessions (sessions.ts, WP2.6). The session
-// table launches each agent VM inside addSession (agent-vm.ts, WP3.1; its
-// boot proof and attach are WP3.3); a daemon started without a session table
-// refuses session ops with `not-built`. The shared proxy VM (proxy-vm.ts,
+// table launches each agent VM inside addSession (agent-vm.ts: boot proof,
+// netns proof and muxes before the reply, WP3.1, WP3.3); a connection that
+// closes while its VM starts aborts that launch at once. A daemon started
+// without a session table refuses session ops with `not-built`. The shared proxy VM (proxy-vm.ts,
 // WP2.4) boots on the first op that needs it (`setPolicy`, `addSession`,
 // `restart`), never at daemon start; its ops are in proxy-ops.ts.
 // `openStream` turns its connection into that stream's raw bytes after the
@@ -136,7 +137,7 @@ function leftoverSocket(socketPath: string): "none" | "socket" {
     throw error;
   }
   if (stat.isSocket()) return "socket";
-  refuse(`${socketPath} is not a socket; something else is in its place. Remove it and run runfree again.`);
+  refuse(`${socketPath} is not a socket; something else is in its place. Remove it and run \`runfree\` again.`);
 }
 
 type Client = {
@@ -217,7 +218,7 @@ export class Projectd {
     assertVmSocketBudget(paths.vmDir, options.platform ?? process.platform);
     assertVmFolder(paths.vmDir, deps.owner);
     if (!deps.holdsLock(paths.lock, deps.pid)) {
-      refuse(`process ${deps.pid} does not hold ${paths.lock}; the daemon runs only under its lock (runfree starts it)`);
+      refuse(`process ${deps.pid} does not hold ${paths.lock}; the daemon runs only under its lock (\`runfree\` starts it)`);
     }
     if (deps.proxyVm !== undefined && !isProjectHash(path.basename(paths.stateDir))) {
       refuse(`the project state folder ${paths.stateDir} is not named by a 12-hex project hash`);

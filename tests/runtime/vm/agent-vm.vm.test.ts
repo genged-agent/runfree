@@ -3,7 +3,8 @@
 //
 //   SessionTable.add ─▶ eligibility, ip-reuse, session file (recording proxy stand-in)
 //     ─▶ AgentVmLauncher: session folder, file-share copies, virtiofsd + QEMU under rfconfine
-//     ─▶ attach (test-only stand-in for WP3.3: waits for the boot proof only)
+//     ─▶ attach (test-only stand-in: the boot and netns proofs, nothing attached; the
+//        last test runs the production attach, session-run.vm.test.ts the whole session)
 //   removeSession / connection closed ─▶ helpers gone ─▶ folder gone ─▶ file and eligibility deleted
 //
 // A launch and teardown check only: the guest side of the shares (mounts,
@@ -15,7 +16,8 @@ import path from "node:path";
 import { SESSION_ELIGIBILITY_PATH } from "@runfree/runtime-contracts/session-file";
 import { afterAll, afterEach, describe, expect, test } from "vitest";
 
-import { type AgentVmAttach, AgentVmLauncher, defaultAgentVmDeps, notBuiltAttach } from "../../../packages/cli/src/vm/agent-vm.ts";
+import { type AgentVmAttach, AgentVmLauncher, createAgentVmAttach, defaultAgentVmAttachDeps, defaultAgentVmDeps } from "../../../packages/cli/src/vm/agent-vm.ts";
+import { captureExec } from "../../../packages/cli/src/vm/exec-client.ts";
 import { QEMU_BINARY } from "../../../packages/cli/src/vm/confine.ts";
 import { confinedHelperPid } from "../../../packages/cli/src/vm/helper-pid.ts";
 import { proveEmptyNetns } from "../../../packages/cli/src/vm/netns-proof.ts";
@@ -42,7 +44,7 @@ const uid = process.getuid?.() ?? -1;
 
 type Seen = { folder: string; qemu: number; virtiofsd: number };
 
-/** Test-only stand-in for WP3.3: the boot proof, and the netns proof of both helpers (VM-CF-3), nothing attached. */
+/** Test-only stand-in for the attach: the boot proof, and the netns proof of both helpers (VM-CF-3), nothing attached. */
 function proofOnlyAttach(seen: Seen[]): AgentVmAttach {
   return async (vm) => {
     await waitFor("the agent VM's boot proof", () => vm.console().proof !== "pending" || undefined, 60_000);
@@ -174,12 +176,15 @@ describe("agent VM launch inside addSession (WP3.1)", () => {
     expect(sessionEntries()).toEqual([]);
   });
 
-  test("production today (WP3.3 not built): addSession fails, nothing runs and nothing is left", async () => {
-    const h = harness(notBuiltAttach);
+  test("the production attach (WP3.3): boot proof, netns proofs and muxes, so an exec over openStream runs in the VM", async () => {
+    const h = harness(createAgentVmAttach(defaultAgentVmAttachDeps(() => undefined)));
     const reply = await h.table.add({}, body(4));
-    expect(reply).toMatchObject({ ok: false, code: "session-failed", message: expect.stringMatching(/WP3.3/) });
-    expect(h.children.size).toBe(0);
+    if (!reply.ok) throw new Error(`addSession refused: ${reply.code} ${reply.message}`);
+    const stream = h.table.openStream({ key: reply.key, service: "exec" });
+    if ("ok" in stream) throw new Error(`openStream refused: ${stream.message}`);
+    const r = await captureExec(stream, { argv: ["/run/rf/busybox", "id", "-u"], uid: 1000, gid: 1000, cwd: "/", env: { PATH: "/run/rf" } }, { label: "id", timeoutMs: 20_000 });
+    expect(r.stdout.toString()).toBe("1000\n");
+    await h.table.stopAll("test end");
     expect(sessionEntries()).toEqual([]);
-    expect(h.events).toEqual(["put eligibility", "put ip-reuse", "put file", "remove file", "remove eligibility"]);
   });
 });

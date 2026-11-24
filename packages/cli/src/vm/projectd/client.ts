@@ -56,17 +56,25 @@ export class ProjectdHungError extends CliError {
 /** One open connection to the daemon: requests in order, one reply each. */
 export class ProjectdConnection {
   readonly socket: net.Socket;
+  /** Settles once the connection closed, by either end. */
+  readonly closed: Promise<void>;
   #buffer: Buffer[] = [];
   #bufferBytes = 0;
   #waiters: { resolve(reply: ProjectdReply): void; reject(error: Error): void }[] = [];
   #closedError: Error | undefined;
   #hello: HelloReply | undefined;
+  /** Set by `openStream`: the next reply ends the line protocol on this connection. */
+  #streamNext = false;
+  readonly #onDataListener = (chunk: Buffer): void => this.#onData(chunk);
+  readonly #onErrorListener = (error: Error): void => this.#fail(error);
+  readonly #onCloseListener = (): void => this.#fail(new ProjectdClosedError("the project daemon closed the connection"));
 
   constructor(socket: net.Socket) {
     this.socket = socket;
-    socket.on("data", (chunk: Buffer) => this.#onData(chunk));
-    socket.on("error", (error) => this.#fail(error));
-    socket.on("close", () => this.#fail(new ProjectdClosedError("the project daemon closed the connection")));
+    this.closed = new Promise((resolve) => socket.once("close", () => resolve()));
+    socket.on("data", this.#onDataListener);
+    socket.on("error", this.#onErrorListener);
+    socket.on("close", this.#onCloseListener);
   }
 
   get hello(): HelloReply | undefined {
@@ -93,7 +101,18 @@ export class ProjectdConnection {
         this.socket.destroy();
         return;
       }
-      waiter.resolve(parseProjectdReply(line));
+      const reply = parseProjectdReply(line);
+      if (this.#streamNext && reply.ok) {
+        // D29: from here on the connection is the stream's raw bytes, never replies.
+        this.socket.off("data", this.#onDataListener);
+        this.socket.pause();
+        const rest = chunk.subarray(start);
+        if (rest.length > 0) this.socket.unshift(Buffer.from(rest));
+        waiter.resolve(reply);
+        return;
+      }
+      this.#streamNext = false;
+      waiter.resolve(reply);
     }
     const rest = chunk.subarray(start);
     this.#bufferBytes += rest.length;
@@ -153,6 +172,31 @@ export class ProjectdConnection {
     }
     this.#hello = hello;
     return hello;
+  }
+
+  /**
+   * openStream (D29): one reply line, then this connection is the stream.
+   * Resolves to the raw socket (paused; the caller reads it) once the daemon
+   * said ok; a refusal throws and leaves the connection for requests. Only
+   * one request may be in flight.
+   */
+  async openStream(body: Readonly<{ key: string; service: "exec" | "ingress"; port?: number }>, timeoutMs?: number): Promise<net.Socket> {
+    if (this.#waiters.length > 0) throw new Error("openStream needs an idle connection");
+    this.#streamNext = true;
+    let reply: ProjectdReply;
+    try {
+      reply = await this.request({ op: "openStream", ...body }, timeoutMs);
+    } catch (error) {
+      this.close();
+      throw error;
+    }
+    if (!reply.ok) {
+      this.#streamNext = false;
+      throw new CliError(`the project daemon refused the ${body.service} stream: ${String(reply.message ?? reply.code ?? "no reason")}`);
+    }
+    this.socket.off("error", this.#onErrorListener);
+    this.socket.off("close", this.#onCloseListener);
+    return this.socket;
   }
 
   close(): void {

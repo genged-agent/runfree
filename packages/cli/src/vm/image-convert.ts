@@ -57,7 +57,7 @@ const IMAGE_ID = /^sha256:([0-9a-f]{64})$/;
 const TEMP_PREFIX = ".convert-";
 const TEMP_NAME = /^\.convert-([0-9a-f]{6})\.(?:pid|ext4|console|config)$/;
 const DOCKER_TIMEOUT_MS = 60_000;
-const DESTROY_RECLAIM = "Free disk space, or run `runfree destroy` in a project you no longer use, then run runfree again.";
+const DESTROY_RECLAIM = "Free disk space, or run `runfree destroy` in a project you no longer use, then run \`runfree\` again.";
 
 function refuse(message: string): never {
   throw new CliError(`refusing to convert the project image: ${message}`);
@@ -249,7 +249,7 @@ function ensureImagesDir(stateDir: string): string {
   const st = fs.lstatSync(dir);
   const uid = typeof process.getuid === "function" ? process.getuid() : -1;
   if (st.isSymbolicLink() || !st.isDirectory() || st.uid !== uid || (st.mode & 0o077) !== 0) {
-    refuse(`${dir} is not a private folder of this user (a link, another file, another owner, or open to others). Remove it and run runfree again.`);
+    refuse(`${dir} is not a private folder of this user (a link, another file, another owner, or open to others). Remove it and run \`runfree\` again.`);
   }
   return dir;
 }
@@ -258,7 +258,7 @@ function ensureImagesDir(stateDir: string): string {
 function cachedDisk(file: string): boolean {
   const st = fs.lstatSync(file, { throwIfNoEntry: false });
   if (st === undefined) return false;
-  if (!st.isFile()) refuse(`${file} is not a regular file. Remove it and run runfree again.`);
+  if (!st.isFile()) refuse(`${file} is not a regular file. Remove it and run \`runfree\` again.`);
   return true;
 }
 
@@ -365,7 +365,7 @@ export async function convertImage(o: ImageConvertOptions, deps: ImageConvertDep
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
           timedOut = true;
-          reject(new ConverterTimeLimitError(`refusing to use the project image: converting it took longer than ${Math.round(timeLimitMs / 1000)} s; the converter VM was stopped and its disk deleted. Run runfree again; if it happens again, check that Docker and the disk are not busy.`));
+          reject(new ConverterTimeLimitError(`refusing to use the project image: converting it took longer than ${Math.round(timeLimitMs / 1000)} s; the converter VM was stopped and its disk deleted. Run \`runfree\` again; if it happens again, check that Docker and the disk are not busy.`));
         }, timeLimitMs);
       }),
     ]);

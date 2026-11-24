@@ -146,6 +146,67 @@ describe("connect and hello", () => {
   });
 });
 
+describe("openStream (D29)", () => {
+  /** Answers hello; for openStream, `ok` then raw bytes in the same write, and records what the stream carries after. */
+  async function streamDaemon(refuse: boolean): Promise<{ raw: string[] }> {
+    ensureVmFolder(paths, "linux");
+    const raw: string[] = [];
+    const server = net.createServer((socket) => {
+      sockets.push(socket);
+      let streaming = false;
+      let buf = "";
+      socket.on("data", (c: Buffer) => {
+        if (streaming) {
+          raw.push(c.toString());
+          return;
+        }
+        buf += c.toString();
+        for (let nl = buf.indexOf("\n"); nl >= 0 && !streaming; nl = buf.indexOf("\n")) {
+          const line = JSON.parse(buf.slice(0, nl)) as Record<string, unknown>;
+          buf = buf.slice(nl + 1);
+          if (line.op === "hello") socket.write(`${JSON.stringify({ ok: true, protocol: PROJECTD_PROTOCOL_VERSION, build: "b", proxyBuild: null, pid: 1, sessions: 0, clients: 1 })}\n`);
+          else if (line.op === "openStream" && refuse) socket.write(`${JSON.stringify({ ok: false, code: "unknown-session", message: "no such live session" })}\n`);
+          else if (line.op === "openStream") {
+            streaming = true;
+            // The reply and the first stream bytes arrive in one chunk; a newline in them is data, not a reply.
+            socket.write(`{"ok":true}\nfirst\n{"ok":true}\n`);
+          } else socket.write(`${JSON.stringify({ ok: true, op: line.op })}\n`);
+        }
+      });
+      socket.on("error", () => {});
+    });
+    await new Promise<void>((resolve) => server.listen(paths.socket, resolve));
+    servers.push(server);
+    return { raw };
+  }
+
+  test("one ok line, then the connection is the stream: bytes that came with the reply are the stream's, both ways raw", async () => {
+    const d = await streamDaemon(false);
+    const c = await connectProjectd(paths, "cli-build");
+    if (c === undefined) throw new Error("no daemon");
+    const stream = await c.openStream({ key: "k".repeat(64), service: "exec" });
+    let got = "";
+    stream.on("data", (b: Buffer) => (got += b.toString()));
+    stream.resume();
+    for (let i = 0; i < 100 && got.length < 18; i++) await new Promise((r) => setTimeout(r, 2));
+    expect(got).toBe('first\n{"ok":true}\n');
+    stream.write("raw\nbytes");
+    for (let i = 0; i < 100 && d.raw.join("") !== "raw\nbytes"; i++) await new Promise((r) => setTimeout(r, 2));
+    expect(d.raw.join("")).toBe("raw\nbytes");
+    stream.destroy();
+    await c.closed;
+  });
+
+  test("a refusal throws and leaves the connection for requests", async () => {
+    await streamDaemon(true);
+    const c = await connectProjectd(paths, "cli-build");
+    if (c === undefined) throw new Error("no daemon");
+    await expect(c.openStream({ key: "k".repeat(64), service: "exec" })).rejects.toThrow(/refused the exec stream: no such live session/);
+    expect(await c.request({ op: "status" })).toMatchObject({ ok: true, op: "status" });
+    c.close();
+  });
+});
+
 describe("stop", () => {
   test("no daemon → not-running", async () => {
     expect(await stopProjectd(paths, { build: "b", force: false })).toEqual({ kind: "not-running" });

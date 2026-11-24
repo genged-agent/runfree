@@ -60,6 +60,17 @@ export type AgentVmSpec = Readonly<{
   shares: readonly AgentVmShare[];
 }>;
 
+/**
+ * A file share's file name inside its share folder (VM-AG-5a): a read-only
+ * one is projectd's copy, named like its target; a read-write one is the
+ * file itself in its own folder (`claude-json/claude.json`). The guest binds
+ * `<share root>/<name>/<this>` onto the target. Undefined for a folder share.
+ */
+export function guestShareFile(share: Pick<AgentVmShare, "kind" | "source" | "target" | "readOnly">): string | undefined {
+  if (share.kind !== "file") return undefined;
+  return share.readOnly ? path.posix.basename(share.target) : path.basename(share.source);
+}
+
 /** Docker mount targets the agent VM does not take as a share; the guest makes them itself. */
 export const VM_GUEST_OWNED_TARGETS: readonly string[] = Object.freeze([GUEST_PROXY_CA_DIR]);
 

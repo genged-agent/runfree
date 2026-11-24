@@ -12,9 +12,23 @@ import { Duplex, PassThrough } from "node:stream";
 
 import { afterEach, describe, expect, test, vi } from "vitest";
 
-import { type AgentVmAttach, type AgentVmDeps, AgentVmLauncher, defaultAgentVmDeps, type LaunchedAgentVm, notBuiltAttach, VM_VOLUMES_FOLDER } from "./agent-vm.ts";
+import {
+  type AgentMux,
+  type AgentVmAttach,
+  type AgentVmAttachDeps,
+  type AgentVmDeps,
+  AgentVmLaunchAborted,
+  AgentVmLauncher,
+  createAgentVmAttach,
+  defaultAgentVmDeps,
+  type LaunchedAgentVm,
+  VM_VOLUMES_FOLDER,
+} from "./agent-vm.ts";
 import type { AgentVmShare } from "./agent-vm-spec.ts";
 import { locateVmParts, parseVmPartsManifest } from "./assets.ts";
+import type { BootProof } from "./console.ts";
+import type { HostMuxOptions } from "./mux.ts";
+import { proveEmptyNetns } from "./netns-proof.ts";
 import { ProjectdChildren } from "./projectd/children.ts";
 import type { AgentVmLaunch } from "./projectd/sessions.ts";
 import { projectdPathsForVmDir } from "./projectd/state.ts";
@@ -150,6 +164,7 @@ function setup(o: { attach?: AgentVmAttach; socketAppears?: boolean; host?: Agen
     { name: "m2", kind: "file", source: path.join(stateDir, "claude-json", "claude.json"), target: "/home/agent/.claude.json", readOnly: false },
     { name: "m3", kind: "volume", source: "runfree-0123456789ab_deps", target: "/workspace/node_modules", readOnly: false },
   ];
+  const abort = new AbortController();
   const launch = (over: Partial<AgentVmLaunch["vm"]> = {}): AgentVmLaunch => ({
     slot: 3,
     key: "k".repeat(64),
@@ -157,9 +172,10 @@ function setup(o: { attach?: AgentVmAttach; socketAppears?: boolean; host?: Agen
     launchMode: "interactive",
     vm: { disk, shares, ...over },
     onNetOpen: () => {},
+    signal: abort.signal,
   });
   const sessionEntries = () => fs.readdirSync(vmDir).filter((n) => n.startsWith("s-") || n.startsWith(".trash-"));
-  return { base, assetsRoot, stateDir, vmDir, work, disk, shares, deps, spawned, killed, logs, closed, stuck, launched, launch, sessionEntries, launcher: new AgentVmLauncher(deps) };
+  return { base, assetsRoot, stateDir, vmDir, work, disk, shares, deps, spawned, killed, logs, closed, stuck, launched, launch, abort, sessionEntries, launcher: new AgentVmLauncher(deps) };
 }
 
 const FOLDER = "s-3-ababab";
@@ -318,9 +334,13 @@ describe("launch (D30, D31, VM-AG-5a, VM-AG-6, VM-AG-10)", () => {
 });
 
 describe("failures after the spawn: both helpers killed, the folder removed", () => {
-  test("WP3.3 seam not built (production): the attach refuses, the VM is killed and its folder removed", async () => {
-    const s = setup({ attach: notBuiltAttach });
-    await expect(s.launcher.launch(s.launch())).rejects.toThrow(/not built yet \(VM runtime plan WP3.3\)/);
+  test("a failed attach (boot or netns proof): the VM is killed and its folder removed", async () => {
+    const s = setup({
+      attach: async () => {
+        throw new Error("netns proof failed: interface eth0");
+      },
+    });
+    await expect(s.launcher.launch(s.launch())).rejects.toThrow(/netns proof failed/);
     expect(s.spawned).toHaveLength(2);
     expect(s.spawned.every((c) => c.signalCode === "SIGKILL")).toBe(true);
     expect(s.sessionEntries()).toEqual([]);
@@ -384,6 +404,248 @@ describe("failures after the spawn: both helpers killed, the folder removed", ()
     expect(s.sessionEntries()).toEqual(["s-4-ababab"]);
     await b.kill();
     expect(s.sessionEntries()).toEqual([]);
+  });
+});
+
+describe("abort (user decision 2026-11-24): the session ends while its VM starts", () => {
+  test("during the boot wait: both helpers killed and the folder released at once, though the attach never settles", async () => {
+    let attachCalls = 0;
+    // An attach that ignores the signal: the launcher must not wait on it.
+    const s = setup({
+      attach: () => {
+        attachCalls += 1;
+        return new Promise(() => {});
+      },
+    });
+    const launching = s.launcher.launch(s.launch());
+    for (let i = 0; i < 100 && attachCalls === 0; i++) await new Promise((r) => setTimeout(r, 1));
+    expect(s.spawned).toHaveLength(2);
+    expect(s.sessionEntries()).toEqual([FOLDER]);
+    s.abort.abort();
+    await expect(launching).rejects.toBeInstanceOf(AgentVmLaunchAborted);
+    expect(s.spawned.every((c) => c.signalCode === "SIGKILL")).toBe(true);
+    expect(s.sessionEntries()).toEqual([]);
+  });
+
+  test("an attach that resolves after the abort has its muxes closed", async () => {
+    let resolveAttach: (a: { openCtl(): Duplex; close(): void }) => void = () => {};
+    const s = setup({ attach: () => new Promise((resolve) => (resolveAttach = resolve)) });
+    const launching = s.launcher.launch(s.launch());
+    for (let i = 0; i < 100 && s.spawned.length < 2; i++) await new Promise((r) => setTimeout(r, 1));
+    await new Promise((r) => setTimeout(r, 2));
+    s.abort.abort();
+    await expect(launching).rejects.toBeInstanceOf(AgentVmLaunchAborted);
+    resolveAttach({ openCtl: () => new PassThrough(), close: () => s.closed.push("late muxes") });
+    await new Promise((r) => setImmediate(r));
+    expect(s.closed).toEqual(["late muxes"]);
+  });
+
+  test("during the virtiofsd socket wait: QEMU is never spawned and the folder goes", async () => {
+    const s = setup({ socketAppears: false });
+    const launching = s.launcher.launch(s.launch());
+    await new Promise((r) => setTimeout(r, 5));
+    expect(s.spawned).toHaveLength(1);
+    s.abort.abort();
+    await expect(launching).rejects.toBeInstanceOf(AgentVmLaunchAborted);
+    expect(s.spawned).toHaveLength(1);
+    expect(s.spawned[0]?.signalCode).toBe("SIGKILL");
+    expect(s.sessionEntries()).toEqual([]);
+  });
+
+  test("before the launch: refused before any folder or spawn", async () => {
+    const s = setup();
+    s.abort.abort();
+    await expect(s.launcher.launch(s.launch())).rejects.toBeInstanceOf(AgentVmLaunchAborted);
+    expect(s.spawned).toEqual([]);
+    expect(s.sessionEntries()).toEqual([]);
+  });
+
+  test("a mux violation reported by the attach (vm.kill) stops the VM and names the reason", async () => {
+    let seen: LaunchedAgentVm | undefined;
+    const s = setup({
+      attach: async (vm) => {
+        seen = vm;
+        return { openCtl: () => new PassThrough(), close: () => s.closed.push("muxes") };
+      },
+    });
+    const handle = await s.launcher.launch(s.launch());
+    await (seen as LaunchedAgentVm).kill("mux violation: oversize frame");
+    expect(await handle.exited).toBe("mux violation: oversize frame");
+    expect(s.closed).toEqual(["muxes"]);
+    expect(s.sessionEntries()).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------- attach
+
+type FakeMux = AgentMux & { options: HostMuxOptions; started: boolean; closed: boolean; resyncs: string[]; ready: () => void; fail: (e: Error) => void };
+
+function attachHarness(o: { proof?: BootProof; netns?: (pid: number) => void; muxNeverReady?: boolean } = {}) {
+  const events: string[] = [];
+  const muxes: FakeMux[] = [];
+  let qmpEvents: Parameters<AgentVmAttachDeps["qmp"]>[1] | undefined;
+  let proof: BootProof = "pending";
+  const exited = { resolve: (_why: string) => {} };
+  const kills: string[] = [];
+  const abort = new AbortController();
+  let clock = 0;
+  const deps: AgentVmAttachDeps = {
+    helperPid: (waiter, argv0) => {
+      events.push(`pid:${waiter}:${path.basename(argv0)}`);
+      return waiter + 1;
+    },
+    proveNetns: (pid) => {
+      events.push(`netns:${pid}`);
+      o.netns?.(pid);
+    },
+    mux: (options) => {
+      events.push(`mux:${options.port}`);
+      let ready: () => void = () => {};
+      let fail: (e: Error) => void = () => {};
+      const whenReady = new Promise<void>((res, rej) => {
+        ready = res;
+        fail = rej;
+      });
+      whenReady.catch(() => undefined);
+      const m: FakeMux = {
+        options,
+        started: false,
+        closed: false,
+        resyncs: [],
+        ready,
+        fail,
+        start: () => {
+          m.started = true;
+          if (!o.muxNeverReady) queueMicrotask(() => m.ready());
+        },
+        whenReady: () => whenReady,
+        open: () => {
+          events.push(`open:${options.port}`);
+          return new PassThrough() as never;
+        },
+        resync: (why) => m.resyncs.push(why),
+        close: () => {
+          m.closed = true;
+          events.push(`close:${options.port}`);
+        },
+      };
+      muxes.push(m);
+      return m;
+    },
+    qmp: (p, ev) => {
+      events.push(`qmp:${path.basename(p)}`);
+      qmpEvents = ev;
+      return { start: () => events.push("qmp-start"), close: () => events.push("qmp-close") };
+    },
+    sleep: async () => {
+      clock += 20;
+      if (clock === 100) proof = o.proof ?? "locked";
+      await new Promise((r) => setImmediate(r));
+    },
+    now: () => clock,
+    log: (l) => events.push(`log:${l}`),
+    deadlines: { proofMs: 5_000, helperMs: 1_000, muxMs: 1_000 },
+  };
+  const vm: LaunchedAgentVm = {
+    folder: { name: FOLDER, path: `/vm/${FOLDER}` } as never,
+    side: { kind: "session", sessionDir: `/vm/${FOLDER}` },
+    shares: [],
+    console: () => ({ proof, proofLine: proof === "pending" ? undefined : proof === "locked" ? "[init] LOCKED" : "[init] LOCK-FAILED" }),
+    qemuWaiterPid: 100,
+    virtiofsdWaiterPid: 200,
+    virtiofsdArgv0: "/parts/virtiofsd/ld.so",
+    exited: new Promise<string>((resolve) => (exited.resolve = resolve)),
+    kill: async (why) => {
+      kills.push(why);
+    },
+  };
+  const launch: AgentVmLaunch = { slot: 3, key: "k".repeat(64), agent: "claude", launchMode: "interactive", vm: { disk: "/d", shares: [] }, onNetOpen: (st) => events.push(`net-open:${st.service}`), signal: abort.signal };
+  return { attach: createAgentVmAttach(deps), deps, vm, launch, events, muxes, kills, abort, exited, qmp: () => qmpEvents };
+}
+
+/** A real /proc/<pid>/net view of an empty namespace, with one extra line where asked (S3). */
+function fakeNetns(extra: "interface" | "route" | "address" | "none") {
+  const dev = ["Inter-|   Receive", " face |bytes", "    lo: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0", ...(extra === "interface" ? ["  eth0: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0"] : [])].join("\n");
+  const route = extra === "route" ? "Iface\tDestination\tGateway\neth0\t00000000\t0100000A\n" : "";
+  const inet6 = extra === "address" ? "fe800000000000000000000000000001 02 40 20 80     eth0\n" : "";
+  return (pid: number) => proveEmptyNetns(pid, { readFile: (f) => (f.endsWith("/dev") ? dev : f.endsWith("/route") ? route : inet6) });
+}
+
+describe("attach (WP3.3, review S3)", () => {
+  test("in order: boot proof, both helper pids, netns proof of each, then rf.ctl and rf.net synced, then QMP", async () => {
+    const h = attachHarness();
+    const attached = await h.attach(h.vm, h.launch);
+    const steps = h.events.filter((e) => !e.startsWith("log:"));
+    expect(steps).toEqual(["pid:100:qemu-system-x86_64", "pid:200:ld.so", "netns:101", "netns:201", "mux:rf.ctl", "mux:rf.net", "qmp:qmp", "qmp-start"]);
+    const [ctl, net] = h.muxes as [FakeMux, FakeMux];
+    expect([ctl.options.path, net.options.path]).toEqual([`/vm/${FOLDER}/ctl`, `/vm/${FOLDER}/net`]);
+    expect([ctl.options.vm, net.options.vm]).toEqual(["agent", "agent"]);
+    // rf.net's guest opens go to the relay; rf.ctl's are reset (the table allows none, VM-MX-7).
+    net.options.onOpen({ service: 8080 } as never);
+    expect(h.events.at(-1)).toBe("net-open:8080");
+    attached.openCtl(7000);
+    expect(h.events.at(-1)).toBe("open:rf.ctl");
+    attached.close();
+    expect(h.events.slice(-3)).toEqual(["qmp-close", "close:rf.ctl", "close:rf.net"]);
+  });
+
+  test("first [init] line not LOCKED: refused before any netns proof or mux", async () => {
+    const h = attachHarness({ proof: "not-locked" });
+    await expect(h.attach(h.vm, h.launch)).rejects.toThrow(/did not lock: first \[init\] line "\[init\] LOCK-FAILED"/);
+    expect(h.events.filter((e) => !e.startsWith("log:"))).toEqual([]);
+  });
+
+  for (const extra of ["interface", "route", "address"] as const) {
+    test(`S3: a netns with an extra ${extra} fails the proof: no mux, no QMP, so no exec stream can open (fail-closed)`, async () => {
+      const h = attachHarness({ netns: fakeNetns(extra) });
+      await expect(h.attach(h.vm, h.launch)).rejects.toThrow(/network namespace of helper process 101 is not empty/);
+      expect(h.muxes).toEqual([]);
+      expect(h.events.some((e) => e.startsWith("qmp"))).toBe(false);
+    });
+  }
+
+  test("S3 positive control: the same fake with nothing extra passes", async () => {
+    const h = attachHarness({ netns: fakeNetns("none") });
+    await h.attach(h.vm, h.launch);
+    expect(h.muxes).toHaveLength(2);
+  });
+
+  test("abort during the boot wait: rejected at once, nothing attached", async () => {
+    const h = attachHarness({ proof: "pending" });
+    const attaching = h.attach(h.vm, { ...h.launch });
+    h.abort.abort();
+    await expect(attaching).rejects.toBeInstanceOf(AgentVmLaunchAborted);
+    expect(h.muxes).toEqual([]);
+  });
+
+  test("the VM ending during a wait fails the attach with its reason", async () => {
+    const h = attachHarness();
+    const attaching = h.attach(h.vm, h.launch);
+    h.exited.resolve("QEMU exited (code 1)");
+    await expect(attaching).rejects.toThrow(/ended while waiting for the agent VM's boot proof: QEMU exited \(code 1\)/);
+  });
+
+  test("no mux sync within the deadline: both muxes closed before the rejection", async () => {
+    const h = attachHarness({ muxNeverReady: true });
+    await expect(h.attach(h.vm, h.launch)).rejects.toThrow(/timed out .* mux sync/);
+    expect(h.muxes.map((m) => m.closed)).toEqual([true, true]);
+    expect(h.events.some((e) => e.startsWith("qmp"))).toBe(false);
+  });
+
+  test("VM-MX-2: a violation stops the VM once; QMP port changes after it never re-sync (VM-MX-11)", async () => {
+    const h = attachHarness();
+    await h.attach(h.vm, h.launch);
+    const [ctl, net] = h.muxes as [FakeMux, FakeMux];
+    // Link loss before any violation: a re-sync of that port only.
+    h.qmp()?.onPortChange("port-net", false);
+    expect([ctl.resyncs, net.resyncs]).toEqual([[], ["guest closed port-net"]]);
+    net.options.onViolation?.(new Error("duplicate stream id 1000001") as never);
+    net.options.onViolation?.(new Error("again") as never);
+    ctl.options.onViolation?.(new Error("and on the other port") as never);
+    expect(h.kills).toEqual(["mux violation: duplicate stream id 1000001"]);
+    h.qmp()?.onPortChange("port-ctl", true);
+    h.qmp()?.onPortChange("port-net", true);
+    expect([ctl.resyncs, net.resyncs]).toEqual([[], ["guest closed port-net"]]);
   });
 });
 

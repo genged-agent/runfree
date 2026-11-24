@@ -53,6 +53,7 @@ function harness(over: Partial<SessionTableDeps> = {}) {
   const vms: Vm[] = [];
   const timers: { fn: () => void; ms: number; cleared: boolean }[] = [];
   const logs: string[] = [];
+  const signals: AbortSignal[] = [];
   let clock = Date.parse("2026-11-23T10:00:00.000Z");
   let counter = 0;
   /** Gate the next proxy write of a path prefix: the test resolves it. */
@@ -92,6 +93,7 @@ function harness(over: Partial<SessionTableDeps> = {}) {
     },
     async launchAgentVm(launch) {
       events.push(`launch:${launch.slot}:${launch.launchMode}`);
+      signals.push(launch.signal);
       if (launchGate) await launchGate.promise;
       if (launchFails) throw new Error(launchFails);
       const ended = deferred<string>();
@@ -145,6 +147,7 @@ function harness(over: Partial<SessionTableDeps> = {}) {
     events,
     store,
     vms,
+    signals,
     timers,
     logs,
     gate(prefix: string) {
@@ -404,6 +407,34 @@ describe("session lifetime (VM-PD-4a, D30)", () => {
     expect(h.events.slice(-3)).toEqual(["kill:1", expect.stringMatching(/^remove:file:/), "remove:eligibility"]);
     expect(h.table.size).toBe(0);
     expect(h.timers).toEqual([]);
+  });
+
+  test("connection closed while the VM boots → the launch is aborted at once, before it settles (user decision 2026-11-24)", async () => {
+    const h = harness();
+    const owner = {};
+    const gate = deferred<void>();
+    h.setLaunchGate(gate);
+    const adding = h.table.add(owner, body());
+    await settle();
+    expect(h.signals[0]?.aborted).toBe(false);
+    const ending = h.table.endOwner(owner, "connection closed");
+    // The gate (the launch) has not settled, and the abort already reached it.
+    await settle();
+    expect(h.signals[0]?.aborted).toBe(true);
+    expect(h.events.at(-1)).toBe("launch:1:interactive");
+    gate.resolve();
+    await ending;
+    expect(await adding).toMatchObject({ ok: false, code: "session-failed" });
+    expect(h.table.size).toBe(0);
+  });
+
+  test("a live session's launch signal is never aborted by its own start; removeSession aborts it with the teardown", async () => {
+    const h = harness();
+    const owner = {};
+    const r = await addOk(h, owner);
+    expect(h.signals[0]?.aborted).toBe(false);
+    await h.table.remove(owner, { key: r.key });
+    expect(h.signals[0]?.aborted).toBe(true);
   });
 
   test("a failed boot (boot or netns proof) cuts the relay and removes the file; the slot is not reused", async () => {

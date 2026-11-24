@@ -82,7 +82,7 @@ export class OAuthDisk {
     if (stat !== undefined) {
       if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.uid !== this.#deps.uid || stat.size !== OAUTH_DISK_BYTES) {
         throw new CliError(
-          `refusing to start the proxy VM: ${this.file} is not the 16 MiB OAuth disk Runfree made (a link, another file, or another size). Remove it and run runfree again (MCP OAuth logins start over).`,
+          `refusing to start the proxy VM: ${this.file} is not the 16 MiB OAuth disk Runfree made (a link, another file, or another size). Remove it and run \`runfree\` again (MCP OAuth logins start over).`,
         );
       }
       return this.file;

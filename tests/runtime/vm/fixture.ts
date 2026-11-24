@@ -25,7 +25,10 @@
 //   - stand-in listeners on `projectd.sock`, the proxy folder sockets and a
 //     second session's `ctl`, so the S1 negatives have a live target;
 //   - an install prefix copied from `dist/vm-parts` (`make vm-parts`), so a
-//     test can tamper with its own copy.
+//     test can tamper with its own copy;
+//   - in the image, a stand-in session entry and agent (`STAND_IN_*`) and
+//     `/bin` links to Runfree's busybox for the applets the active-session
+//     inspector calls (WP3.3; the real entry and agents are WP3.4's).
 //
 // Every wait waits on a fact (a socket file, a console proof, a pid, a mux
 // state) with a deadline that only bounds a lost run (plan §2, VM-T-6).
@@ -208,6 +211,44 @@ export function installParts(prefix: string, manifest: VmPartsManifest = devPart
 
 // ------------------------------------------------------------ image
 
+/**
+ * Stand-in for `/usr/local/libexec/runfree/session-entry` (the real one waits
+ * for the proxy's readiness answer; WP3.4 runs it): `[--stdin-file F] agent
+ * args...`, the prompt file as the agent's stdin, as the real entry's final
+ * `exec` does.
+ */
+export const STAND_IN_SESSION_ENTRY = `#!${GUEST_BUSYBOX} sh
+if [ "$1" = --stdin-file ]; then f=$2; shift 2; exec "$@" < "$f"; fi
+exec "$@"
+`;
+
+/**
+ * Stand-in agent, `/rftest/agent MODE`. Prints `started` once running.
+ *   info     id, tty, cwd, RUNFREE_SESSION_ID; exit 7
+ *   cat      stdin to stdout, `err` to stderr; exit 5
+ *   show F   prints F; exit 0
+ *   write F  appends `agent-write` to F; prints the result of a write to ~/.gitconfig; exit 0
+ *   term D   on SIGTERM writes D/got-term and exits 143; else waits
+ *   ignore   ignores SIGTERM and waits
+ *   wait     waits
+ */
+export const STAND_IN_AGENT = `#!${GUEST_BUSYBOX} sh
+B=${GUEST_BUSYBOX}
+mode=$1
+case $mode in
+  term) trap "echo got-term > $2/got-term; exit 143" TERM ;;
+  ignore) trap "" TERM ;;
+esac
+echo started
+case $mode in
+  info) echo "id=$($B id -u):$($B id -g) tty=$($B tty) cwd=$($B pwd) sid=$RUNFREE_SESSION_ID"; exit 7 ;;
+  cat) $B cat; echo err >&2; exit 5 ;;
+  show) $B cat "$2"; exit 0 ;;
+  write) echo agent-write >> "$2" && echo wrote; echo x >> "$HOME/.gitconfig" 2>/dev/null && echo gitconfig-writable || echo gitconfig-readonly; exit 0 ;;
+esac
+while :; do $B sleep 0.1; done
+`;
+
 export type ImageOptions = Readonly<{ hostileInit?: boolean }>;
 
 /**
@@ -224,6 +265,13 @@ export function makeAgentImage(file: string, work: string): void {
   fs.writeFileSync(path.join(tree, "init"), hostile, { mode: 0o755 });
   fs.writeFileSync(path.join(tree, "sbin/init"), hostile, { mode: 0o755 });
   fs.writeFileSync(path.join(tree, "rftest/not-executable"), "#!/run/rf/busybox sh\necho never\n", { mode: 0o644 });
+  // Test-only stand-ins for the base image's session entry and an agent (WP3.3 live), and the
+  // applets `inspect-active-sessions.sh` calls by name, as links to Runfree's busybox.
+  fs.mkdirSync(path.join(tree, "usr/local/libexec/runfree"), { recursive: true });
+  fs.writeFileSync(path.join(tree, "usr/local/libexec/runfree/session-entry"), STAND_IN_SESSION_ENTRY, { mode: 0o755 });
+  fs.writeFileSync(path.join(tree, "rftest/agent"), STAND_IN_AGENT, { mode: 0o755 });
+  fs.mkdirSync(path.join(tree, "bin"));
+  for (const applet of ["sh", "readlink", "tr", "cat", "sed", "head", "sleep"]) fs.symlinkSync(GUEST_BUSYBOX, path.join(tree, "bin", applet));
   for (const tool of [PROBE, GUEST_MUX_OPEN]) {
     if (!fs.existsSync(tool)) throw new Error(`${tool} is missing: run \`cargo build --locked --examples\` in packages/vm-runtime/crates (make test-runtime-vm does)`);
     fs.copyFileSync(tool, path.join(tree, "rftest", path.basename(tool)));

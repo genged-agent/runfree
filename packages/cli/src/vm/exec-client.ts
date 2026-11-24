@@ -176,6 +176,8 @@ export function openExec(transport: Duplex, request: ExecRequest, options: OpenO
   transport.on("data", onData);
   transport.on("end", onEnd);
   transport.on("close", onClose);
+  // A transport handed over paused (a projectd openStream socket) flows from here.
+  transport.resume();
   transport.write(start);
 
   const send = (frame: Buffer): boolean => (settled || transport.writableEnded ? true : transport.write(frame));

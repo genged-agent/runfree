@@ -555,7 +555,7 @@ export function prepareProxyFolder(dir: string, owner?: FolderOwner): void {
   assertVmFolder(dir, owner);
   for (const name of fs.readdirSync(dir)) {
     const file = `${dir}/${name}`;
-    if (!fs.lstatSync(file).isSocket()) throw new CliError(`refusing to start the proxy VM: ${file} is not a socket; remove it and run runfree again`);
+    if (!fs.lstatSync(file).isSocket()) throw new CliError(`refusing to start the proxy VM: ${file} is not a socket; remove it and run \`runfree\` again`);
     fs.unlinkSync(file);
   }
 }

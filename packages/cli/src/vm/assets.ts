@@ -164,13 +164,13 @@ function assertSafeChain(parts: VmParts, fsDeps: VmPartsFs): void {
  */
 export function locateVmParts(manifest: VmPartsManifest | null, execPath: string, fsDeps: VmPartsFs = DEFAULT_VM_PARTS_FS): VmParts {
   if (manifest === null) {
-    refuse("this runfree build carries no VM parts (only the linux-x64 release archive does)");
+    refuse("this Runfree build carries no VM parts (only the linux-x64 release archive does)");
   }
   let real: string;
   try {
     real = fsDeps.realpath(execPath);
   } catch (error) {
-    refuse(`cannot resolve the runfree binary ${execPath}: ${(error as Error).message}`);
+    refuse(`cannot resolve the Runfree binary ${execPath}: ${(error as Error).message}`);
   }
   const { prefix, dir } = vmPartsDir(real, manifest.version);
   const parts: VmParts = { dir, prefix, manifest };

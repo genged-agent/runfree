@@ -97,13 +97,13 @@ export function assertVmFolder(vmDir: string, owner: FolderOwner = currentOwner(
     throw new CliError(`refusing to use the project daemon: cannot read its folder ${vmDir}: ${(error as Error).message}`);
   }
   if (stat.isSymbolicLink() || !stat.isDirectory()) {
-    throw new CliError(`refusing to use the project daemon: ${vmDir} is not a folder (a link or another file is in its place). Remove it and run runfree again.`);
+    throw new CliError(`refusing to use the project daemon: ${vmDir} is not a folder (a link or another file is in its place). Remove it and run \`runfree\` again.`);
   }
   if (stat.uid !== owner.uid) {
-    throw new CliError(`refusing to use the project daemon: ${vmDir} is owned by uid ${stat.uid}, not by this user (uid ${owner.uid}). Remove it and run runfree again.`);
+    throw new CliError(`refusing to use the project daemon: ${vmDir} is owned by uid ${stat.uid}, not by this user (uid ${owner.uid}). Remove it and run \`runfree\` again.`);
   }
   if ((stat.mode & 0o7777) !== 0o700) {
-    throw new CliError(`refusing to use the project daemon: ${vmDir} has mode ${describeMode(stat.mode)}, not 0700. Run chmod 700 ${vmDir} and run runfree again.`);
+    throw new CliError(`refusing to use the project daemon: ${vmDir} has mode ${describeMode(stat.mode)}, not 0700. Run chmod 700 ${vmDir} and run \`runfree\` again.`);
   }
 }
 

@@ -112,6 +112,14 @@ afterEach(() => {
 });
 
 describe("openExec", () => {
+  test("a transport handed over paused (projectd openStream) still delivers the guest's frames", async () => {
+    const { host, guest } = connect();
+    host.pause();
+    const channel = openExec(host, REQUEST, { tty: false });
+    guest.send({ type: "X", status: 4 });
+    expect(await channel.exit).toEqual({ kind: "exited", status: 4 });
+  });
+
   test("sends S first with the request, then stdin, resize, signal and end", async () => {
     const { host, guest } = connect();
     const channel = openExec(host, REQUEST, { tty: false });

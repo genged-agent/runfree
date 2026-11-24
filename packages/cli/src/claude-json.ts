@@ -51,7 +51,7 @@ export function claudeJsonPath(stateDir: string): string {
 
 export class UnsafeClaudeJsonError extends Error {
   constructor(filePath: string, detail: string) {
-    super(`refusing to use ${filePath}: ${detail}; the next runfree launch moves it aside and starts a fresh one`);
+    super(`refusing to use ${filePath}: ${detail}; the next \`runfree\` launch moves it aside and starts a fresh one`);
     this.name = "UnsafeClaudeJsonError";
   }
 }

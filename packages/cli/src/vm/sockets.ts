@@ -82,6 +82,6 @@ export function assertVmSocketBudget(vmDir: string, platform: NodeJS.Platform = 
   if (bytes <= max) return;
   throw new CliError(
     `refusing to start a VM: the VM folder ${vmDir} is too deep for unix sockets: its longest socket path is ${bytes} bytes, over the ${max}-byte limit on ${platform} (by ${bytes - max}). ` +
-      "Set XDG_STATE_HOME to a shorter folder (Runfree keeps its state in $XDG_STATE_HOME/runfree) and run runfree again.",
+      "Set XDG_STATE_HOME to a shorter folder (Runfree keeps its state in $XDG_STATE_HOME/runfree) and run `runfree` again.",
   );
 }

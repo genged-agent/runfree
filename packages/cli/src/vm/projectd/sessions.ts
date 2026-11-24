@@ -10,7 +10,9 @@
 //     ─▶ put ip-reuse/requests/<ip>.json   (binds the address to this key for the proxy's lifetime)
 //     ─▶ put sessions/<key>.json           (real launchMode, lease aliveUntil)
 //     ─▶ relay attached to slot            (egress → session stream 100000+slot only)
-//     ─▶ launchAgentVm                     (WP3.x; the VM's egress opens go to that relay)
+//     ─▶ launchAgentVm                     (agent-vm.ts; the VM's egress opens go to that relay;
+//                                           boot proof and netns proof before it resolves; aborted
+//                                           at once when the session ends while it starts)
 //     ─▶ live: file renewed every 30 s
 //
 //   teardown (removeSession, connection closed, VM ended, daemon stop)
@@ -112,6 +114,13 @@ export type AgentVmLaunch = Readonly<{
   vm: AgentVmSpec;
   /** The agent rf.net mux's guest-open handler: the session's relay. */
   onNetOpen(stream: MuxStream): void;
+  /**
+   * Aborted when the session ends while its VM is still starting (its
+   * connection closed, removeSession, daemon stop): the launch kills the VM
+   * at once, during the boot and netns proof waits too, instead of after the
+   * launch settles (user decision 2026-11-24, plan WP3.3).
+   */
+  signal: AbortSignal;
 }>;
 
 /** One running agent VM (WP3.x). projectd is its helpers' parent (D30). */
@@ -233,6 +242,8 @@ type Session = {
   state: "adding" | "live" | "removing";
   relay?: RelaySession;
   launch?: Promise<AgentVmHandle>;
+  /** Aborts a launch still in flight when the session ends. */
+  readonly abort: AbortController;
   vm?: AgentVmHandle;
   timer?: unknown;
   /** Every proxy write of this session, in order. */
@@ -315,7 +326,7 @@ export class SessionTable {
       containerId: hex(32),
       networkId: this.#d.networkId,
     };
-    const session: Session = { key, slot, ip, owner, agent: input.agent, identity, state: "adding", writes: Promise.resolve() };
+    const session: Session = { key, slot, ip, owner, agent: input.agent, identity, state: "adding", abort: new AbortController(), writes: Promise.resolve() };
     this.#sessions.set(key, session);
     try {
       // F1: widen first, so the proxy admits this agent before its file lands.
@@ -327,7 +338,15 @@ export class SessionTable {
       this.#assertAdding(session);
       const relay = this.#relay.attach(slot);
       session.relay = relay;
-      session.launch = this.#d.launchAgentVm({ slot, key, agent: input.agent, launchMode: identity.launchMode, vm: input.vm, onNetOpen: (s) => relay.onGuestOpen(s) });
+      session.launch = this.#d.launchAgentVm({
+        slot,
+        key,
+        agent: input.agent,
+        launchMode: identity.launchMode,
+        vm: input.vm,
+        onNetOpen: (s) => relay.onGuestOpen(s),
+        signal: session.abort.signal,
+      });
       session.vm = await session.launch;
       this.#assertAdding(session);
       session.state = "live";
@@ -565,6 +584,8 @@ export class SessionTable {
       if (session.timer !== undefined) this.#d.clearInterval(session.timer);
       // SESS-8: cut the relay first; later egress opens are refused.
       session.relay?.detach();
+      // A launch still in flight kills its VM now; it settles once the VM is gone.
+      session.abort.abort(new SessionGone());
       const vm = session.vm ?? (await session.launch?.catch(() => undefined));
       if (vm !== undefined) {
         try {

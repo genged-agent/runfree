@@ -61,7 +61,7 @@ describe("VM-PX-7: the OAuth disk", () => {
     const file = path.join(dir, "proxy-oauth.ext4");
     make(file);
     const { d, calls } = deps();
-    expect(() => new OAuthDisk(dir, d).ensure()).toThrow("Remove it and run runfree again");
+    expect(() => new OAuthDisk(dir, d).ensure()).toThrow("Remove it and run `runfree` again");
     expect(calls).toEqual([]);
     expect(fs.readdirSync(dir)).toEqual(["proxy-oauth.ext4"]);
   });

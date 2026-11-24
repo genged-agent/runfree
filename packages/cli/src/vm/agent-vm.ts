@@ -19,10 +19,18 @@
 //   ─▶ its socket fs/s
 //   QEMU under rfconfine: 2 GiB, 2 vCPUs, disk snapshot=on, one vhost-user-fs tag,
 //     ctl, net and qmp sockets in the session folder (qemu.ts)
-//   ─▶ attach (WP3.3: boot proof, netns proof of QEMU and virtiofsd, then the
-//      rf.ctl and rf.net muxes and QMP; not built here, see `notBuiltAttach`)
+//   ─▶ attach (WP3.3, review S3), each step waiting on a fact with a deadline:
+//        first `[init]` line of this boot is `LOCKED`            else kill
+//        ─▶ netns proof of the QEMU and the virtiofsd process     else kill
+//        ─▶ rf.ctl and rf.net muxes synced (projectd their only client), QMP events
+//      Only then does addSession reply, so no exec stream (shares, session
+//      entry) can reach a VM whose lock or empty network namespace was not proven.
 //
-//   kill (removeSession, connection closed, VM ended, daemon stop)
+//   abort (the session ended while this runs: its connection closed,
+//     removeSession, daemon stop): kill at once, during the waits above too
+//     (user decision 2026-11-24), instead of after the launch settles
+//
+//   kill (removeSession, connection closed, VM ended, mux violation, daemon stop)
 //     muxes closed ─▶ SIGKILL to both helpers ─▶ both gone ─▶ folder removed (inode
 //     checked) ─▶ gc of dead session folders
 //     (a helper that outlives SIGKILL keeps its folder live, unwalked, until it is gone)
@@ -48,14 +56,17 @@ import type { Duplex } from "node:stream";
 
 import { CliError } from "../errors.ts";
 import { canOpenKvmDevice, chooseAccelerator, type VmAccelerator } from "./accel.ts";
-import type { AgentVmShare } from "./agent-vm-spec.ts";
+import { type AgentVmShare, guestShareFile } from "./agent-vm-spec.ts";
 import { locateVmParts, type VmParts, type VmPartsManifest, verifyVmParts, VM_PART_AGENT_INITRD, VM_PART_KERNEL, VM_PART_RFCONFINE, VM_PART_VIRTIOFSD } from "./assets.ts";
 import { type ConfineShare, type ConfineSide, QEMU_BINARY, qemuProfile, virtiofsdProfile } from "./confine.ts";
 import { type BootProof, DEFAULT_CONSOLE_FILE_DEPS } from "./console.ts";
+import { HostMux, type HostMuxOptions } from "./mux.ts";
+import { proveEmptyNetns } from "./netns-proof.ts";
+import { QmpEventClient, type QmpEvents } from "./qmp.ts";
 import { confinedHelperPid } from "./helper-pid.ts";
 import { assertVmHostSupported, CURRENT_VM_HOST, type VmHost } from "./host-support.ts";
 import { VM_PARTS_MANIFEST } from "./parts-manifest.generated.ts";
-import { DEFAULT_QEMU_START_DEPS, startQemu, virtioSerialTransportArgs } from "./qemu.ts";
+import { DEFAULT_QEMU_START_DEPS, MUX_PORT_DEVICE_IDS, muxSocketPath, qmpSocketPath, startQemu, virtioSerialTransportArgs } from "./qemu.ts";
 import { FILE_SHARES_FOLDER, SESSION_CONSOLE_FILE, type SessionFolder, SessionFolders } from "./session-folder.ts";
 import { sessionVmFolderName, VIRTIOFSD_FOLDER, VIRTIOFSD_SOCKET } from "./sockets.ts";
 import { virtiofsdArgv } from "./virtiofs.ts";
@@ -80,6 +91,17 @@ export const AGENT_VM_DEADLINES: AgentVmDeadlines = Object.freeze({
   /** Both helpers gone after SIGKILL. */
   exitMs: 10_000,
 });
+
+export type AgentVmAttachDeadlines = Readonly<{ proofMs: number; helperMs: number; muxMs: number }>;
+/** The proxy VM's values (proxy-vm.ts): each bounds only a lost boot. */
+export const AGENT_VM_ATTACH_DEADLINES: AgentVmAttachDeadlines = Object.freeze({
+  /** The first `[init]` line of this boot. */
+  proofMs: 60_000,
+  /** rfconfine forked the helper and it exec'd its binary. */
+  helperMs: 10_000,
+  /** Both muxes synced with the guest bridge. */
+  muxMs: 60_000,
+});
 const POLL_MS = 20;
 /** How often a helper that outlived its kill is checked again. */
 const STUCK_POLL_MS = 1000;
@@ -98,22 +120,146 @@ export type LaunchedAgentVm = Readonly<{
   virtiofsdArgv0: string;
   /** Settles with why the first helper ended. */
   exited: Promise<string>;
+  /** Kills the VM (both helpers) and removes its folder; `why` becomes the session's end reason. Idempotent. */
+  kill(why: string): Promise<void>;
 }>;
 
-/** The VM after WP3.3's proofs: host streams on its rf.ctl, and the muxes to close on kill. */
+/** The VM after its proofs: host streams on its rf.ctl, and the muxes to close on kill. */
 export type AttachedAgentVm = Readonly<{ openCtl(service: number): Duplex; close(): void }>;
 
 /**
- * WP3.3 seam: boot proof (first `[init]` line `LOCKED`), netns proof of the
- * QEMU and virtiofsd processes, then the rf.ctl and rf.net muxes (rf.net's
- * guest opens go to `launch.onNetOpen`) and QMP. A rejection kills the VM.
+ * Boot proof (first `[init]` line `LOCKED`), netns proof of the QEMU and
+ * virtiofsd processes, then the rf.ctl and rf.net muxes (rf.net's guest
+ * opens go to `launch.onNetOpen`) and QMP. A rejection kills the VM; so does
+ * `launch.signal`.
  */
 export type AgentVmAttach = (vm: LaunchedAgentVm, launch: AgentVmLaunch) => Promise<AttachedAgentVm>;
 
-/** Until WP3.3: no VM is attached without its proofs, so the session fails and the VM is killed. */
-export const notBuiltAttach: AgentVmAttach = async () => {
-  throw new CliError("the agent VM boot proof, netns proof and attach are not built yet (VM runtime plan WP3.3)");
-};
+/** The parts of a `HostMux` the attach uses. */
+export type AgentMux = Pick<HostMux, "start" | "whenReady" | "open" | "resync" | "close">;
+
+export type AgentVmAttachDeps = Readonly<{
+  helperPid(waiterPid: number, argv0: string): number | undefined;
+  /** VM-CF-3: throws unless the pid's network namespace carries nothing. */
+  proveNetns(pid: number): void;
+  mux(o: HostMuxOptions): AgentMux;
+  qmp(path: string, events: QmpEvents): Readonly<{ start(): void; close(): void }>;
+  sleep(ms: number): Promise<void>;
+  now(): number;
+  log(line: string): void;
+  deadlines?: Partial<AgentVmAttachDeadlines>;
+}>;
+
+/** The session ended while its VM was starting (`launch.signal`). */
+export class AgentVmLaunchAborted extends CliError {
+  constructor() {
+    super("the session ended while its agent VM was starting; the VM was stopped");
+    this.name = "AgentVmLaunchAborted";
+  }
+}
+
+/**
+ * The attach of one agent VM, in this order (review S3); nothing reaches
+ * the guest before both proofs pass, and a failed step leaves no mux or QMP
+ * client running (the launcher then kills the VM):
+ *
+ *   first `[init]` line LOCKED ─▶ QEMU and virtiofsd pids ─▶ netns proof of each
+ *   ─▶ rf.ctl (guest opens nothing, VM-MX-7) and rf.net (egress → the relay) synced ─▶ QMP
+ *
+ * After it resolves: a mux violation (VM-MX-2) stops the VM at once and is
+ * never followed by a re-sync or reconnect (VM-MX-11); a guest port change
+ * reported by QMP (link loss, VM-MX-10) re-syncs that port's mux.
+ */
+export function createAgentVmAttach(deps: AgentVmAttachDeps): AgentVmAttach {
+  const deadlines = { ...AGENT_VM_ATTACH_DEADLINES, ...deps.deadlines };
+  return async (vm, launch) => {
+    let ended: string | undefined;
+    void vm.exited.then((why) => (ended = why));
+    const until = async <T>(what: string, ms: number, check: () => T | undefined): Promise<T> => {
+      const end = deps.now() + ms;
+      for (;;) {
+        if (launch.signal.aborted) throw new AgentVmLaunchAborted();
+        if (ended !== undefined) throw new Error(`the agent VM ended while waiting for ${what}: ${ended}`);
+        const value = check();
+        if (value !== undefined) return value;
+        if (deps.now() >= end) throw new Error(`timed out after ${ms} ms waiting for ${what}`);
+        await deps.sleep(POLL_MS);
+      }
+    };
+
+    // 1. Kernel lock: the first `[init]` line of this boot (VM-AG-4).
+    await until("the agent VM's boot proof", deadlines.proofMs, () => vm.console().proof !== "pending" || undefined);
+    const { proof, proofLine } = vm.console();
+    if (proof !== "locked") throw new CliError(`the agent VM kernel did not lock: first [init] line ${JSON.stringify(proofLine ?? "")}`);
+    // 2. Netns proof of both helpers (VM-CF-3), before any attach.
+    const qemuPid = await until("QEMU under rfconfine", deadlines.helperMs, () => deps.helperPid(vm.qemuWaiterPid, QEMU_BINARY));
+    const fsPid = await until("virtiofsd under rfconfine", deadlines.helperMs, () => deps.helperPid(vm.virtiofsdWaiterPid, vm.virtiofsdArgv0));
+    deps.proveNetns(qemuPid);
+    deps.proveNetns(fsPid);
+    if (launch.signal.aborted) throw new AgentVmLaunchAborted();
+
+    // 3. The two muxes and QMP events. From here a failure closes them before it rejects.
+    const dir = vm.folder.path;
+    let closed = false;
+    let violated = false;
+    const onViolation = (error: Error): void => {
+      if (violated || closed) return;
+      violated = true;
+      deps.log(`agent VM ${vm.folder.name}: mux violation, stopping the VM: ${error.message}`);
+      void vm.kill(`mux violation: ${error.message}`);
+    };
+    const ctl = deps.mux({ path: muxSocketPath(dir, "rf.ctl"), vm: "agent", port: "rf.ctl", onOpen: (s) => s.destroy(), onViolation });
+    const net = deps.mux({ path: muxSocketPath(dir, "rf.net"), vm: "agent", port: "rf.net", onOpen: (s) => launch.onNetOpen(s), onViolation });
+    let qmp: Readonly<{ start(): void; close(): void }> | undefined;
+    const close = (): void => {
+      closed = true;
+      qmp?.close();
+      ctl.close();
+      net.close();
+    };
+    try {
+      ctl.start();
+      net.start();
+      let synced = false;
+      void Promise.all([ctl.whenReady(), net.whenReady()]).then(
+        () => (synced = true),
+        () => undefined,
+      );
+      await until("the agent VM's rf.ctl and rf.net mux sync", deadlines.muxMs, () => {
+        if (violated) throw new Error("a mux violation during the sync");
+        return synced || undefined;
+      });
+      qmp = deps.qmp(qmpSocketPath(dir), {
+        onPortChange: (id, open) => {
+          // Link loss only (VM-MX-11): never after a violation, never once closed.
+          const mux = id === MUX_PORT_DEVICE_IDS["rf.ctl"] ? ctl : id === MUX_PORT_DEVICE_IDS["rf.net"] ? net : undefined;
+          if (mux === undefined || violated || closed) return;
+          deps.log(`agent VM ${vm.folder.name}: serial port ${id} ${open ? "opened" : "closed"} by the guest: re-sync`);
+          mux.resync(`guest ${open ? "opened" : "closed"} ${id}`);
+        },
+        log: deps.log,
+      });
+      qmp.start();
+    } catch (error) {
+      close();
+      throw error;
+    }
+    return Object.freeze({ openCtl: (service: number) => ctl.open(service), close });
+  };
+}
+
+/** Production attach deps: the real netns proof, `HostMux`, QMP. */
+export function defaultAgentVmAttachDeps(log: (line: string) => void): AgentVmAttachDeps {
+  return {
+    helperPid: (waiter, argv0) => confinedHelperPid(waiter, argv0),
+    proveNetns: (pid) => proveEmptyNetns(pid),
+    mux: (options) => new HostMux(options),
+    qmp: (socketPath, events) => new QmpEventClient(socketPath, events),
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    now: () => Date.now(),
+    log,
+  };
+}
 
 export type AgentVmDeps = Readonly<{
   paths: ProjectdPaths;
@@ -182,7 +328,7 @@ function checkOwnFolder(source: string, uid: number): void {
     listing.closeSync();
   }
   if (names.length !== 1 || names[0] !== path.basename(source)) {
-    refuse(`${dir} must hold only ${path.basename(source)} to be shared read-write; run runfree again, which moves anything else aside`);
+    refuse(`${dir} must hold only ${path.basename(source)} to be shared read-write; run \`runfree\` again, which moves anything else aside`);
   }
 }
 
@@ -278,11 +424,17 @@ export class AgentVmLauncher {
     this.#deadlines = { ...AGENT_VM_DEADLINES, ...deps.deadlines };
   }
 
-  /** SessionHooks.launchAgentVm: resolves once the VM is attached; on any failure the VM and its folder are gone first. */
+  /**
+   * SessionHooks.launchAgentVm: resolves once the VM is attached; on any
+   * failure the VM and its folder are gone first. An abort of
+   * `launch.signal` kills the VM at once, whatever step is running.
+   */
   async launch(launch: AgentVmLaunch): Promise<AgentVmHandle> {
     const d = this.#d;
     const { disk, shares } = launch.vm;
+    const { signal } = launch;
     // Refusals.
+    if (signal.aborted) throw new AgentVmLaunchAborted();
     assertVmHostSupported(d.host);
     const parts = d.parts();
     const [rfconfine, assetDir, kernel, initrd] = verifyVmParts(parts, [VM_PART_RFCONFINE, VM_PART_VIRTIOFSD, VM_PART_KERNEL, VM_PART_AGENT_INITRD]);
@@ -308,24 +460,36 @@ export class AgentVmLauncher {
     const helpers: Helper[] = [];
     let attached: AttachedAgentVm | undefined;
     let killing: Promise<void> | undefined;
-    const kill = (): Promise<void> => {
+    let stopReason: string | undefined;
+    // Rejects once the launch is aborted or the VM is killed (a mux violation during the attach).
+    let onStopped: (error: Error) => void = () => {};
+    const abortedOrKilled = new Promise<never>((_, reject) => (onStopped = reject));
+    abortedOrKilled.catch(() => undefined);
+    const kill = (why?: string): Promise<void> => {
+      stopReason ??= why;
       killing ??= this.#kill(folder, helpers, () => attached?.close());
+      onStopped(new Error(stopReason ?? "the agent VM was stopped while it started"));
       return killing;
+    };
+    // The session ended while this runs: kill now, not once the launch settles.
+    const onAbort = (): void => {
+      onStopped(new AgentVmLaunchAborted());
+      void kill("the session ended while its VM was starting");
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    const aborted = (): void => {
+      if (signal.aborted) throw new AgentVmLaunchAborted();
     };
     try {
       const served = shares.map((s) => {
         const hostPath = shareHostPath(s, folder.path, volumes);
         // The file's name inside the share: the copy is named like its target, the read-write file keeps its own name.
-        let file: string | undefined;
-        if (s.kind === "file" && s.readOnly) {
-          file = path.posix.basename(s.target);
-          copyFileShare(s.source, hostPath, file);
-        } else if (s.kind === "file") {
-          file = path.basename(s.source);
-        }
+        const file = guestShareFile(s);
+        if (s.kind === "file" && s.readOnly) copyFileShare(s.source, hostPath, file as string);
         return Object.freeze({ name: s.name, hostPath, readOnly: s.readOnly, target: s.target, kind: s.kind, ...(file === undefined ? {} : { file }) });
       });
       d.folders.check(folder);
+      aborted();
 
       // virtiofsd first: QEMU connects to its socket at start.
       const fsSocket = path.join(folder.path, VIRTIOFSD_SOCKET);
@@ -334,9 +498,11 @@ export class AgentVmLauncher {
       const virtiofsd = track(d.children.spawnConfined({ rfconfine, profile: fsProfile, command: fsCommand }), fsCommand[0] as string, "virtiofsd");
       helpers.push(virtiofsd);
       await this.#until("virtiofsd's socket", () => {
+        aborted();
         if (virtiofsd.closed) throw new Error(virtiofsd.why ?? "virtiofsd exited");
         return d.isSocket(fsSocket) || undefined;
       });
+      aborted();
 
       let qemuChild: ChildProcess | undefined;
       const started = startQemu(
@@ -378,22 +544,35 @@ export class AgentVmLauncher {
         virtiofsdWaiterPid: virtiofsd.child.pid ?? -1,
         virtiofsdArgv0: virtiofsd.argv0,
         exited,
+        kill: (why: string) => kill(why),
       });
-      attached = await d.attach(vm, launch);
+      // The attach honours the signal too; the race keeps an abort from waiting on it either way.
+      const attaching = d.attach(vm, launch);
+      attaching.then(
+        (late) => {
+          if (killing !== undefined) late.close();
+        },
+        () => undefined,
+      );
+      attached = await Promise.race([attaching, abortedOrKilled]);
+      aborted();
+      if (killing !== undefined) throw new Error(stopReason ?? "the agent VM was stopped while it started");
       d.log(`agent VM ${folder.name} started: ${served.length} share(s), ${AGENT_VM_MEMORY_MIB} MiB, ${AGENT_VM_CPUS} vCPUs`);
       const ready = attached;
       return Object.freeze({
         openCtl: (service: number) => ready.openCtl(service),
-        kill,
+        kill: () => kill(),
         // Killed or ended by itself: the folder is gone once this settles.
         exited: exited.then(async (why) => {
           await kill();
-          return why;
+          return stopReason ?? why;
         }),
       });
     } catch (error) {
       await kill();
       throw error;
+    } finally {
+      signal.removeEventListener("abort", onAbort);
     }
   }
 
@@ -449,10 +628,11 @@ export class AgentVmLauncher {
  * Production side effects: parts next to the installed runfree (hashed before
  * each launch, VM-AST-3), KVM only (D27; the daemon's env is allowlisted, so
  * `RUNFREE_VM_ACCEL` never reaches it), helpers as projectd's children under
- * `rfconfine run <projectd pid>`. The attach step is WP3.3's.
+ * `rfconfine run <projectd pid>`, the real boot proof, netns proof, muxes
+ * and QMP (`defaultAgentVmAttachDeps`).
  */
 export function defaultAgentVmDeps(
-  o: Readonly<{ paths: ProjectdPaths; uid: number; children: ProjectdChildren; log(line: string): void; execPath?: string; manifest?: VmPartsManifest | null; attach?: AgentVmAttach }>,
+  o: Readonly<{ paths: ProjectdPaths; uid: number; children: ProjectdChildren; log(line: string): void; execPath?: string; manifest?: VmPartsManifest | null; attach?: AgentVmAttach; deadlines?: Partial<AgentVmDeadlines> }>,
 ): AgentVmDeps {
   const manifest = o.manifest === undefined ? VM_PARTS_MANIFEST : o.manifest;
   const execPath = o.execPath ?? process.execPath;
@@ -497,7 +677,8 @@ export function defaultAgentVmDeps(
     },
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     now: () => Date.now(),
-    attach: o.attach ?? notBuiltAttach,
+    attach: o.attach ?? createAgentVmAttach(defaultAgentVmAttachDeps(o.log)),
     log: o.log,
+    ...(o.deadlines === undefined ? {} : { deadlines: o.deadlines }),
   };
 }
