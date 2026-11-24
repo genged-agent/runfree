@@ -2183,11 +2183,15 @@ export function proxyRuntime(): ProxyRuntime {
 /**
  * Re-observes the exact proxy a locked sync is acting on. The baseline's
  * incarnation is the reading before the batch, so a restart since the
- * baseline was proved cannot pass.
+ * baseline was proved cannot pass. `timedOut`: a Docker call was cut at its
+ * time bound, so the reading proves nothing either way (a failed call, such
+ * as one naming a container that is gone, is not this).
  */
-function observeExactProxyRuntime(baseline: ProxyRuntime): ProxyRuntime {
-  if (!baseline.id || !baseline.startedAt) return { state: "proxy-unreachable", ...(baseline.id ? { id: baseline.id } : {}) };
-  return proxyRuntimeFromObservation(observeCredentialRuntime({
+function observeExactProxyRuntime(baseline: ProxyRuntime): Readonly<{ runtime: ProxyRuntime; timedOut: boolean }> {
+  if (!baseline.id || !baseline.startedAt) {
+    return { runtime: { state: "proxy-unreachable", ...(baseline.id ? { id: baseline.id } : {}) }, timedOut: false };
+  }
+  const result = observeCredentialRuntime({
     phase: "locked-sync",
     proxyId: baseline.id,
     sections: ["validation-marker"],
@@ -2195,7 +2199,8 @@ function observeExactProxyRuntime(baseline: ProxyRuntime): ProxyRuntime {
     docker: adminDockerClient(),
     isTokenName,
     before: baseline.startedAt,
-  }), baseline.id).runtime;
+  });
+  return { runtime: proxyRuntimeFromObservation(result, baseline.id).runtime, timedOut: result.kind === "unavailable" && result.timedOut === true };
 }
 
 function runtimeStateMessage(state: ProxyRuntimeState, validationMessage?: string): string {
@@ -3545,7 +3550,15 @@ function syncTokensUnderLock(
             || Date.now() < Date.parse(rebind.recovery.allowance.lastObservedAt)))) {
         throw new EffectiveControlSelectionChanged("proxy replacement receipt or recovery allowance changed before credential write; resume runtime recover");
       }
-      const observed = observeExactProxyRuntime(exactRuntime);
+      const { runtime: observed, timedOut } = observeExactProxyRuntime(exactRuntime);
+      // A sync under the held lifecycle lock bounds every Docker call by what
+      // is left of its allowance; a re-observation cut there proves no
+      // change, so it defers before the effect, and the unlocked source-truth
+      // sync re-observes the proxy. A store that did change, a restart, or a
+      // proxy that is gone is refused below.
+      if (deferring && timedOut) {
+        throw new TokenSyncDeferredError("the exact proxy could not be re-observed within its time bound before a credential write");
+      }
       if (observed.state !== "ready" || observed.storeGeneration !== exactRuntime.storeGeneration
         || (readEffectiveControlPlaneV2(stateDir())?.selection.proxyContainerId ?? exactRuntime.id) !== exactRuntime.id) {
         throw new EffectiveControlSelectionChanged("exact proxy or token store changed during credential resolution; retry sync against fresh runtime evidence");

@@ -565,6 +565,14 @@ function installTokenSyncDockerFake(options: { composeProject?: string; onMarker
   // /run, materialized from this fake's state, so the parser reads exactly
   // the bytes a proxy would emit.
   const fakeCredentialObservationBatch = (script: string, env: NodeJS.ProcessEnv): SpawnSyncReturns<string> => {
+    // The locked sync's exact re-observation before an effect reads the
+    // marker alone. FAKE_DOCKER_FENCE: `timeout` cuts that call at its time
+    // bound; `marker-swap` serves a replaced store's marker to it; `restart`
+    // restarts the proxy (FAKE_DOCKER_RESTART_ON_STATUS_ARM, a path that must
+    // not exist) while it is read.
+    const fence = !script.includes("held-token-names") && !script.includes("firewall-status") ? env.FAKE_DOCKER_FENCE : undefined;
+    if (fence === "timeout") return spawnTimeoutResult("docker");
+    if (fence === "restart" && env.FAKE_DOCKER_RESTART_ON_STATUS_ARM) fs.writeFileSync(`${env.FAKE_DOCKER_RESTART_ON_STATUS_ARM}.restarted`, "");
     // A transient failure of the exec that lists the held tokens.
     if (env.FAKE_DOCKER_SECRET_LIST_STATUS && script.includes("held-token-names")) {
       return spawnResult({ status: Number(env.FAKE_DOCKER_SECRET_LIST_STATUS), stderr: "transient exec failure\n" });
@@ -589,7 +597,7 @@ function installTokenSyncDockerFake(options: { composeProject?: string; onMarker
         // Simulates the proxy's token store being replaced once the trigger
         // file exists (the fake `op` creates its log on first resolution).
         const swapTrigger = env.FAKE_DOCKER_MARKER_SWAP_AFTER ?? env.FAKE_DOCKER_MARKER_SWAP_FLAG;
-        fs.writeFileSync(at("/run/runfree-runtime-validation.json"), swapTrigger && fs.existsSync(swapTrigger)
+        fs.writeFileSync(at("/run/runfree-runtime-validation.json"), fence === "marker-swap" || (swapTrigger && fs.existsSync(swapTrigger))
           ? JSON.stringify({ ...JSON.parse(validationMarkerJson), proofVersion: 999 })
           : env.FAKE_DOCKER_VALIDATION_MARKER_JSON ?? validationMarkerJson);
       }
@@ -4361,6 +4369,96 @@ describe("convergent proxy token store", () => {
         }, { ...opEnv(fakeDocker, hostOpBin), ...ackEnv }, launchState());
         expect(reclaimed.status, reclaimed.stderr).toBe(0);
         expect(tokenWrites(fakeDocker.dockerLog)).toBe(writesBefore + 1);
+      });
+
+      // A call cut at the hold allowance proves nothing about the proxy: the
+      // sync defers before the write, and the unlocked order re-observes.
+      test("a pre-write re-observation cut at its time bound defers before any write; the next sync publishes", async () => {
+        const { fakeDocker, hostOpBin, ackEnv } = await coldLaunch();
+        const populated = await runAdmin(() => credentialSyncIntent(syncInput), { ...opEnv(fakeDocker, hostOpBin), ...ackEnv });
+        expect(populated.status, populated.stderr).toBe(0);
+        const receiptsBefore = fs.readFileSync(receiptsFilePath(), "utf8");
+        const writesBefore = tokenWrites(fakeDocker.dockerLog);
+        // The held value must be due, so the sync reaches a write and its fence.
+        const [receipt] = readReceiptsFile();
+        fs.writeFileSync(receiptsFilePath(), `${JSON.stringify({ schemaVersion: 1, receipts: [{ ...receipt, resolvedAt: Date.now() - 16 * 60 * 1000 }] })}\n`);
+        const staleReceipts = fs.readFileSync(receiptsFilePath(), "utf8");
+        expect(staleReceipts).not.toBe(receiptsBefore);
+
+        const cut = await runAdmin(async () => {
+          prepareRuntimeTokenSources();
+          await credentialSyncIntent(coldSync());
+        }, { ...opEnv(fakeDocker, hostOpBin), ...ackEnv, FAKE_DOCKER_FENCE: "timeout" }, launchState());
+        expect(cut.status, `${cut.stdout}\n${cut.stderr}`).toBe(TOKEN_SYNC_DEFERRED_STATUS);
+        expect(cut.stdout).toContain("credential sync deferred to a source-truth sync: ");
+        expect(cut.stdout).toContain("could not be re-observed");
+        expect(tokenWrites(fakeDocker.dockerLog)).toBe(writesBefore);
+        expect(tokenRemovalCount(fakeDocker.dockerLog)).toBe(0);
+        expect(fs.readFileSync(receiptsFilePath(), "utf8")).toBe(staleReceipts);
+
+        // Reclaim: the same cold sync without the cut publishes once.
+        const reclaimed = await runAdmin(async () => {
+          prepareRuntimeTokenSources();
+          await credentialSyncIntent(coldSync());
+        }, { ...opEnv(fakeDocker, hostOpBin), ...ackEnv }, launchState());
+        expect(reclaimed.status, reclaimed.stderr).toBe(0);
+        expect(tokenWrites(fakeDocker.dockerLog)).toBe(writesBefore + 1);
+      });
+
+      test("a warm convergence sync whose pre-write re-observation is cut defers before any write; the next sync publishes", async () => {
+        writeGithubOnePasswordFixture();
+        const fakeDocker = installTokenSyncDockerFake();
+        const hostOpBin = makeHostOpBin();
+        const opLogPath = path.join(tmpBase, `warm-cut-op-${Math.random().toString(16).slice(2)}.jsonl`);
+        installFakeOp(hostOpBin, { logPath: opLogPath, output: "ghp_secret\n" });
+        selectEffectiveControlsFromProjectPolicy();
+        const populated = await runAdmin(() => credentialSyncIntent(syncInput), opEnv(fakeDocker, hostOpBin));
+        expect(populated.status, populated.stderr).toBe(0);
+        // Older than the warm bound: the preparation re-reads it and the sync writes it.
+        const [receipt] = readReceiptsFile();
+        fs.writeFileSync(receiptsFilePath(), `${JSON.stringify({ schemaVersion: 1, receipts: [{ ...receipt, resolvedAt: Date.now() - 16 * 60 * 1000 }] })}\n`);
+        const staleReceipts = fs.readFileSync(receiptsFilePath(), "utf8");
+        installFakeOp(hostOpBin, { logPath: opLogPath, output: "ghp_rotated\n" });
+        const writesBefore = tokenWrites(fakeDocker.dockerLog);
+
+        const cut = await runAdmin(async () => {
+          prepareRuntimeTokenSources({ mode: "convergence" });
+          await credentialSyncIntent(warmSync);
+        }, { ...opEnv(fakeDocker, hostOpBin), FAKE_DOCKER_FENCE: "timeout" });
+        expect(cut.status, `${cut.stdout}\n${cut.stderr}`).toBe(TOKEN_SYNC_DEFERRED_STATUS);
+        expect(cut.stdout).toContain("could not be re-observed");
+        expect(tokenWrites(fakeDocker.dockerLog)).toBe(writesBefore);
+        expect(tokenRemovalCount(fakeDocker.dockerLog)).toBe(0);
+        expect(fs.readFileSync(receiptsFilePath(), "utf8")).toBe(staleReceipts);
+
+        const reclaimed = await runAdmin(async () => {
+          prepareRuntimeTokenSources({ mode: "convergence" });
+          await credentialSyncIntent(warmSync);
+        }, opEnv(fakeDocker, hostOpBin));
+        expect(reclaimed.status, reclaimed.stderr).toBe(0);
+        expect(tokenWrites(fakeDocker.dockerLog)).toBe(writesBefore + 1);
+      });
+
+      // Only a call that observed nothing defers: a store that really changed
+      // under the held lock is still refused before the write.
+      test.each([
+        ["a replaced token store (new marker)", "marker-swap"],
+        ["a proxy restarted while it was re-observed", "restart"],
+      ] as const)("a pre-write re-observation that sees %s still refuses the cold sync", async (_label, fence) => {
+        const { fakeDocker, hostOpBin, ackEnv } = await coldLaunch();
+        const writesBefore = tokenWrites(fakeDocker.dockerLog);
+        const refused = await runAdmin(async () => {
+          prepareRuntimeTokenSources();
+          await credentialSyncIntent(coldSync());
+        }, {
+          ...opEnv(fakeDocker, hostOpBin),
+          ...ackEnv,
+          FAKE_DOCKER_FENCE: fence,
+          FAKE_DOCKER_RESTART_ON_STATUS_ARM: path.join(tmpBase, `fence-restart-${Math.random().toString(16).slice(2)}`),
+        }, launchState());
+        expect(refused.status, `${refused.stdout}\n${refused.stderr}`).toBe(1);
+        expect(refused.stderr).toContain("exact proxy or token store changed during credential resolution; retry sync against fresh runtime evidence");
+        expect(tokenWrites(fakeDocker.dockerLog)).toBe(writesBefore);
       });
 
       test("an effective policy selected while waiting refuses before any write; converging it reclaims", async () => {
