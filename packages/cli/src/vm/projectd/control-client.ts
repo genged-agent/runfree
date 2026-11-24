@@ -85,7 +85,7 @@ export class ProxyControlClient {
     if (typeof bootId !== "string" || !BOOT_ID_PATTERN.test(bootId)) throw new ProxyControlError("bad-reply", "the proxy VM's boot id is malformed");
     if (typeof started !== "boolean") throw new ProxyControlError("bad-reply", "the proxy VM's hello has no start state");
     if (controlGeneration !== null && (typeof controlGeneration !== "string" || !CONTROL_GENERATION_PATTERN.test(controlGeneration))) {
-      throw new ProxyControlError("bad-reply", "the proxy VM's control generation is malformed");
+      throw new ProxyControlError("bad-reply", "the proxy VM's control plane generation is malformed");
     }
     return Object.freeze({ build, bootId, started, controlGeneration });
   }

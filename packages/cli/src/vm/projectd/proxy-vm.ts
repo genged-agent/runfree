@@ -249,7 +249,7 @@ export class ProxyVm {
       }
       const reported = await this.#reportedGeneration(boot.control as ProxyControlClient);
       if (reported !== bind.controlGeneration) {
-        throw new ProxyVmError("binding-stale", "the request proxy does not report the generation the token was checked against; read the status again and retry");
+        throw new ProxyVmError("binding-stale", "the request proxy does not report the control plane generation the token was checked against; read the status again and retry");
       }
       await (boot.control as ProxyControlClient).put(target, data, bind);
     });
