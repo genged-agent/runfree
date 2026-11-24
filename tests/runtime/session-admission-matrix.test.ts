@@ -252,6 +252,36 @@ describe("internal session admission live matrix", () => {
       .toThrow("expected docker-desktop, detected docker-engine: Docker Engine - Community / Ubuntu 24.04 LTS");
   });
 
+  test("classifies a distribution engine build with no platform name by its Engine component", () => {
+    const COMPONENTS = ["version", "--format", "{{range .Server.Components}}{{.Name}},{{end}}"].join("\0");
+    const distroIO = (components: string, operatingSystem = "Ubuntu 24.04.5 LTS") => backendIO({
+      [["version", "--format", "{{.Server.Platform.Name}}"].join("\0")]: "",
+      [["info", "--format", "{{.OperatingSystem}}"].join("\0")]: operatingSystem,
+      [COMPONENTS]: components,
+      [["version", "--format", "{{.Server.Arch}}"].join("\0")]: "amd64",
+      [["context", "show"].join("\0")]: "default",
+      [["version", "--format", "{{.Server.Version}}"].join("\0")]: "29.1.3",
+    });
+    expect(inspectSessionAdmissionMatrixBackend("docker-engine", distroIO("Engine,containerd,runc,docker-init,"))).toEqual({
+      architecture: "amd64",
+      context: "default",
+      detected: "docker-engine",
+      operatingSystem: "Ubuntu 24.04.5 LTS",
+      platformName: "",
+      version: "29.1.3",
+    });
+    expect(() => inspectSessionAdmissionMatrixBackend("docker-desktop", distroIO("Engine,containerd,")))
+      .toThrow("expected docker-desktop, detected docker-engine: (no platform name) / Ubuntu 24.04.5 LTS");
+    // An empty platform name proves nothing by itself: another first component,
+    // no components, or Desktop in the OS field never reads as native Engine.
+    for (const components of ["Podman Engine,", "containerd,Engine,", ","]) {
+      expect(() => inspectSessionAdmissionMatrixBackend("docker-engine", distroIO(components)))
+        .toThrow("expected docker-engine, detected unclassified: (no platform name) / Ubuntu 24.04.5 LTS");
+    }
+    expect(() => inspectSessionAdmissionMatrixBackend("docker-engine", distroIO("Engine,", "Docker Desktop")))
+      .toThrow("expected docker-engine, detected docker-desktop: (no platform name) / Docker Desktop");
+  });
+
   test("classifies Docker Desktop named in the platform field alone as docker-desktop", () => {
     const desktopIO = backendIO({
       [["version", "--format", "{{.Server.Platform.Name}}"].join("\0")]: "Docker Desktop 4.50.0 (200000)",
