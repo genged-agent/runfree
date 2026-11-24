@@ -14,13 +14,19 @@
 //     the real `/proc/<pid>/net` files (S3 negative); `muxes` records each
 //     production `HostMux` the attach makes.
 
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import { Duplex } from "node:stream";
 
 import { ensureClaudeJson, claudeJsonPath } from "../../../packages/cli/src/claude-json.ts";
 import { createAgentVmAttach, defaultAgentVmAttachDeps, AgentVmLauncher, defaultAgentVmDeps } from "../../../packages/cli/src/vm/agent-vm.ts";
+import { createSessionLaunchTarget, SESSION_ENTRY_PATH } from "../../../packages/cli/src/runtime/session-launch.ts";
 import type { AgentVmShare } from "../../../packages/cli/src/vm/agent-vm-spec.ts";
+import { captureExec, type ExecRequest } from "../../../packages/cli/src/vm/exec-client.ts";
+import { connectProjectd, type ProjectdConnection } from "../../../packages/cli/src/vm/projectd/client.ts";
+import { parseImageConfig, type VmImageConfig } from "../../../packages/cli/src/vm/session-env.ts";
+import { projectdSessionDaemon, runVmSession, type VmSessionDaemon, vmSessionEntry } from "../../../packages/cli/src/vm/session-run.ts";
 import { HostMux } from "../../../packages/cli/src/vm/mux.ts";
 import { proveEmptyNetns } from "../../../packages/cli/src/vm/netns-proof.ts";
 import { ProjectdChildren } from "../../../packages/cli/src/vm/projectd/children.ts";
@@ -91,6 +97,10 @@ export type SessionDaemonOptions = Readonly<{
   netnsFault?: boolean;
   /** Every HostMux the attach makes, in order. */
   muxes?: HostMux[];
+  /** Every guest open a production mux refused with RST, and every one it handed on (`onOpen`). */
+  guestOpens?: { port: string; service: number; verdict: string }[];
+  /** Every session-stream open the relay asked of the proxy stand-in. */
+  proxyOpens?: number[];
 }>;
 
 const FAKE_INTERFACE = "  eth0: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n";
@@ -121,11 +131,23 @@ export async function startSessionDaemon(layout: SessionProjectLayout, o: Sessio
                   proveEmptyNetns(pid, { readFile: (file) => fs.readFileSync(file, "utf8") + (file.endsWith("/net/dev") ? FAKE_INTERFACE : "") }),
               }
             : {}),
-          ...(o.muxes === undefined
+          ...(o.muxes === undefined && o.guestOpens === undefined
             ? {}
             : {
                 mux: (options) => {
-                  const mux = new HostMux(options);
+                  const record = o.guestOpens;
+                  const mux = new HostMux(
+                    record === undefined
+                      ? options
+                      : {
+                          ...options,
+                          onRefused: (verdict, service) => record.push({ port: options.port, service, verdict: verdict.reason }),
+                          onOpen: (stream) => {
+                            record.push({ port: options.port, service: stream.service, verdict: "handed-on" });
+                            options.onOpen(stream);
+                          },
+                        },
+                  );
                   o.muxes?.push(mux);
                   return mux;
                 },
@@ -139,7 +161,10 @@ export async function startSessionDaemon(layout: SessionProjectLayout, o: Sessio
               proxy: {
                 put: async () => undefined,
                 remove: async () => undefined,
-                open: () => new Duplex({ read() {}, write(_c, _e, cb) { cb(); } }),
+                open: (service) => {
+                  o.proxyOpens?.push(service);
+                  return new Duplex({ read() {}, write(_c, _e, cb) { cb(); } });
+                },
                 restart: async () => undefined,
               },
               launchAgentVm: (launch) => launcher.launch(launch),
@@ -168,4 +193,136 @@ export function daemonLog(paths: ProjectdPaths): string {
   } catch {
     return "";
   }
+}
+
+// ------------------------------------------------------------ a session through the real CLI code
+
+/** Collects one output stream. */
+export class TextSink {
+  readonly chunks: Buffer[] = [];
+  write(chunk: Buffer): boolean {
+    this.chunks.push(chunk);
+    return true;
+  }
+  text(): string {
+    return Buffer.concat(this.chunks).toString("utf8");
+  }
+}
+
+export type LiveSessionOptions = Readonly<{
+  paths: ProjectdPaths;
+  build?: string;
+  body: Record<string, unknown> & { vm: { disk: string; shares: readonly AgentVmShare[] } };
+  caPem: string;
+  /** The session entry's argv after its path (non-interactive, no tty). */
+  args: string[];
+  env?: Readonly<Record<string, string>>;
+  image?: VmImageConfig;
+  graceMs?: number;
+}>;
+
+/**
+ * One session through `runVmSession` in this process, with pipes: addSession,
+ * share mount, CA, entry. `key()` is the addSession reply's key; `rootExec`
+ * opens a further exec stream on the same session, as the CLI does.
+ */
+export async function startLiveSession(o: LiveSessionOptions) {
+  const build = o.build ?? SESSION_BUILD;
+  const connect = async (): Promise<ProjectdConnection> => {
+    const c = await connectProjectd(o.paths, build);
+    if (c === undefined) throw new Error("no project daemon");
+    return c;
+  };
+  const plain = projectdSessionDaemon(await connect(), connect);
+  let key: string | undefined;
+  const daemon: VmSessionDaemon = {
+    ...plain,
+    closed: plain.closed,
+    addSession: async (body) => {
+      const reply = await plain.addSession(body);
+      if (typeof reply.key === "string") key = reply.key;
+      return reply;
+    },
+  };
+  const stdout = new TextSink();
+  const stderr = new TextSink();
+  const reports: string[] = [];
+  const signals = new EventEmitter();
+  const target = createSessionLaunchTarget({ path: SESSION_ENTRY_PATH, args: o.args, interactive: false, tty: false });
+  const image = o.image ?? parseImageConfig(`sha256:${"a".repeat(64)}`, { Env: [] });
+  const entry = vmSessionEntry(target, { environment: { RUNFREE_SESSION_ID: String(o.body.sessionId ?? "rf-live"), ...o.env }, workingDirectory: "/workspace" }, image);
+  const result = runVmSession({
+    daemon,
+    body: o.body,
+    caPem: o.caPem,
+    entry,
+    io: { kind: "pipes", stdin: null, stdout, stderr },
+    signals: signals as never,
+    report: (l) => reports.push(l),
+    graceMs: o.graceMs ?? 5_000,
+  });
+  result.catch(() => undefined);
+  return {
+    result,
+    stdout,
+    stderr,
+    reports,
+    signals,
+    key: () => key as string,
+    /** Waits for `marker` on stdout; fails at once with the session's own outcome or refusal if it ends first. */
+    started: async (marker = "started", ms = 60_000): Promise<void> => {
+      let ended: unknown;
+      result.then(
+        (r) => (ended = new Error(`the session ended before ${JSON.stringify(marker)}: ${JSON.stringify(r)}; ${reports.join(" ")} ${stderr.text()}`)),
+        (e: unknown) => (ended = e),
+      );
+      const end = Date.now() + ms;
+      while (!stdout.text().includes(marker)) {
+        if (ended !== undefined) throw ended;
+        if (Date.now() > end) throw new Error(`timed out after ${ms} ms waiting for ${JSON.stringify(marker)}`);
+        await new Promise((r) => setTimeout(r, 50));
+      }
+    },
+    /** A further exec on the session's VM (guest root by default), captured. */
+    exec: async (argv: readonly string[], x: Partial<ExecRequest> & { stdin?: string; timeoutMs?: number } = {}) => {
+      if (key === undefined) throw new Error("the session has no key yet");
+      const t = await (await connect()).openStream({ key, service: "exec" });
+      const request: ExecRequest = { argv, uid: x.uid ?? 0, gid: x.gid ?? 0, cwd: x.cwd ?? "/", env: x.env ?? { PATH: "/run/rf" } };
+      return captureExec(t, request, { label: argv.join(" "), timeoutMs: x.timeoutMs ?? 30_000, ...(x.stdin === undefined ? {} : { stdin: Buffer.from(x.stdin) }) });
+    },
+    /** Ends the session (SIGTERM path) and waits for its result. */
+    end: async () => {
+      signals.emit("SIGTERM");
+      return result.catch((e: unknown) => e);
+    },
+  };
+}
+
+/**
+ * A session added on a held connection, with no CLI setup step: the VM as
+ * projectd launched it (shares served, nothing mounted in the guest yet).
+ * `exec` opens an exec stream as runVmSession does. Closing ends the VM.
+ */
+export async function addRawSession(paths: ProjectdPaths, body: Record<string, unknown>, build = SESSION_BUILD) {
+  const connect = async (): Promise<ProjectdConnection> => {
+    const c = await connectProjectd(paths, build);
+    if (c === undefined) throw new Error("no project daemon");
+    return c;
+  };
+  const owner = await connect();
+  const reply = await owner.request({ ...body, op: "addSession" });
+  if (reply.ok !== true || typeof reply.key !== "string") {
+    owner.close();
+    throw new Error(`addSession refused: ${String(reply.message ?? reply.code)}`);
+  }
+  const key = reply.key;
+  return {
+    key,
+    exec: async (argv: readonly string[], x: Partial<ExecRequest> & { stdin?: string; timeoutMs?: number } = {}) => {
+      const t = await (await connect()).openStream({ key, service: "exec" });
+      const request: ExecRequest = { argv, uid: x.uid ?? 0, gid: x.gid ?? 0, cwd: x.cwd ?? "/", env: x.env ?? { PATH: "/run/rf" } };
+      return captureExec(t, request, { label: argv.join(" "), timeoutMs: x.timeoutMs ?? 30_000, ...(x.stdin === undefined ? {} : { stdin: Buffer.from(x.stdin) }) });
+    },
+    close: () => owner.close(),
+  };
 }

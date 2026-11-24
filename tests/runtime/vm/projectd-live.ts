@@ -22,6 +22,7 @@
 //     WP3.1): on every session change and after every proxy VM boot.
 
 import childProcess from "node:child_process";
+import dns from "node:dns";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -36,7 +37,8 @@ import { locateVmParts, VM_PART_RFCONFINE, verifyVmParts } from "../../../packag
 import { dialerProfile } from "../../../packages/cli/src/vm/confine.ts";
 import type { MuxStream } from "../../../packages/cli/src/vm/mux.ts";
 import { Projectd, type ProjectdDeps } from "../../../packages/cli/src/vm/projectd/daemon.ts";
-import { DialerClient, dialerArgs } from "../../../packages/cli/src/vm/projectd/dialer-process.ts";
+import { DialerClient, dialerArgs, dialerDnsServers } from "../../../packages/cli/src/vm/projectd/dialer-process.ts";
+import { AgentVmLauncher, defaultAgentVmDeps } from "../../../packages/cli/src/vm/agent-vm.ts";
 import { mintTestProjectCa, publishTestGeneration, type TestPolicy } from "../../../packages/cli/src/vm/projectd/proxy-authority.test-harness.ts";
 import { projectCaPaths } from "../../../packages/cli/src/vm/projectd/proxy-authority.ts";
 import { type DialerLauncher, DialerSupervisor, ProxyNet } from "../../../packages/cli/src/vm/projectd/proxy-net.ts";
@@ -47,6 +49,7 @@ import { devPartsManifest, installParts, REPO_ROOT, VM_FIXTURE_PREFIX, waitFor, 
 
 export const LIVE_BUILD = "live-proxy-path";
 const HARNESS = path.join(REPO_ROOT, "tests/runtime/vm/dialer-upstream.harness.ts");
+const REAL_DIALER = path.join(REPO_ROOT, "tests/runtime/vm/dialer.harness.ts");
 const TSX_LOADER = path.join(REPO_ROOT, "node_modules/tsx/dist/loader.mjs");
 const NODE_HOME = path.dirname(path.dirname(process.execPath));
 const DIGEST = `sha256:${"b".repeat(64)}`;
@@ -115,6 +118,14 @@ export type LiveOptions = Readonly<{
   maxSlots?: number;
   /** ProjectdDeps.proxyEventLogCap (test-only small cap). */
   eventLogCap?: number;
+  /**
+   * `real`: the production dialer entry (dialer.harness.ts) with the host's own
+   * DNS servers, so egress reaches the internet (WP3.4 `real`). Default: the
+   * upstream harness with the test DNS table and routes.
+   */
+  dialer?: "test" | "real";
+  /** Real agent VMs (AgentVmLauncher, production attach) instead of the stand-in. */
+  realAgents?: boolean;
 }>;
 
 export type StandInAgent = { launch: AgentVmLaunch; killed: boolean };
@@ -136,6 +147,11 @@ export class LiveProject {
   constructor() {
     this.root = fs.mkdtempSync(path.join(os.tmpdir(), VM_FIXTURE_PREFIX));
     this.paths = projectdPaths(this.hash, { XDG_STATE_HOME: path.join(this.root, "s") });
+  }
+
+  /** The install prefix's `bin/runfree` (its parts beside it). */
+  get execPath(): string {
+    return this.#execPath;
   }
 
   get caPem(): Buffer {
@@ -162,8 +178,12 @@ export class LiveProject {
       socketPath: paths.dialerSocket,
       start: (events) => {
         ensureDialerFolder(paths);
+        const command =
+          o.dialer === "real"
+            ? [process.execPath, "--import", TSX_LOADER, REAL_DIALER, ...dialerArgs(paths.dialerSocket, dialerDnsServers(dns.getServers()))]
+            : [process.execPath, "--import", TSX_LOADER, HARNESS, ...testArgs, ...dialerArgs(paths.dialerSocket, ["127.0.0.53"])];
         return DialerClient.start({
-          command: [process.execPath, "--import", TSX_LOADER, HARNESS, ...testArgs, ...dialerArgs(paths.dialerSocket, ["127.0.0.53"])],
+          command,
           socketPath: paths.dialerSocket,
           confine: { rfconfine, profile: dialerProfile({ folders: projectdVmFolders(paths), socketDir: paths.dialerDir, runtimePaths: [NODE_HOME, REPO_ROOT] }) },
           readyTimeoutMs: 30_000,
@@ -192,8 +212,15 @@ export class LiveProject {
       proxyNet: (log) => new ProxyNet({ dialer: new DialerSupervisor(this.#dialerLauncher(o), log), log }),
       proxyVm: (log, children) => defaultProxyVmDeps({ paths, uid, children, log, execPath: this.#execPath, manifest: devPartsManifest() }),
       ...(o.eventLogCap === undefined ? {} : { proxyEventLogCap: o.eventLogCap }),
-      sessions: (log, _net, proxy) => {
+      sessions: (log, _net, proxy, children) => {
         if (proxy === undefined) throw new Error("no session proxy");
+        if (o.realAgents) {
+          const launcher = new AgentVmLauncher(defaultAgentVmDeps({ paths, uid, children, log, execPath: this.#execPath, manifest: devPartsManifest() }));
+          return new SessionTable({
+            ...defaultSessionTableDeps({ proxy, launchAgentVm: (launch) => launcher.launch(launch) }, log, this.hash),
+            networkId: NETWORK_ID,
+          });
+        }
         return new SessionTable({
           ...defaultSessionTableDeps(
             {

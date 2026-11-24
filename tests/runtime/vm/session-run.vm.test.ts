@@ -11,6 +11,7 @@
 // is a recording stand-in (see session-run-live.ts).
 
 import childProcess, { type ChildProcess } from "node:child_process";
+import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
@@ -39,7 +40,7 @@ import {
   vmSessionEntry,
 } from "../../../packages/cli/src/vm/session-run.ts";
 import type { ConfineShare } from "../../../packages/cli/src/vm/confine.ts";
-import { leftoverFixtureState, SHARE_TAG, processesMentioning, REPO_ROOT, VmFixture, waitFor } from "./fixture.ts";
+import { leftoverFixtureState, SHARE_TAG, STAND_IN_SESSION_ENTRY, processesMentioning, REPO_ROOT, VmFixture, waitFor } from "./fixture.ts";
 import type { SessionCliConfig } from "./session-cli.harness.ts";
 import {
   daemonLog,
@@ -292,6 +293,20 @@ describe("signals (VM-AG-11, VM-PD-4a)", () => {
     // Reclaim: a fresh daemon sweeps the dead session's folder at start.
     await startDaemon();
     expect(sessionFolders(paths)).toEqual([]);
+  });
+});
+
+describe("VM-T-3: the fixture image can never pass as the real one", () => {
+  test("its session entry is the stand-in, whose hash differs from the repo's session-entry.sh", async () => {
+    const vm = await fixture.boot();
+    try {
+      const r = await vm.sh("sha256sum /usr/local/libexec/runfree/session-entry", ROOT);
+      const inGuest = r.stdout.toString().split(" ")[0];
+      expect(inGuest).toBe(crypto.createHash("sha256").update(STAND_IN_SESSION_ENTRY).digest("hex"));
+      expect(inGuest).not.toBe(crypto.createHash("sha256").update(fs.readFileSync(path.join(REPO_ROOT, "packages/agent-runtime/agent/session-entry.sh"))).digest("hex"));
+    } finally {
+      await vm.stop();
+    }
   });
 });
 

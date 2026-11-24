@@ -20,6 +20,8 @@ export type TestPolicy = Readonly<{
   /** Per-host request rules, as in the effective `network-policy.json`. */
   requests?: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
   writeApproval?: "allow" | "ask" | "deny";
+  /** Proxy-managed tokens, as in the effective `network-policy.json` (`tokens.<name>.credentials`). */
+  tokens?: Readonly<Record<string, Readonly<{ description: string; credentials: readonly Readonly<{ host: string; header: string; scheme: string }>[] }>>>;
 }>;
 
 /** Publishes one generation and selects it; returns its control generation. */
@@ -30,6 +32,7 @@ export function publishTestGeneration(stateDir: string, policy: TestPolicy = {})
     ...(policy.requests ? { requests: policy.requests } : {}),
     ...(policy.writeApproval ? { writeApproval: policy.writeApproval } : {}),
     ...(policy.hostServices ? { hostServices: policy.hostServices } : {}),
+    ...(policy.tokens ? { tokens: policy.tokens } : {}),
   }, null, 2)}\n`;
   const oauthSource = `${JSON.stringify({ providers: {} }, null, 2)}\n`;
   const policyGeneration = validateNetworkPolicy(JSON.parse(networkSource)).generation;

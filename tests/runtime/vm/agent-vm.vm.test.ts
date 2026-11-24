@@ -8,7 +8,7 @@
 //   removeSession / connection closed ─▶ helpers gone ─▶ folder gone ─▶ file and eligibility deleted
 //
 // A launch and teardown check only: the guest side of the shares (mounts,
-// read-only after a remount, nothing else visible) is WP3.4's live suite.
+// read-only after a remount, nothing else visible) is shares.vm.test.ts.
 
 import fs from "node:fs";
 import path from "node:path";
