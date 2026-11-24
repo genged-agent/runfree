@@ -192,6 +192,7 @@ describe("launch (D30, D31, VM-AG-5a, VM-AG-6, VM-AG-10)", () => {
     expect(fsArgv.slice(0, 3)).toEqual([`${s.assetsRoot}/rfconfine`, "run", "77"]);
     const sep = fsArgv.indexOf("--");
     expect(fsArgv.slice(3, sep)).toEqual([
+      "--inner-id", "1000:1000",
       "--ro", `${s.assetsRoot}/virtiofsd`,
       "--rw", `${folder}/fs`,
       "--dev", "/dev/null",

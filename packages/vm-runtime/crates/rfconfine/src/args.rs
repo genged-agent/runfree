@@ -5,7 +5,7 @@ use std::ffi::{CString, OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
-pub const USAGE: &str = "usage: rfconfine run PARENT_PID [--net host [--connect-tcp PORT]...] [--ro PATH | --rw PATH | --sock DIR | --dev PATH | --share-ro NAME DIR | --share-rw NAME DIR]... -- /ABS/CMD [ARG]...\n       rfconfine lock LOCKFILE -- /ABS/CMD [ARG]...";
+pub const USAGE: &str = "usage: rfconfine run PARENT_PID [--inner-id UID:GID] [--net host [--connect-tcp PORT]...] [--ro PATH | --rw PATH | --sock DIR | --dev PATH | --share-ro NAME DIR | --share-rw NAME DIR]... -- /ABS/CMD [ARG]...\n       rfconfine lock LOCKFILE -- /ABS/CMD [ARG]...";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -43,6 +43,11 @@ pub enum Net {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Confine {
     pub parent: libc::pid_t,
+    /// `--inner-id UID:GID`: the ids the host user has inside the user
+    /// namespace (one-line maps `UID <host uid> 1`, `GID <host gid> 1`).
+    /// None: the host ids themselves. Never 0, so no capability survives
+    /// exec and nothing inside acts as root.
+    pub inner_id: Option<(u32, u32)>,
     pub net: Net,
     pub paths: Vec<(Kind, PathBuf)>,
     pub shares: Vec<Share>,
@@ -88,6 +93,7 @@ fn parse_run(a: &[OsString]) -> Result<Confine, String> {
     let mut shares: Vec<Share> = vec![];
     let mut net_host = false;
     let mut ports: Vec<u16> = vec![];
+    let mut inner_id: Option<(u32, u32)> = None;
     loop {
         let (flag, rest) = a.split_first().ok_or("missing -- before the command")?;
         let (kind, share) = match flag.as_bytes() {
@@ -104,6 +110,15 @@ fn parse_run(a: &[OsString]) -> Result<Confine, String> {
                     return Err("duplicate --net".into());
                 }
                 net_host = true;
+                a = rest;
+                continue;
+            }
+            b"--inner-id" => {
+                let (v, rest) = rest.split_first().ok_or("--inner-id needs UID:GID")?;
+                if inner_id.is_some() {
+                    return Err("duplicate --inner-id".into());
+                }
+                inner_id = Some(id_pair(v)?);
                 a = rest;
                 continue;
             }
@@ -165,11 +180,29 @@ fn parse_run(a: &[OsString]) -> Result<Confine, String> {
     let net = if net_host { Net::Host { connect_tcp: ports } } else { Net::None };
     Ok(Confine {
         parent,
+        inner_id,
         net,
         paths,
         shares,
         cmd: command(a)?,
     })
+}
+
+/// `UID:GID`, two decimal ids, neither 0 (root) nor the invalid id `u32::MAX`.
+fn id_pair(v: &OsStr) -> Result<(u32, u32), String> {
+    let bad = || format!("--inner-id must be UID:GID, two decimal ids other than 0: {}", show(v));
+    let id = |s: &str| {
+        Some(s)
+            .filter(|s| !s.is_empty() && s.len() <= 10 && s.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|n| *n != 0 && *n != u32::MAX)
+    };
+    let text = v.to_str().ok_or_else(bad)?;
+    let (u, g) = text.split_once(':').ok_or_else(bad)?;
+    match (id(u), id(g)) {
+        (Some(u), Some(g)) => Ok((u, g)),
+        _ => Err(bad()),
+    }
 }
 
 /// `[a-z0-9-]{1,32}`: one plain path component, never `.` or `..`.
@@ -259,6 +292,7 @@ mod tests {
             m,
             Mode::Run(Confine {
                 parent: 42,
+                inner_id: None,
                 net: Net::None,
                 paths: vec![
                     (Kind::Ro, "/usr".into()),
@@ -270,6 +304,35 @@ mod tests {
                 cmd: vec![CString::new("/bin/q").unwrap(), CString::new("-x").unwrap()],
             })
         );
+    }
+
+    #[test]
+    fn inner_id_parses_two_nonzero_ids_once() {
+        match p(&["run", "1", "--inner-id", "1000:1001", "--", "/x"]).unwrap() {
+            Mode::Run(c) => assert_eq!(c.inner_id, Some((1000, 1001))),
+            m => panic!("{m:?}"),
+        }
+        for bad in [
+            "1000",
+            "a:b",
+            "1000:1000:1",
+            ":1000",
+            "1000:",
+            "0:1000",
+            "1000:0",
+            "-1:1000",
+            "+1:1",
+            "4294967295:1",
+            "99999999999:1",
+            "",
+        ] {
+            refused(&["run", "1", "--inner-id", bad, "--", "/x"], "--inner-id must be UID:GID");
+        }
+        refused(
+            &["run", "1", "--inner-id", "1:1", "--inner-id", "1:1", "--", "/x"],
+            "duplicate --inner-id",
+        );
+        refused(&["run", "1", "--inner-id"], "--inner-id needs UID:GID");
     }
 
     #[test]

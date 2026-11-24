@@ -70,15 +70,18 @@ extern "C" fn forward(sig: libc::c_int) {
 fn run(c: &Confine) -> ! {
     landlock::check_abi(landlock::abi()).unwrap_or_else(|e| fail(&e));
     die_with_parent(c.parent).unwrap_or_else(|e| fail(&e));
-    // Map our own uid/gid only: no root inside, so no capability survives exec.
+    // One id each: our own uid/gid, seen inside as themselves or as
+    // `--inner-id` (never 0: no root inside, so no capability survives exec).
+    // A single-line map whose outer id is our own needs no newuidmap.
     let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    let (inner_uid, inner_gid) = c.inner_id.unwrap_or((uid, gid));
     let netns = if c.net == Net::None { libc::CLONE_NEWNET } else { 0 };
     let ns = libc::CLONE_NEWUSER | libc::CLONE_NEWNS | netns | libc::CLONE_NEWPID;
     ck(unsafe { libc::unshare(ns) } as _, "unshare").unwrap_or_else(|e| fail(&e));
     for (f, s) in [
         ("/proc/self/setgroups", "deny".to_string()),
-        ("/proc/self/uid_map", format!("{uid} {uid} 1\n")),
-        ("/proc/self/gid_map", format!("{gid} {gid} 1\n")),
+        ("/proc/self/uid_map", format!("{inner_uid} {uid} 1\n")),
+        ("/proc/self/gid_map", format!("{inner_gid} {gid} 1\n")),
     ] {
         std::fs::write(f, s).unwrap_or_else(|e| fail(&format!("{f}: {e}")));
     }

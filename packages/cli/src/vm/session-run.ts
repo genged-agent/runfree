@@ -22,7 +22,7 @@
 //   a stop before the entry runs  close at once: no agent process to signal yet;
 //                                 projectd aborts a launch still in flight
 //   daemon connection closed      its VM is dead or dying (VM-PD-6): report, exit 129
-//   exec stream lost              the VM stopped (helper died, mux violation): report, exit 255
+//   exec stream lost              the VM stopped (helper died, mux violation): report, exit 1
 //   CLI crash                     the kernel closes the connection: projectd kills the VM
 //
 // The CLI never holds a VM process or socket (D30): everything reaches the
@@ -42,7 +42,6 @@ import { type AgentVmShare, type AgentVmSpec, guestShareFile } from "./agent-vm-
 import { AGENT_SHARE_TAG } from "./agent-vm.ts";
 import {
   captureExec,
-  EXEC_LOST_EXIT_CODE,
   type ExecChannel,
   type ExecOutcome,
   type ExecRequest,
@@ -60,6 +59,14 @@ export const VM_SESSION_STOP_GRACE_MS = SESSION_CONTAINER_STOP_SECONDS * 1000;
 export const VM_SESSION_STOP_SIGNAL = EXEC_SIGNALS.SIGTERM;
 /** The share tag's mount point while the shares are bound; unmounted after, so the agent sees only the targets. */
 export const GUEST_SHARE_ROOT = `${GUEST_RF_DIR}/share`;
+/**
+ * The exit code when the session entry's exec stream is gone without a
+ * status while the daemon still serves (the VM was stopped: mux violation,
+ * helper died). Today's Docker launch maps a non-numeric status to 1
+ * (docs/cli.md, 1-63); `EXEC_LOST_EXIT_CODE` (255) is only the exec
+ * client's own sentinel and never the CLI's exit.
+ */
+export const VM_SESSION_LOST_EXIT_CODE = 1;
 /** Bound on each setup exec (share mount, CA install). */
 export const VM_SESSION_SETUP_TIMEOUT_MS = 60_000;
 /** After a lost exec stream, how long to wait for the daemon connection's close, only to name the cause. */
@@ -264,6 +271,9 @@ export async function runVmSession(input: VmSessionRunInput): Promise<VmSessionR
   });
 
   // The first stop: K to a running entry, then the grace; before the entry runs, close at once.
+  // K signals the entry's whole process group (VM-EX-1: the command runs in
+  // its own session), where Docker's init signals only the entry; after the
+  // grace both end everything (here projectd kills the VM).
   const beginStop = (): void => {
     if (channel === undefined) {
       closeAll();
@@ -362,7 +372,7 @@ export async function runVmSession(input: VmSessionRunInput): Promise<VmSessionR
     if (!daemonClosed) await Promise.race([daemon.closed, new Promise((resolve) => setTimeout(resolve, CAUSE_WAIT_MS).unref())]);
     if (daemonClosed && !closedByUs) return daemonGone(key);
     input.report(`runfree: lost the agent VM (${outcome.reason}); the session ended. The project daemon log says why; the next \`runfree\` starts a fresh VM.`);
-    return Object.freeze({ outcome: Object.freeze({ kind: "lost", reason: outcome.reason }), exitCode: EXEC_LOST_EXIT_CODE, key });
+    return Object.freeze({ outcome: Object.freeze({ kind: "lost", reason: outcome.reason }), exitCode: VM_SESSION_LOST_EXIT_CODE, key });
   } catch (error) {
     if (error instanceof VmSessionRefused) throw error;
     if (stop !== undefined) return stopped(key);

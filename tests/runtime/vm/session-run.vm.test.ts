@@ -38,7 +38,8 @@ import {
   VmSessionRefused,
   vmSessionEntry,
 } from "../../../packages/cli/src/vm/session-run.ts";
-import { leftoverFixtureState, processesMentioning, REPO_ROOT, VmFixture, waitFor } from "./fixture.ts";
+import type { ConfineShare } from "../../../packages/cli/src/vm/confine.ts";
+import { leftoverFixtureState, SHARE_TAG, processesMentioning, REPO_ROOT, VmFixture, waitFor } from "./fixture.ts";
 import type { SessionCliConfig } from "./session-cli.harness.ts";
 import {
   daemonLog,
@@ -233,9 +234,7 @@ describe("signals (VM-AG-11, VM-PD-4a)", () => {
   for (const [signal, code] of [["SIGHUP", 129], ["SIGINT", 130], ["SIGTERM", 143]] as const) {
     test(`${signal} to the CLI: K reaches the entry's process group, the CLI exits ${code}, the VM goes`, async () => {
       await startDaemon();
-      // Made by the host: guest uid 1000 can write an existing share file but not yet create one
-      // (rfconfine maps only the host uid and gid into virtiofsd's namespace; reported as open).
-      fs.writeFileSync(path.join(project.workspace, "got-term"), "", { mode: 0o666 });
+      fs.rmSync(path.join(project.workspace, "got-term"), { force: true });
       const c = runChild(["/rftest/agent", "term", "/workspace"], 10_000);
       await waitFor("the agent to start", () => c.stdout().includes("started"), 60_000);
       const folder = liveFolder() as string;
@@ -296,6 +295,54 @@ describe("signals (VM-AG-11, VM-PD-4a)", () => {
   });
 });
 
+describe("share ownership: guest 1000:1000 is the host user in virtiofsd's namespace (rfconfine --inner-id)", () => {
+  test("creates by 1000 and by root belong to the host user; a chown to 0 or 1001 fails; a host file shows as 1000:1000; a read-only create is EROFS", async () => {
+    const [rw, ro] = fixture.makeShares([
+      { name: "own-rw", readOnly: false },
+      { name: "own-ro", readOnly: true },
+    ]) as [ConfineShare, ConfineShare];
+    fs.writeFileSync(path.join(rw.hostPath, "host-made"), "h");
+    const vm = await fixture.boot({ shares: [rw, ro] });
+    try {
+      const sh = async (script: string, ids: { uid: number; gid: number }) => {
+        const r = await vm.sh(script, ids);
+        return { status: r.status, out: r.stdout.toString().trim(), err: r.stderr.toString().trim() };
+      };
+      expect((await sh(`mkdir -p /mnt && mount -t virtiofs ${SHARE_TAG} /mnt`, ROOT)).status).toBe(0);
+      const agent = { uid: 1000, gid: 1000 };
+      // Before rfconfine --inner-id this failed with EINVAL whenever the host gid (or uid) was not 1000.
+      // So this test tells the fix apart only when the host uid or primary gid is not 1000: run it under
+      // `sg kvm` (or as such a user). The crate tests (rfconfine tests/share.rs) prove the map on any host.
+      if (process.getuid?.() === 1000 && process.getgid?.() === 1000) {
+        console.warn("share ownership: host user is 1000:1000, so this run cannot tell --inner-id apart from the base map");
+      }
+      expect(await sh("touch /mnt/own-rw/by-agent && echo ok", agent)).toMatchObject({ status: 0, out: "ok" });
+      expect(await sh("mkdir /mnt/own-rw/dir-by-agent && echo ok", agent)).toMatchObject({ status: 0, out: "ok" });
+      expect(await sh("touch /mnt/own-rw/by-root && echo ok", ROOT)).toMatchObject({ status: 0, out: "ok" });
+      const hostIds = [process.getuid?.(), process.getgid?.()];
+      for (const name of ["by-agent", "dir-by-agent", "by-root"]) {
+        const st = fs.statSync(path.join(rw.hostPath, name));
+        expect([st.uid, st.gid], name).toEqual(hostIds);
+      }
+      for (const ids of ["0:0", "1001:1001"]) {
+        const r = await sh(`chown ${ids} /mnt/own-rw/by-agent; echo rc=$?`, ROOT);
+        expect(r.out, ids).toMatch(/^rc=[1-9]/);
+      }
+      const st = fs.statSync(path.join(rw.hostPath, "by-agent"));
+      expect([st.uid, st.gid]).toEqual(hostIds);
+      expect((await sh("stat -c %u:%g /mnt/own-rw/host-made", agent)).out).toBe("1000:1000");
+      for (const ids of [agent, ROOT]) {
+        const r = await sh("touch /mnt/own-ro/new 2>&1; echo rc=$?", ids);
+        expect(r.out).toMatch(/Read-only file system/);
+        expect(r.out).toMatch(/rc=1$/);
+      }
+      expect(fs.readdirSync(ro.hostPath)).toEqual([]);
+    } finally {
+      await vm.stop();
+    }
+  });
+});
+
 describe("S3: a failed netns proof", () => {
   test("extra interface → addSession fails before any exec stream (no share mount, no entry); the VM is killed; reclaim: the next run boots a fresh VM", async () => {
     const muxes: HostMux[] = [];
@@ -344,7 +391,7 @@ describe("VM-MX-2 / VM-MX-11: a mux violation from guest root", () => {
     expect((await open()).status).toBe(0);
     await open().catch(() => undefined);
     const r: VmSessionResult = await s.result;
-    expect(r).toMatchObject({ outcome: { kind: "lost" }, exitCode: 255 });
+    expect(r).toMatchObject({ outcome: { kind: "lost" }, exitCode: 1 });
     expect(s.reports.join("\n")).toMatch(/lost the agent VM/);
     await expectVmGone(folder);
     await waitFor("the session to end", () => d.sessions === 0);

@@ -177,7 +177,8 @@ describe("helper profiles", () => {
 
   test("virtiofsd: one per VM with its asset folder, its socket folder and every share; nothing under host /usr or /etc", () => {
     const p = agentProfiles()["agent virtiofsd"] as ConfineProfile;
-    expect(p).toEqual({ helper: "virtiofsd", ro: [`${ASSETS}/virtiofsd`], rw: [`${SESSION}/fs`], sock: [], dev: ["/dev/null"], shares: AGENT_SHARES });
+    // The guest's session user (1000:1000) is the host user inside its namespace, so guest creates work (finding 1).
+    expect(p).toEqual({ helper: "virtiofsd", innerId: { uid: 1000, gid: 1000 }, ro: [`${ASSETS}/virtiofsd`], rw: [`${SESSION}/fs`], sock: [], dev: ["/dev/null"], shares: AGENT_SHARES });
     for (const x of listed(p)) expect(x.startsWith("/usr") || x.startsWith("/etc"), x).toBe(false);
   });
 
@@ -241,6 +242,28 @@ describe("helper profiles", () => {
 });
 
 describe("confineArgv", () => {
+  test("--inner-id: virtiofsd's argv carries 1000:1000 right after the parent pid; QEMU's and the dialer's never do", () => {
+    const profiles = agentProfiles();
+    const fs = confineArgv({ rfconfine: "/x/rfconfine", parentPid: 9, profile: profiles["agent virtiofsd"] as ConfineProfile, command: ["/bin/virtiofsd"] });
+    expect(fs.slice(0, 5)).toEqual(["/x/rfconfine", "run", "9", "--inner-id", "1000:1000"]);
+    for (const name of ["agent QEMU (kvm)", "agent QEMU (tcg)"]) {
+      expect(confineArgv({ rfconfine: "/x/rfconfine", parentPid: 9, profile: profiles[name] as ConfineProfile, command: ["/bin/q"] })).not.toContain("--inner-id");
+    }
+    const dialerP = dialerProfile({ folders: FOLDERS, socketDir: `${FOLDERS.vmDir}/dialer`, runtimePaths: ["/home/u/.local/bin/runfree"] });
+    expect(confineArgv({ rfconfine: "/x/rfconfine", parentPid: 9, profile: dialerP, command: ["/home/u/.local/bin/runfree", "runtime", "dialer"] })).not.toContain("--inner-id");
+  });
+
+  test("--inner-id is refused on any helper but virtiofsd, and for root or a bad id", () => {
+    const q = agentProfiles()["agent QEMU (kvm)"] as ConfineProfile;
+    expect(() => confineArgv({ rfconfine: "/x/rfconfine", parentPid: 9, profile: { ...q, innerId: { uid: 1000, gid: 1000 } }, command: ["/bin/q"] })).toThrow(/only virtiofsd/);
+    const dialerP = dialerProfile({ folders: FOLDERS, socketDir: `${FOLDERS.vmDir}/dialer`, runtimePaths: ["/home/u/.local/bin/runfree"] });
+    expect(() => confineArgv({ rfconfine: "/x/rfconfine", parentPid: 9, profile: { ...dialerP, innerId: { uid: 1000, gid: 1000 } }, command: ["/bin/d"] })).toThrow(/only virtiofsd/);
+    const v = agentProfiles()["agent virtiofsd"] as ConfineProfile;
+    for (const innerId of [{ uid: 0, gid: 1000 }, { uid: 1000, gid: 0 }, { uid: -1, gid: 1 }, { uid: 1.5, gid: 1 }, { uid: 2 ** 32 - 1, gid: 1 }]) {
+      expect(() => confineArgv({ rfconfine: "/x/rfconfine", parentPid: 9, profile: { ...v, innerId }, command: ["/bin/v"] })).toThrow(/inner id/);
+    }
+  });
+
   const profile: ConfineProfile = { ro: ["/usr", "/a"], rw: ["/b"], sock: ["/k"], dev: ["/dev/null"], shares: [{ name: "ws", hostPath: "/w", readOnly: false }, { name: "in", hostPath: "/i", readOnly: true }] };
 
   test("is the exact rfconfine run command line", () => {

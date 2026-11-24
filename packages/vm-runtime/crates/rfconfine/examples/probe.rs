@@ -288,6 +288,40 @@ fn main() {
             };
             println!("setattr={}", res(r));
         }
+        "ids" => {
+            // Real ids from /proc/self/status (the first value of Uid: and Gid:).
+            let st = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+            let first = |k: &str| {
+                st.lines()
+                    .find_map(|l| l.strip_prefix(k))
+                    .and_then(|v| v.split_whitespace().next().map(str::to_string))
+                    .unwrap_or_default()
+            };
+            println!("ids={}:{}", first("Uid:"), first("Gid:"));
+        }
+        "chown" => {
+            let p = CString::new(arg(1)).unwrap();
+            let r = unsafe { libc::chown(p.as_ptr(), arg(2).parse().unwrap_or(u32::MAX), arg(3).parse().unwrap_or(u32::MAX)) };
+            println!("chown={}", res(r as i64));
+        }
+        "setres" => {
+            // What virtiofsd does before a create as the guest caller: fsgid then fsuid by setres*id.
+            let (u, g): (u32, u32) = (arg(1).parse().unwrap_or(u32::MAX), arg(2).parse().unwrap_or(u32::MAX));
+            let r = unsafe { libc::setresgid(u32::MAX, g, u32::MAX) };
+            let r = if r == 0 {
+                unsafe { libc::setresuid(u32::MAX, u, u32::MAX) }
+            } else {
+                r
+            };
+            println!("setres={}", res(r as i64));
+        }
+        "stat" => {
+            use std::os::unix::fs::MetadataExt;
+            match std::fs::metadata(arg(1)) {
+                Ok(m) => println!("stat={}:{}", m.uid(), m.gid()),
+                Err(e) => println!("stat=errno {}", e.raw_os_error().unwrap_or(0)),
+            }
+        }
         "caps" => {
             let st = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
             let eff = st.lines().find_map(|l| l.strip_prefix("CapEff:")).unwrap_or("?").trim().to_string();

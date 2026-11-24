@@ -34,6 +34,7 @@ import path from "node:path";
 import { CliError } from "../errors.ts";
 import type { VmAccelerator } from "./accel.ts";
 import { KVM_DEVICE } from "./accel.ts";
+import { SESSION_CONTAINER_USER } from "../runtime/session-container-contract.ts";
 
 /**
  * One planned share (D31): host folder `hostPath` bound by rfconfine at
@@ -49,6 +50,14 @@ export type ConfineProfile = Readonly<{
   helper?: ConfineHelper;
   /** `"host"`: rfconfine `--net host` (dialer only). Default: a new, empty network namespace. */
   net?: "none" | "host";
+  /**
+   * rfconfine `--inner-id UID:GID` (virtiofsd only): the host user is this
+   * id inside the helper's user namespace. virtiofsd creates files as the
+   * guest's caller ids, which must be mapped there; the guest's session
+   * user is 1000:1000, so that id stands for the host user (finding 1 of
+   * WP3.3). Never 0. Default: the host ids themselves.
+   */
+  innerId?: Readonly<{ uid: number; gid: number }>;
   /** Read and execute only. */
   ro: readonly string[];
   /** Full access. */
@@ -64,6 +73,10 @@ export type ConfineProfile = Readonly<{
   /** Folders bound under `/share` (virtiofsd only). */
   shares: readonly ConfineShare[];
 }>;
+
+/** The session user, `1000:1000`, as Docker runs it (`--user`). */
+const [SESSION_UID, SESSION_GID] = SESSION_CONTAINER_USER.split(":").map(Number) as [number, number];
+const SESSION_IDS = Object.freeze({ uid: SESSION_UID, gid: SESSION_GID });
 
 /** The project's folders that hold authority sockets. */
 export type VmFolders = Readonly<{
@@ -123,6 +136,11 @@ export function assertProfileShape(profile: ConfineProfile): void {
   const net = profile.net ?? "none";
   if (net !== "none" && net !== "host") refuse(`unknown network mode ${JSON.stringify(net)}`);
   if (net === "host" && profile.helper !== "dialer") refuse(`only the dialer may use the host network, not ${profile.helper ?? "an unnamed helper"}`);
+  if (profile.innerId !== undefined) {
+    if (profile.helper !== "virtiofsd") refuse(`only virtiofsd takes an inner id, not ${profile.helper ?? "an unnamed helper"}`);
+    const ok = (n: number) => Number.isSafeInteger(n) && n > 0 && n < 0xffffffff;
+    if (!ok(profile.innerId.uid) || !ok(profile.innerId.gid)) refuse(`bad inner id ${profile.innerId.uid}:${profile.innerId.gid}`);
+  }
   if (profile.helper === "dialer") {
     if (profile.shares.length > 0) refuse("the dialer takes no shares");
     for (const d of profile.dev) if (!DIALER_DEVICES.includes(d)) refuse(`the dialer takes no device ${d}`);
@@ -184,6 +202,7 @@ export function checkedProfile(profile: ConfineProfile, side: ConfineSide, folde
   return Object.freeze({
     ...(profile.helper === undefined ? {} : { helper: profile.helper }),
     ...(profile.net === undefined ? {} : { net: profile.net }),
+    ...(profile.innerId === undefined ? {} : { innerId: Object.freeze({ uid: profile.innerId.uid, gid: profile.innerId.gid }) }),
     ro: Object.freeze([...profile.ro]),
     rw: Object.freeze([...profile.rw]),
     sock: Object.freeze([...(profile.sock ?? [])]),
@@ -192,7 +211,7 @@ export function checkedProfile(profile: ConfineProfile, side: ConfineSide, folde
   });
 }
 
-/** `rfconfine run PARENT_PID [--net host [--connect-tcp PORT]...] [--ro|--rw|--sock|--dev PATH | --share-ro|--share-rw NAME DIR]... -- /ABS/CMD [ARG]...` */
+/** `rfconfine run PARENT_PID [--inner-id UID:GID] [--net host [--connect-tcp PORT]...] [--ro|--rw|--sock|--dev PATH | --share-ro|--share-rw NAME DIR]... -- /ABS/CMD [ARG]...` */
 export function confineArgv(o: Readonly<{ rfconfine: string; parentPid: number; profile: ConfineProfile; command: readonly string[] }>): string[] {
   if (!isNormalizedAbsolute(o.rfconfine)) refuse(`rfconfine path must be absolute and normalized: ${JSON.stringify(o.rfconfine)}`);
   if (!Number.isSafeInteger(o.parentPid) || o.parentPid <= 0) refuse(`bad parent pid ${o.parentPid}`);
@@ -204,6 +223,7 @@ export function confineArgv(o: Readonly<{ rfconfine: string; parentPid: number; 
     o.rfconfine,
     "run",
     String(o.parentPid),
+    ...(o.profile.innerId === undefined ? [] : ["--inner-id", `${o.profile.innerId.uid}:${o.profile.innerId.gid}`]),
     ...(o.profile.net === "host" ? ["--net", "host", ...DIALER_CONNECT_TCP.flatMap((p) => ["--connect-tcp", String(p)])] : []),
     ...o.profile.ro.flatMap((p) => ["--ro", p]),
     ...o.profile.rw.flatMap((p) => ["--rw", p]),
@@ -261,12 +281,15 @@ export function qemuProfile(
  * libraries) read-only, its socket folder, and every planned share bound
  * under `/share`, each read-only on the host when the share is read-only
  * (VM-AG-6). The shares are exactly `shares`, the share planner's output for
- * this VM. Nothing under host `/usr` or `/etc`.
+ * this VM. Nothing under host `/usr` or `/etc`. The guest's session user
+ * (1000:1000) is the host user inside virtiofsd's namespace (`innerId`):
+ * what the guest creates belongs to the host user, and a chown to any other
+ * id fails there.
  */
 export function virtiofsdProfile(
   o: Readonly<{ side: ConfineSide; folders: VmFolders; assetDir: string; socketDir: string; shares: readonly ConfineShare[] }>,
 ): ConfineProfile {
-  return checkedProfile({ helper: "virtiofsd", ro: [o.assetDir], rw: [o.socketDir], dev: ["/dev/null"], shares: o.shares }, o.side, o.folders);
+  return checkedProfile({ helper: "virtiofsd", innerId: SESSION_IDS, ro: [o.assetDir], rw: [o.socketDir], dev: ["/dev/null"], shares: o.shares }, o.side, o.folders);
 }
 
 /**

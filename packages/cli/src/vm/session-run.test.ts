@@ -435,13 +435,15 @@ describe("ends the CLI does not choose", () => {
     expect(s.reports).toHaveLength(1);
   });
 
-  test("the exec stream is lost while the daemon stays (the VM was stopped: mux violation, helper died): reported, exit 255", async () => {
+  test("the exec stream is lost while the daemon stays (the VM was stopped: mux violation, helper died): reported, exit 1 as Docker maps a lost status", async () => {
     const s = setup();
     const running = s.run();
     await until(() => entryRunning(s));
     s.daemon.guests[2]?.end.destroy();
     const r = await running;
-    expect(r).toMatchObject({ outcome: { kind: "lost" }, exitCode: EXEC_LOST_EXIT_CODE });
+    expect(r).toMatchObject({ outcome: { kind: "lost" }, exitCode: 1 });
+    // 255 stays the exec client's own sentinel; the CLI never exits with it.
+    expect(r.exitCode).not.toBe(EXEC_LOST_EXIT_CODE);
     expect(s.reports.join("\n")).toMatch(/lost the agent VM .* the next `runfree` starts a fresh VM/);
     expect(s.daemon.closedBy).toBe("cli");
   });

@@ -183,3 +183,143 @@ fn renames_and_links_across_shares_fail_with_exdev() {
     std::fs::rename(d.join("ws/g"), d.join("ws/f")).unwrap();
     untouched(&d);
 }
+
+// ------------------------------------------------------------ --inner-id
+
+/// This test process's real uid and gid (the host user rfconfine maps).
+fn host_ids() -> (u32, u32) {
+    unsafe { (libc::getuid(), libc::getgid()) }
+}
+
+#[test]
+fn inner_id_bad_or_repeated_is_refused_and_the_command_never_runs() {
+    let d = tmp("inner-id-bad");
+    let marker = d.join("marker");
+    for (v, needle) in [
+        (vec!["--inner-id", "1000"], "--inner-id"),
+        (vec!["--inner-id", "a:b"], "--inner-id"),
+        (vec!["--inner-id", "1000:1000:1"], "--inner-id"),
+        (vec!["--inner-id", ":1000"], "--inner-id"),
+        (vec!["--inner-id", "0:0"], "--inner-id"),
+        (vec!["--inner-id", "1000:1000", "--inner-id", "1000:1000"], "duplicate --inner-id"),
+    ] {
+        let mut listed: Vec<String> = v.iter().map(|x| x.to_string()).collect();
+        listed.extend(["--rw".to_string(), s(&d)]);
+        let a: Vec<&str> = listed.iter().map(String::as_str).collect();
+        let o = run_probe(&a, &["write", &s(&marker)]);
+        assert_refused(&o, needle);
+        assert!(!marker.exists(), "{v:?}: the command ran");
+    }
+}
+
+/// Inner ids that differ from the host's, so a test fails if rfconfine ignored the flag
+/// (`1000:1000` on a host user 1000:1000 writes the same map as no flag).
+fn inner_ids() -> (u32, u32) {
+    let (uid, gid) = host_ids();
+    (if uid == 4242 { 4243 } else { 4242 }, if gid == 4242 { 4243 } else { 4242 })
+}
+
+fn inner_arg() -> String {
+    let (iu, ig) = inner_ids();
+    format!("{iu}:{ig}")
+}
+
+fn words(o: &std::process::Output) -> String {
+    stdout(o).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn inner_id_maps_the_host_user_to_that_id_inside() {
+    let (uid, gid) = host_ids();
+    let (iu, ig) = inner_ids();
+    let flag = inner_arg();
+    let with = ["--inner-id", flag.as_str()];
+    let o = run_probe(&with, &["read", "/proc/self/uid_map"]);
+    assert_eq!(words(&o), format!("read=ok {iu} {uid} 1"), "{}", stderr(&o));
+    assert_eq!(
+        words(&run_probe(&with, &["read", "/proc/self/gid_map"])),
+        format!("read=ok {ig} {gid} 1")
+    );
+    // The default map is a different one.
+    assert_ne!(
+        words(&run_probe(&[], &["read", "/proc/self/uid_map"])),
+        format!("read=ok {iu} {uid} 1")
+    );
+    assert_ne!(
+        words(&run_probe(&[], &["read", "/proc/self/gid_map"])),
+        format!("read=ok {ig} {gid} 1")
+    );
+    assert_eq!(stdout(&run_probe(&with, &["ids"])).trim(), format!("ids={iu}:{ig}"));
+    // No capability survives exec with the inner id either.
+    assert_eq!(stdout(&run_probe(&with, &["caps"])).trim(), "capeff=0000000000000000");
+}
+
+/// What virtiofsd does before a create as the guest caller (setresgid, then
+/// setresuid, to the caller's ids): it works for the inner id only when the
+/// flag maps it, and fails with EINVAL without it, on any host.
+#[test]
+fn inner_id_lets_the_helper_take_that_id_as_virtiofsd_does_on_create() {
+    let (iu, ig) = inner_ids();
+    let flag = inner_arg();
+    let (u, g) = (iu.to_string(), ig.to_string());
+    assert_eq!(
+        stdout(&run_probe(&["--inner-id", flag.as_str()], &["setres", &u, &g])).trim(),
+        "setres=ok"
+    );
+    assert_eq!(stdout(&run_probe(&[], &["setres", &u, &g])).trim(), format!("setres={EINVAL}"));
+    // An id other than the inner one stays unmapped with the flag.
+    assert_eq!(
+        stdout(&run_probe(&["--inner-id", flag.as_str()], &["setres", "1001", "1001"])).trim(),
+        format!("setres={EINVAL}")
+    );
+}
+
+#[test]
+fn without_inner_id_the_map_is_the_host_user_itself() {
+    let (uid, gid) = host_ids();
+    assert_eq!(
+        words(&run_probe(&[], &["read", "/proc/self/uid_map"])),
+        format!("read=ok {uid} {uid} 1")
+    );
+    assert_eq!(
+        words(&run_probe(&[], &["read", "/proc/self/gid_map"])),
+        format!("read=ok {gid} {gid} 1")
+    );
+    assert_eq!(stdout(&run_probe(&[], &["ids"])).trim(), format!("ids={uid}:{gid}"));
+}
+
+#[test]
+fn inner_id_files_made_in_a_share_belong_to_the_host_user_and_cannot_be_given_away() {
+    use std::os::unix::fs::MetadataExt;
+    let (uid, gid) = host_ids();
+    let (iu, ig) = inner_ids();
+    let (d, mut a) = shares("inner-id-owner");
+    a.extend(["--inner-id".to_string(), inner_arg()]);
+    assert_eq!(probe_in(&a, &["write", "/share/ws/new"]), "write=ok");
+    let m = std::fs::metadata(d.join("ws/new")).unwrap();
+    assert_eq!((m.uid(), m.gid()), (uid, gid));
+    // Inside, a host-user file shows as the inner id.
+    assert_eq!(probe_in(&a, &["stat", "/share/ws/f"]), format!("stat={iu}:{ig}"));
+    for (u, g) in [("0", "0"), ("1001", "1001")] {
+        assert_eq!(
+            probe_in(&a, &["chown", "/share/ws/new", u, g]),
+            format!("chown={EINVAL}"),
+            "chown {u}:{g}"
+        );
+    }
+    let m = std::fs::metadata(d.join("ws/new")).unwrap();
+    assert_eq!((m.uid(), m.gid()), (uid, gid));
+}
+
+/// chown to an id with no mapping in the namespace: the kernel cannot map it.
+const EINVAL: &str = "errno 22";
+
+#[test]
+fn a_read_only_share_refuses_a_create_with_and_without_inner_id() {
+    let (d, a) = shares("inner-id-ro");
+    assert_eq!(probe_in(&a, &["write", "/share/ro/new"]), format!("write={EROFS}"));
+    let mut b = a.clone();
+    b.extend(["--inner-id".to_string(), "1000:1000".to_string()]);
+    assert_eq!(probe_in(&b, &["write", "/share/ro/new"]), format!("write={EROFS}"));
+    untouched(&d);
+}
