@@ -25,8 +25,11 @@
 // Steps 5..7 have one time limit (VM-IC-5, 10 min): at the limit the VM is
 // killed and the temp disk deleted, so the cache never holds a partial disk
 // (VM-IC-3). A crash leaves only temp files, which step 3 of a later run
-// removes once their owner process is gone. Cache gc, `destroy` and
-// `rebuild` are plan WP4.1.
+// removes once their owner process is gone.
+//
+//   8. asset gc (disk-cache.ts, plan WP4.1): every other entry of this
+//      project's cache is removed. A failed gc never fails the conversion;
+//      the next conversion, `rebuild` or `destroy` removes what it left.
 
 import childProcess from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -43,6 +46,7 @@ import type { VmAccelerator } from "./accel.ts";
 import type { VmParts } from "./assets.ts";
 import type { VmFolders } from "./confine.ts";
 import { ConverterVm, type ConverterVmStart, converterFolderName, isConverterFolderName } from "./converter-vm.ts";
+import { gcImageDisks } from "./disk-cache.ts";
 import { procStartTime, readPidFile, writePidFile } from "./projectd/state.ts";
 import { imageConfigPath, parseImageConfig, readImageConfig, type VmImageConfig, writeImageConfig } from "./session-env.ts";
 
@@ -137,6 +141,8 @@ export type ImageConvertDeps = Readonly<{
   pid: number;
   /** Start time of a live process, undefined when it is gone. */
   procStartTime(pid: number): string | undefined;
+  /** Step 8; default `gcImageDisks`. */
+  gc?(stateDir: string, keepImageId: string): void;
 }>;
 
 function nodeCapture(command: string, args: string[], options: childProcess.SpawnSyncOptions = {}): CaptureResult {
@@ -388,6 +394,11 @@ export async function convertImage(o: ImageConvertOptions, deps: ImageConvertDep
     fs.rmSync(consolePath, { force: true });
     fs.rmSync(tempConfig, { force: true });
     fs.rmSync(ownerFile, { force: true });
+  }
+  try {
+    (deps.gc ?? gcImageDisks)(o.folders.stateDir, o.imageId);
+  } catch {
+    // Retried by the next conversion; `rebuild` and `destroy` remove every entry.
   }
   return { disk: target, converted: true, config };
 }

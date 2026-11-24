@@ -400,3 +400,49 @@ describe("leftover converter containers", () => {
     expect(calls).not.toContain("boot");
   });
 });
+
+describe("asset gc (WP4.1)", () => {
+  const OLD = "e".repeat(64);
+  const seedOld = () => {
+    const dir = imagesDir(folders.stateDir);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(dir, `${OLD}.ext4`), "old build");
+    fs.writeFileSync(path.join(dir, `${OLD}.config.json`), "{}");
+  };
+
+  test("a new build converts to a new entry; the old build's entry is removed", async () => {
+    seedOld();
+    const r = await convertImage(opts(), deps());
+    expect(r.converted).toBe(true);
+    expect(imagesEntries()).toEqual([`${HEX}.config.json`, `${HEX}.ext4`]);
+  });
+
+  test("a cache hit runs no gc", async () => {
+    await convertImage(opts(), deps());
+    seedOld();
+    let gcs = 0;
+    expect((await convertImage(opts(), { ...deps(), gc: () => {
+      gcs += 1;
+    } })).converted).toBe(false);
+    expect(gcs).toBe(0);
+    expect(imagesEntries()).toEqual([`${HEX}.config.json`, `${HEX}.ext4`, `${OLD}.config.json`, `${OLD}.ext4`]);
+  });
+
+  test("a failed conversion removes nothing: the old entry stays", async () => {
+    seedOld();
+    await expect(convertImage(opts(), deps({ extract: async () => ({ status: 1, stderr: "tar: bad" }) }))).rejects.toThrow(/could not unpack/);
+    expect(imagesEntries()).toEqual([`${OLD}.config.json`, `${OLD}.ext4`]);
+  });
+
+  test("a failed gc does not fail the conversion; reclaim: the next conversion removes the old entry", async () => {
+    seedOld();
+    const r = await convertImage(opts(), { ...deps(), gc: () => {
+      throw new Error("EACCES");
+    } });
+    expect(r.converted).toBe(true);
+    expect(imagesEntries()).toEqual([`${HEX}.config.json`, `${HEX}.ext4`, `${OLD}.config.json`, `${OLD}.ext4`]);
+    const next = `sha256:${"f".repeat(64)}`;
+    await convertImage(opts({ imageId: next }), deps({ containerImage: next }));
+    expect(imagesEntries()).toEqual([`${"f".repeat(64)}.config.json`, `${"f".repeat(64)}.ext4`]);
+  });
+});

@@ -4,6 +4,9 @@
 //
 // Disk use stays small: one official busybox image (a few MB, pinned by
 // digest) and 64 MiB scratch disks under the fixture root, all removed after.
+// The disk cache describe (WP4.1, WP4.2) converts a real project image, the
+// Runfree agent image plus one small layer, twice (about 3 GB of disk each,
+// at most two at once); both disks and both test images are removed after.
 
 import childProcess from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
@@ -11,7 +14,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { Readable } from "node:stream";
 
-import { afterAll, beforeAll, describe, expect, test } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from "vitest";
 
 import { CONVERTER_BUSYBOX, ConverterVm } from "../../../packages/cli/src/vm/converter-vm.ts";
 import {
@@ -21,8 +24,10 @@ import {
   DEFAULT_IMAGE_CONVERT_DEPS,
   imagesDir,
 } from "../../../packages/cli/src/vm/image-convert.ts";
+import { agentRuntimeImageTag } from "../../../packages/cli/src/agent-image.ts";
+import { removeProjectImageDisks } from "../../../packages/cli/src/vm/disk-cache.ts";
 import { procStartTime } from "../../../packages/cli/src/vm/projectd/state.ts";
-import { processesMentioning, VmFixture } from "./fixture.ts";
+import { GUEST_BUSYBOX, processAlive, processesMentioning, VmFixture } from "./fixture.ts";
 
 /** Official Docker Hub busybox 1.37.0, by digest (its image ID on the containerd store). */
 const BUSYBOX_REF = "busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec";
@@ -423,4 +428,152 @@ describe("convertImage (VM-IC-1..5)", () => {
     }
     fs.rmSync(first.disk);
   });
+});
+
+describe("disk cache: reuse by ID, gc, rebuild and destroy (WP4.1, WP4.2)", () => {
+  // Earlier tests in this file share the fixture's cache and leave config sidecars.
+  beforeEach(() => {
+    removeProjectImageDisks(fixture.folders);
+  });
+  const leftovers = () => [
+    ...fs.readdirSync(imagesDir(fixture.folders.stateDir)).filter((n) => n.startsWith(".convert-")),
+    ...fs.readdirSync(fixture.folders.vmDir).filter((n) => n.startsWith("c-")),
+  ];
+
+  test("an entry in use by a running agent VM: removal takes only the name; the VM still reads its whole disk", async () => {
+    const dir = imagesDir(fixture.folders.stateDir);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const hex = randomBytes(32).toString("hex");
+    const disk = path.join(dir, `${hex}.ext4`);
+    fs.copyFileSync(fixture.imagePath, disk);
+    fs.writeFileSync(path.join(dir, `${hex}.config.json`), "{}\n");
+    const size = fs.statSync(disk).size;
+    // A data block the guest never writes (a file of the image), and its bytes as the host file holds them now.
+    const debugfs = (request: string) => childProcess.spawnSync("debugfs", ["-R", request, disk], { encoding: "utf8" }).stdout;
+    const blockSize = Number(/Block size:\s+(\d+)/.exec(debugfs("stats"))?.[1]);
+    const block = Number(debugfs("blocks /rftest/not-executable").trim().split(/\s+/)[0]);
+    expect(blockSize > 0 && block > 0).toBe(true);
+    const bytes = Buffer.alloc(blockSize);
+    const fd = fs.openSync(disk, "r");
+    fs.readSync(fd, bytes, 0, blockSize, block * blockSize);
+    fs.closeSync(fd);
+    expect(bytes.subarray(0, 12).toString()).toBe("#!/run/rf/bu");
+    const sha = createHash("sha256").update(bytes).digest("hex");
+    const vm = await fixture.boot({ disk });
+    try {
+      const r = removeProjectImageDisks(fixture.folders);
+      expect(r.removed).toEqual([`${hex}.config.json`, `${hex}.ext4`]);
+      expect(fs.existsSync(disk)).toBe(false);
+      // Every block again from the host file QEMU opened at start, not from the guest's page cache.
+      const read = await vm.sh(
+        `echo 3 > /proc/sys/vm/drop_caches && ${GUEST_BUSYBOX} wc -c < /dev/vda && ${GUEST_BUSYBOX} dd if=/dev/vda bs=${blockSize} skip=${block} count=1 2>/dev/null | ${GUEST_BUSYBOX} sha256sum`,
+        { uid: 0, gid: 0, timeoutMs: 60_000 },
+      );
+      expect(read.stderr.toString(), read.stdout.toString()).toBe("");
+      expect(read.status).toBe(0);
+      const [count, hash] = read.stdout.toString().trim().split("\n");
+      expect(Number(count)).toBe(size);
+      expect(hash?.split(/\s+/)[0]).toBe(sha);
+      expect(processAlive(vm.qemu.helperPid ?? -1)).toBe(true);
+      expect(vm.violations).toEqual([]);
+    } finally {
+      await vm.stop();
+    }
+  });
+
+  test("a project image with a Runfree layer: converts once, reused by ID, a new build replaces it (gc), rebuild/destroy remove it; nothing else is touched", async () => {
+    const docker = (args: string[]) => childProcess.execFileSync("docker", args, { encoding: "utf8", timeout: 300_000 }).trim();
+    const base = agentRuntimeImageTag();
+    try {
+      docker(["image", "inspect", "--format", "{{.Id}}", base]);
+    } catch {
+      throw new Error(`no local image ${base}: run \`runfree\` once in a project (Docker backend) to build this build's agent image`);
+    }
+    // A project Dockerfile in the shape `runfree image init` writes, plus one layer.
+    const context = path.join(fixture.root, "project-image");
+    fs.mkdirSync(context, { recursive: true });
+    fs.writeFileSync(path.join(context, "Dockerfile"), [
+      "ARG RUNFREE_BASE_IMAGE=runfree/agent-base:missing-runfree-base-image-build-arg",
+      "FROM ${RUNFREE_BASE_IMAGE}",
+      "USER root",
+      "ARG LAYER",
+      'RUN echo "$LAYER" > /opt/runfree-project-layer',
+      "USER agent",
+      "",
+    ].join("\n"));
+    const tag = `runfree-vm-test/convert-project:${randomBytes(4).toString("hex")}`;
+    const built: string[] = [];
+    const build = (layer: string): string => {
+      const iid = path.join(context, `iid-${layer}`);
+      docker(["build", "-q", "--network", "none", "--build-arg", `RUNFREE_BASE_IMAGE=${base}`, "--build-arg", `LAYER=${layer}`, "--iidfile", iid, "-t", `${tag}-${layer}`, context]);
+      built.push(`${tag}-${layer}`);
+      return fs.readFileSync(iid, "utf8").trim();
+    };
+    const dir = imagesDir(fixture.folders.stateDir);
+    // Another project's cache entry, and a file of another shape in this project's cache.
+    const otherDir = path.join(fixture.root, "other-project", "images");
+    fs.mkdirSync(otherDir, { recursive: true, mode: 0o700 });
+    const otherEntry = path.join(otherDir, `${"0".repeat(64)}.ext4`);
+    fs.writeFileSync(otherEntry, "another project's disk");
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const notes = path.join(dir, "notes.txt");
+    fs.writeFileSync(notes, "not a cache entry");
+    let boots = 0;
+    let inspects = 0;
+    const counting = {
+      ...DEFAULT_IMAGE_CONVERT_DEPS,
+      docker: {
+        ...DEFAULT_IMAGE_CONVERT_DEPS.docker,
+        inspectImage: (id: string) => {
+          inspects += 1;
+          return DEFAULT_IMAGE_CONVERT_DEPS.docker.inspectImage(id);
+        },
+      },
+      bootConverter: (o: Parameters<typeof DEFAULT_IMAGE_CONVERT_DEPS.bootConverter>[0]) => {
+        boots += 1;
+        return DEFAULT_IMAGE_CONVERT_DEPS.bootConverter(o);
+      },
+    };
+    const convert = (imageId: string) => convertImage({ imageId, folders: fixture.folders, parts: fixture.parts(), accel: fixture.accel }, counting);
+    const layerOf = (disk: string) => childProcess.spawnSync("debugfs", ["-R", "cat /opt/runfree-project-layer", disk], { encoding: "utf8" }).stdout;
+    const hasSessionEntry = (disk: string) => childProcess.spawnSync("debugfs", ["-R", "stat /usr/local/libexec/runfree/session-entry", disk], { encoding: "utf8" }).stdout.includes("Type: regular");
+    try {
+      const v1 = build("v1");
+      const first = await convert(v1);
+      expect(first).toEqual(expect.objectContaining({ disk: path.join(dir, `${v1.slice(7)}.ext4`), converted: true }));
+      expect(boots).toBe(1);
+      expect(layerOf(first.disk)).toBe("v1\n");
+      expect(hasSessionEntry(first.disk)).toBe(true);
+      expect(first.config.user).toBe("agent");
+      expect(leftovers()).toEqual([]);
+
+      // Same image ID: no Docker call, no converter boot.
+      const again = await convert(v1);
+      expect(again).toEqual({ disk: first.disk, converted: false, config: first.config });
+      expect({ boots, inspects }).toEqual({ boots: 1, inspects: 1 });
+
+      // A new build: a new entry; gc removes the old one.
+      const v2 = build("v2");
+      expect(v2).not.toBe(v1);
+      const second = await convert(v2);
+      expect(second.converted).toBe(true);
+      expect(layerOf(second.disk)).toBe("v2\n");
+      expect(fs.readdirSync(dir).sort()).toEqual([`${v2.slice(7)}.config.json`, `${v2.slice(7)}.ext4`, "notes.txt"]);
+
+      // `rebuild` and `destroy` (one removal): every entry of this project, nothing else.
+      const removed = removeProjectImageDisks(fixture.folders);
+      expect(removed).toEqual({ removed: [`${v2.slice(7)}.config.json`, `${v2.slice(7)}.ext4`], kept: [] });
+      expect(fs.readdirSync(dir)).toEqual(["notes.txt"]);
+      expect(fs.readFileSync(otherEntry, "utf8")).toBe("another project's disk");
+      expect(fs.readFileSync(notes, "utf8")).toBe("not a cache entry");
+      expect(leftovers()).toEqual([]);
+    } finally {
+      for (const name of fs.readdirSync(dir)) if (/^[0-9a-f]{64}\./.test(name)) fs.rmSync(path.join(dir, name), { force: true });
+      fs.rmSync(notes, { force: true });
+      fs.rmSync(path.join(fixture.root, "other-project"), { recursive: true, force: true });
+      fs.rmSync(context, { recursive: true, force: true });
+      // Only the tags this test made; their one-layer images go with them.
+      if (built.length > 0) childProcess.spawnSync("docker", ["image", "rm", ...built], { stdio: "ignore" });
+    }
+  }, 30 * 60_000);
 });

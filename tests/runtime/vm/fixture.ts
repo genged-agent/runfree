@@ -342,6 +342,8 @@ export type BootOptions = Readonly<{
   staleConsole?: string;
   /** Planned shares (D31); default: none. */
   shares?: readonly ConfineShare[];
+  /** The image disk, attached `snapshot=on`; default: the fixture's agent image. */
+  disk?: string;
   /** Wait for `[init] LOCKED`, the netns proofs and both muxes; default true. */
   ready?: boolean;
   /** The agent rf.net mux's guest-open handler (the relay in production); default: reset. */
@@ -536,7 +538,7 @@ export class VmFixture {
           accel: this.accel,
           memoryMiB: AGENT_VM_MEMORY_MIB,
           cpus: AGENT_VM_CPUS,
-          disks: [{ id: "image", path: this.imagePath, mode: "snapshot" }],
+          disks: [{ id: "image", path: options.disk ?? this.imagePath, mode: "snapshot" }],
           shares: [{ tag: SHARE_TAG, socketPath: path.join(sessionDir, VIRTIOFSD_SOCKET) }],
           kernelArgs: options.kernelArgs ?? [],
           transport: { dir: sessionDir },
