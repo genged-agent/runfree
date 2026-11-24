@@ -164,6 +164,9 @@ describe("S3: the proxy VM boots through projectd in the proven order", () => {
     const c = await client();
     const hello = await c.call("hello", { build: BUILD });
     expect(String(hello.proxyBuild)).toMatch(BUILD_LABEL_PATTERN);
+    // OLD-2 (plan S4): the label is the one the parts build compiled into
+    // this CLI as the proxy it contains.
+    expect(hello.proxyBuild).toBe(devPartsManifest().proxyBuild);
     const [, qemu] = qemuPids();
     const argv = cmdline(qemu as number) ?? [];
     expect(argv[0]).toBe(QEMU_BINARY);

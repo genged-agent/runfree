@@ -291,7 +291,9 @@ async function main(argv: readonly string[]): Promise<number> {
     fs.chmodSync(first.dir, 0o755);
     fs.renameSync(first.dir, dest);
     fs.rmSync(old, { recursive: true, force: true });
-    if (writeModule) fs.writeFileSync(MANIFEST_MODULE_PATH, renderManifestModule(first.manifest));
+    // OLD-2 (plan S4): the proxy this CLI contains, compared with the proxy
+    // VM's `hello` build label before a policy change applies.
+    if (writeModule) fs.writeFileSync(MANIFEST_MODULE_PATH, renderManifestModule({ ...first.manifest, proxyBuild: `sha256:${first.proxyBinarySha256}` }));
     console.log(`VM parts for ${version} in ${dest}:\n${sizeReport(dest, first.manifest)}`);
     console.log(`proxy binary in ${VM_PART_PROXY_IMAGE}: sha256:${first.proxyBinarySha256} (the Docker proxy image carries the same, D2)`);
     if (writeModule) console.log(`compiled-in manifest written: ${path.relative(repoRoot, MANIFEST_MODULE_PATH)} (do not commit; \`make vm-parts-clean\` restores it)`);

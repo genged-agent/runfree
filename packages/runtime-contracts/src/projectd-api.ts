@@ -117,6 +117,10 @@ export type StatusReply = Readonly<{
   proxy: ProxyVmStatus;
   /** Live sessions (state live, not starting or ending), for the one-live-session rule of `forward` and `vnc` (plan WP5.1). */
   liveSessions: readonly ProjectdLiveSession[];
+  /** The audit window (NET-8): active until `expiresAt`, by the daemon's clock. */
+  audit: Readonly<{ active: boolean; expiresAt?: string }>;
+  /** Token names this daemon pushed into the running proxy boot (names only; plan WP6.3 decisions). */
+  tokens: readonly string[];
 }>;
 /**
  * One live session as `status` lists it. `key` is what `openStream` names;

@@ -1,6 +1,7 @@
 import childProcess from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { currentRunfreeSelfInvocation, resolveRunfreeSelfInvocation, type RunfreeSelfInvocation } from "./self-invocation.ts";
 import { assertSessionDisruptionAuthorized } from "./runtime/session-disruption.ts";
 import { captureAsync } from "./runtime/async-capture.ts";
 
@@ -182,18 +183,6 @@ type TokenAutoRefreshHandle = {
   stop: () => void;
 };
 
-type RunfreeSelfInvocation = {
-  args: string[];
-  command: string;
-};
-
-type RunfreeSelfInvocationInput = {
-  argv: readonly string[];
-  execArgv: readonly string[];
-  execPath: string;
-  existsSync: (filePath: string) => boolean;
-  sameExistingFile: (left: string, right: string) => boolean;
-};
 
 type TokenAutoRefreshSpawnPlan = {
   args: string[];
@@ -208,40 +197,11 @@ type TokenAutoRefreshSpawnPlan = {
   lifetimeFd: number;
 };
 
-function sameExistingFile(left: string, right: string): boolean {
-  try {
-    return fs.realpathSync(left) === fs.realpathSync(right);
-  } catch {
-    return false;
-  }
-}
-
-function isBunVirtualEntrypoint(filePath: string): boolean {
-  return filePath === "/$bunfs/root/runfree" || filePath.startsWith("/$bunfs/");
-}
-
-export function resolveRunfreeSelfInvocation(input: RunfreeSelfInvocationInput): RunfreeSelfInvocation {
-  const scriptPath = input.argv[1];
-  if (
-    scriptPath
-    && !isBunVirtualEntrypoint(scriptPath)
-    && input.existsSync(scriptPath)
-    && !input.sameExistingFile(scriptPath, input.execPath)
-  ) {
-    return { command: input.execPath, args: [...input.execArgv, scriptPath] };
-  }
-  return { command: input.execPath, args: [] };
-}
-
 function runfreeSelfInvocation(): RunfreeSelfInvocation {
-  return resolveRunfreeSelfInvocation({
-    argv: process.argv,
-    execArgv: process.execArgv,
-    execPath: process.execPath,
-    existsSync: fs.existsSync,
-    sameExistingFile,
-  });
+  return currentRunfreeSelfInvocation();
 }
+
+export { resolveRunfreeSelfInvocation };
 
 export function buildTokenAutoRefreshSpawnPlan(input: {
   base: RunfreeSelfInvocation;

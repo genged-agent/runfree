@@ -4,7 +4,14 @@
 // not built yet, so it is refused here too. Every VM start calls this first,
 // before any file, socket or process exists.
 
+import fs from "node:fs";
+import path from "node:path";
+
 import { CliError } from "../errors.ts";
+import { canOpenKvmDevice, KVM_DEVICE, VM_ACCEL_ENV } from "./accel.ts";
+import { locateVmParts } from "./assets.ts";
+import { QEMU_BINARY } from "./confine.ts";
+import { VM_PARTS_MANIFEST } from "./parts-manifest.generated.ts";
 
 export type VmHost = Readonly<{ platform: NodeJS.Platform; arch: string }>;
 
@@ -15,4 +22,108 @@ export function assertVmHostSupported(host: VmHost = CURRENT_VM_HOST): void {
   throw new CliError(
     `the VM backend runs on Linux x86_64 only; this host is ${host.platform} ${host.arch}. Unset RUNFREE_BACKEND or set RUNFREE_BACKEND=docker to use the Docker backend.`,
   );
+}
+
+// ── Host prerequisites for `runfree doctor` (VM-AST-1, VM-SEL-4, D27) ───────
+//
+// Read-only: each check stats a path or opens /dev/kvm and closes it again.
+// Nothing is created, spawned or written. Every failing line names what to
+// install or change; none names a raw docker command.
+
+export type VmPrerequisite = Readonly<{ name: string; ok: boolean; detail: string }>;
+
+export type VmPrerequisiteDeps = Readonly<{
+  host: VmHost;
+  env: Readonly<Record<string, string | undefined>>;
+  /** True when `file` is an executable regular file. */
+  isExecutable(file: string): boolean;
+  /** The first executable `name` in `searchPath` (colon-separated), or undefined. */
+  findOnPath(name: string, searchPath: string): string | undefined;
+  canOpenKvm(): boolean;
+  /** Throws when the VM parts folder cannot be used; returns its path. */
+  locateParts(): string;
+}>;
+
+/** Where projectd looks for `mkfs.ext4` (its helpers get a fixed PATH). */
+export const VM_SYSTEM_PATH = "/usr/sbin:/usr/bin:/sbin:/bin";
+
+export function vmHostPrerequisites(deps: VmPrerequisiteDeps, o: Readonly<{ qemuBinary: string; accelEnv: string; kvmDevice: string }>): VmPrerequisite[] {
+  const out: VmPrerequisite[] = [];
+  const supported = deps.host.platform === "linux" && deps.host.arch === "x64";
+  out.push({
+    name: "host",
+    ok: supported,
+    detail: supported ? "Linux x86_64" : `${deps.host.platform} ${deps.host.arch}: the VM backend runs on Linux x86_64 only`,
+  });
+  const accel = deps.env[o.accelEnv];
+  const kvm = deps.canOpenKvm();
+  out.push({
+    name: "kvm",
+    ok: kvm && (accel === undefined || accel === ""),
+    detail: accel !== undefined && accel !== ""
+      ? `${o.accelEnv} is set; this release runs VMs on KVM only: unset ${o.accelEnv}`
+      : kvm
+        ? `${o.kvmDevice} opens read-write`
+        : `${o.kvmDevice} is missing or not read-write for this user: give this user access (for example, add it to the kvm group and log in again)`,
+  });
+  const qemu = deps.isExecutable(o.qemuBinary);
+  out.push({
+    name: "qemu",
+    ok: qemu,
+    detail: qemu ? o.qemuBinary : `${o.qemuBinary} not found: install QEMU for x86_64 from your distribution (Debian and Ubuntu: the qemu-system-x86 package)`,
+  });
+  const mkfs = deps.findOnPath("mkfs.ext4", VM_SYSTEM_PATH);
+  out.push({
+    name: "mkfs.ext4",
+    ok: mkfs !== undefined,
+    detail: mkfs ?? `mkfs.ext4 not found in ${VM_SYSTEM_PATH}: install e2fsprogs from your distribution`,
+  });
+  const builder = "docker";
+  const docker = deps.findOnPath(builder, deps.env.PATH ?? "");
+  out.push({
+    name: builder,
+    ok: docker !== undefined,
+    detail: docker === undefined
+      ? "docker not found on PATH: it builds the project image only; install Docker Engine (https://docs.docker.com/engine/install/)"
+      : `${docker} (builds the project image only)`,
+  });
+  try {
+    out.push({ name: "parts", ok: true, detail: deps.locateParts() });
+  } catch (error) {
+    out.push({ name: "parts", ok: false, detail: error instanceof Error ? error.message : String(error) });
+  }
+  return out;
+}
+
+export function vmPrerequisiteLines(checks: readonly VmPrerequisite[]): string[] {
+  const lines = ["VM host checks (RUNFREE_BACKEND=vm):"];
+  for (const check of checks) lines.push(`  ${check.ok ? "ok  " : "FAIL"} ${check.name}: ${check.detail}`);
+  return lines;
+}
+
+function isExecutableFile(file: string): boolean {
+  try {
+    if (!fs.statSync(file).isFile()) return false;
+    fs.accessSync(file, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function defaultVmPrerequisiteDeps(env: Readonly<Record<string, string | undefined>> = process.env): VmPrerequisiteDeps {
+  return {
+    host: CURRENT_VM_HOST,
+    env,
+    isExecutable: isExecutableFile,
+    findOnPath: (name, searchPath) => searchPath.split(":").filter((dir) => path.isAbsolute(dir))
+      .map((dir) => path.join(dir, name)).find(isExecutableFile),
+    canOpenKvm: () => canOpenKvmDevice(),
+    locateParts: () => locateVmParts(VM_PARTS_MANIFEST, process.execPath).dir,
+  };
+}
+
+/** `runfree doctor` with RUNFREE_BACKEND=vm: the host checks, as lines. */
+export function vmHostPrerequisiteReport(deps: VmPrerequisiteDeps = defaultVmPrerequisiteDeps()): string[] {
+  return vmPrerequisiteLines(vmHostPrerequisites(deps, { qemuBinary: QEMU_BINARY, accelEnv: VM_ACCEL_ENV, kvmDevice: KVM_DEVICE }));
 }

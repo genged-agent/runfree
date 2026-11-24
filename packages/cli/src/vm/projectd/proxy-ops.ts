@@ -7,7 +7,8 @@
 //     ─▶ dialer allowlist + host services (host side first) ─▶ payloads ─▶ active.json
 //     ─▶ the request proxy reports the generation ─▶ bridge listeners + gateway file
 //   setToken {name, data|null, bootId, controlGeneration}   token in the request body only (S11)
-//   pending {heartbeat?} / decide {record} / clearDeny {denyId}   approvals, as the root exec scripts do today
+//   pending {heartbeat?} / decide {record} / clearDeny {denyId}   approvals, as the root exec scripts do today;
+//     `pending` also carries the proxy's write-approval snapshot (raw text, the CLI parses it strictly)
 //   audit {on, durationMs?} / verbose {on, name}   markers; kept and re-pushed after a boot
 //   logs {tail?, since?, match?}   the event log
 //   restart   fresh proxy VM; live sessions are re-pushed, tokens are the CLI's to push again
@@ -33,6 +34,7 @@ import {
   parseApprovalDecisionRecord,
   parsePendingApprovalRecord,
   type PendingApprovalRecord,
+  writeApprovalsStatusPath,
 } from "@runfree/runtime-contracts/write-approvals";
 import { BOOT_ID_PATTERN, CONTROL_GENERATION_PATTERN, PROXY_VM_PATHS, VM_CONTROL_MAX_FILE_BYTES } from "@runfree/runtime-contracts/vm-control";
 
@@ -104,11 +106,40 @@ export class ProxyOps {
   #decided = new Map<string, number>();
   #controlFiles: string[] = [];
   #decidedBoot = -1;
+  /**
+   * Token names this daemon pushed into the current proxy boot (names only,
+   * never values): the CLI's held-token evidence (`status`), since the
+   * secrets folder is not readable over the control channel (SEC-4). The
+   * daemon is the only host writer of that folder; a new boot starts empty.
+   */
+  #tokens = new Set<string>();
+  #tokensBoot = -1;
 
   constructor(options: ProxyOpsOptions) {
     this.#o = options;
     this.#now = options.now ?? (() => Date.now());
     this.#randomHex = options.randomHex ?? ((n) => crypto.randomBytes(n).toString("hex"));
+  }
+
+  /** The audit window as `status` reports it (spec VM-PD-3 `status`: audit). */
+  get auditState(): Readonly<{ active: boolean; expiresAt?: string }> {
+    const audit = this.#audit;
+    if (audit === undefined || audit.expiresAtMs <= this.#now()) return { active: false };
+    return { active: true, expiresAt: new Date(audit.expiresAtMs).toISOString() };
+  }
+
+  /** Token names pushed into the running proxy boot, sorted; empty when no proxy is ready. */
+  get tokenNames(): readonly string[] {
+    if (this.#o.proxy.status().state !== "ready") return [];
+    this.#resetTokensOnBoot();
+    return [...this.#tokens].sort();
+  }
+
+  #resetTokensOnBoot(): void {
+    const boots = this.#o.proxy.status().boots;
+    if (boots === this.#tokensBoot) return;
+    this.#tokensBoot = boots;
+    this.#tokens = new Set();
   }
 
   /** VM-PX-10: the hold window the next `start` uses. */
@@ -205,6 +236,8 @@ export class ProxyOps {
       } catch (error) {
         return proxyFailure("setToken", error);
       }
+      this.#resetTokensOnBoot();
+      this.#tokens.delete(name);
       this.#o.log(`token ${name} removed`);
       return { ok: true, removed: true };
     }
@@ -216,6 +249,9 @@ export class ProxyOps {
     } catch (error) {
       return proxyFailure("setToken", error);
     }
+    // The push was bound to this boot id, so it landed in this boot's store.
+    this.#resetTokensOnBoot();
+    if (this.#o.proxy.status().bootId === bootId) this.#tokens.add(name);
     // The name only: never the value (S11).
     this.#o.log(`token ${name} pushed to proxy boot ${bootId.slice(0, 8)}`);
     return { ok: true, pushed: true };
@@ -240,7 +276,11 @@ export class ProxyOps {
       if (body.heartbeat === true && epoch !== undefined) {
         await control.put(`${APPROVALS_DECISIONS_DIR}/${APPROVALS_WATCHER_HEARTBEAT_FILE}`, epoch);
       }
-      return { ok: true, processEpoch: epoch ?? null, records };
+      // The request proxy's level-triggered snapshot (held count, grants, the
+      // deny nonce `clearDeny` names). Proxy-written: passed on as text for
+      // the CLI's strict parse, as `docker exec cat` passes it today.
+      const snapshot = await control.get(writeApprovalsStatusPath());
+      return { ok: true, processEpoch: epoch ?? null, records, writeApprovals: snapshot === undefined ? null : snapshot.toString("utf8").trim() };
     } catch (error) {
       return proxyFailure("pending", error);
     }

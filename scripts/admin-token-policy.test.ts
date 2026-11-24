@@ -9,6 +9,54 @@ import util from "node:util";
 import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { validateNetworkPolicy, type PolicyJson } from "@runfree/runtime-contracts/network-policy";
+// The VM backend's projectd transport (`vm/credential-runtime.ts`), replaced by
+// an in-memory daemon for the VM token-sync tests at the end of this file.
+const vmDaemon = vi.hoisted(() => ({
+  bootId: "0b0b0b0b-0000-4000-8000-000000000001",
+  controlGeneration: "",
+  tokens: new Set<string>(),
+  values: new Map<string, string>(),
+  calls: [] as Array<Record<string, unknown>>,
+  /** Status calls after which the proxy VM reports another boot (a restart mid-sync). */
+  restartAfterStatusCalls: undefined as number | undefined,
+}));
+vi.mock("../packages/cli/src/vm/credential-runtime.ts", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../packages/cli/src/vm/credential-runtime.ts")>();
+  return {
+    ...actual,
+    vmCredentialDeps: () => ({
+      daemonPresent: () => true,
+      call: (request: Record<string, unknown>) => {
+        vmDaemon.calls.push(request);
+        if (request.op === "status") {
+          const statusCalls = vmDaemon.calls.filter((call) => call.op === "status").length;
+          if (vmDaemon.restartAfterStatusCalls !== undefined && statusCalls > vmDaemon.restartAfterStatusCalls) {
+            vmDaemon.bootId = "0b0b0b0b-0000-4000-8000-000000000002";
+            vmDaemon.tokens.clear();
+            vmDaemon.values.clear();
+            vmDaemon.restartAfterStatusCalls = undefined;
+          }
+          return { ok: true, proxy: { state: "ready", bootId: vmDaemon.bootId, controlGeneration: vmDaemon.controlGeneration }, tokens: [...vmDaemon.tokens].sort() };
+        }
+        if (request.op === "setToken" && request.data === null) {
+          vmDaemon.tokens.delete(String(request.name));
+          vmDaemon.values.delete(String(request.name));
+          return { ok: true, removed: true };
+        }
+        if (request.op === "setToken") {
+          if (request.bootId !== vmDaemon.bootId || request.controlGeneration !== vmDaemon.controlGeneration) {
+            return { ok: false, code: "binding-stale", message: "the proxy VM restarted or its policy changed" };
+          }
+          vmDaemon.tokens.add(String(request.name));
+          vmDaemon.values.set(String(request.name), String(request.data));
+          return { ok: true, pushed: true };
+        }
+        return { ok: false, code: "unknown-op", message: "test daemon" };
+      },
+    }),
+  };
+});
+
 import { defaultConfig, projectControlPaths, type ProjectInfo } from "../packages/cli/src/config.ts";
 import { approveNetworkCandidate, approveRuntimeIsolationControl } from "../packages/cli/src/control/approvals.ts";
 import { captureDesiredPolicyCandidate } from "../packages/cli/src/control/candidates.ts";
@@ -19,6 +67,7 @@ import {
 } from "../packages/cli/src/control/effective.ts";
 import { RUNFREE_RUNTIME_DIGEST } from "../packages/cli/src/embedded-assets.generated.ts";
 import { projectHash } from "../packages/cli/src/project-identity.ts";
+import { selectRuntimeBackend } from "../packages/cli/src/runtime/backend.ts";
 import { sha256Digest } from "../packages/cli/src/runtime/component-state.ts";
 import {
   CONTROL_PLANE_PROOF_SCHEMA_VERSION,
@@ -572,6 +621,9 @@ function installTokenSyncDockerFake(options: { composeProject?: string; onMarker
     // not exist) while it is read.
     const fence = !script.includes("held-token-names") && !script.includes("firewall-status") ? env.FAKE_DOCKER_FENCE : undefined;
     if (fence === "timeout") return spawnTimeoutResult("docker");
+    // FAKE_DOCKER_PREFLIGHT=timeout cuts the credential preflight's batch (the
+    // consumers' acknowledgements with the marker) at its time bound.
+    if (env.FAKE_DOCKER_PREFLIGHT === "timeout" && script.includes("firewall-status")) return spawnTimeoutResult("docker");
     if (fence === "restart" && env.FAKE_DOCKER_RESTART_ON_STATUS_ARM) fs.writeFileSync(`${env.FAKE_DOCKER_RESTART_ON_STATUS_ARM}.restarted`, "");
     // A transient failure of the exec that lists the held tokens.
     if (env.FAKE_DOCKER_SECRET_LIST_STATUS && script.includes("held-token-names")) {
@@ -4405,6 +4457,49 @@ describe("convergent proxy token store", () => {
         expect(tokenWrites(fakeDocker.dockerLog)).toBe(writesBefore + 1);
       });
 
+      // The same cut one step earlier: the preflight observation that checks
+      // the consumers acknowledged the selected generation (seen in
+      // launch-latency: "credential resolution requires a validated running
+      // proxy; runtime is proxy-unreachable" ~8 s after the proxy started).
+      test("a cold sync whose credential preflight observation is cut at its time bound defers before any write; the next sync publishes", async () => {
+        const { fakeDocker, hostOpBin, ackEnv } = await coldLaunch();
+        const populated = await runAdmin(() => credentialSyncIntent(syncInput), { ...opEnv(fakeDocker, hostOpBin), ...ackEnv });
+        expect(populated.status, populated.stderr).toBe(0);
+        const [receipt] = readReceiptsFile();
+        fs.writeFileSync(receiptsFilePath(), `${JSON.stringify({ schemaVersion: 1, receipts: [{ ...receipt, resolvedAt: Date.now() - 16 * 60 * 1000 }] })}\n`);
+        const staleReceipts = fs.readFileSync(receiptsFilePath(), "utf8");
+        const writesBefore = tokenWrites(fakeDocker.dockerLog);
+
+        const cut = await runAdmin(async () => {
+          prepareRuntimeTokenSources();
+          await credentialSyncIntent(coldSync());
+        }, { ...opEnv(fakeDocker, hostOpBin), ...ackEnv, FAKE_DOCKER_PREFLIGHT: "timeout" }, launchState());
+        expect(cut.status, `${cut.stdout}\n${cut.stderr}`).toBe(TOKEN_SYNC_DEFERRED_STATUS);
+        expect(cut.stdout).toContain("credential sync deferred to a source-truth sync: ");
+        expect(cut.stderr).not.toContain("requires a validated running proxy");
+        expect(tokenWrites(fakeDocker.dockerLog)).toBe(writesBefore);
+        expect(tokenRemovalCount(fakeDocker.dockerLog)).toBe(0);
+        expect(fs.readFileSync(receiptsFilePath(), "utf8")).toBe(staleReceipts);
+
+        const reclaimed = await runAdmin(async () => {
+          prepareRuntimeTokenSources();
+          await credentialSyncIntent(coldSync());
+        }, { ...opEnv(fakeDocker, hostOpBin), ...ackEnv }, launchState());
+        expect(reclaimed.status, reclaimed.stderr).toBe(0);
+        expect(tokenWrites(fakeDocker.dockerLog)).toBe(writesBefore + 1);
+      });
+
+      // A sync that does not defer keeps its refusal: only the held-lock
+      // publication has an unlocked order to fall back to.
+      test("a plain credential sync whose preflight observation is cut still refuses", async () => {
+        const { fakeDocker, hostOpBin, ackEnv } = await coldLaunch();
+        const writesBefore = tokenWrites(fakeDocker.dockerLog);
+        const refused = await runAdmin(() => credentialSyncIntent(syncInput), { ...opEnv(fakeDocker, hostOpBin), ...ackEnv, FAKE_DOCKER_PREFLIGHT: "timeout" }, launchState());
+        expect(refused.status, `${refused.stdout}\n${refused.stderr}`).toBe(1);
+        expect(refused.stderr).toContain("credential resolution requires a validated running proxy; runtime is proxy-unreachable");
+        expect(tokenWrites(fakeDocker.dockerLog)).toBe(writesBefore);
+      });
+
       test("a warm convergence sync whose pre-write re-observation is cut defers before any write; the next sync publishes", async () => {
         writeGithubOnePasswordFixture();
         const fakeDocker = installTokenSyncDockerFake();
@@ -7385,5 +7480,106 @@ describe("google-service-account sources", () => {
       const accepted = await bind("29m");
       expect(accepted.status, accepted.stderr).toBe(0);
     });
+  });
+});
+
+// The VM backend (plan WP6.3 decisions): token sync over projectd. The held
+// names are the ones projectd pushed into the running proxy boot; the request
+// proxy's confirmed generation is the acknowledgement; each write is bound to
+// the observed boot id and generation (CRED-3). No Docker call at all.
+describe("VM backend token sync (plan WP6.3 decisions)", () => {
+  const syncInput = { verbose: false, watch: false, quiet: false, delayFirstSync: false, cacheSourceSecrets: true } as const;
+
+  function fixture(): { env: NodeJS.ProcessEnv; dockerLog: string; opLog: string } {
+    writeFixtureRepo({
+      hosts: ["api.github.com"],
+      tokens: { github: { description: "GitHub token", credentials: [{ host: "api.github.com", header: "Authorization", scheme: "bearer" }] } },
+    });
+    writeTokenConfig({ github: { source: "1password", ref: "op://Private/GitHub/token" } });
+    selectEffectiveControlsFromProjectPolicy();
+    const active = readActiveEffectiveControl(adminProjectInfoForTokenSync());
+    if (!active) throw new Error("test setup: no selected effective policy generation");
+    vmDaemon.controlGeneration = active.controlGeneration;
+    vmDaemon.bootId = "0b0b0b0b-0000-4000-8000-000000000001";
+    vmDaemon.tokens.clear();
+    vmDaemon.values.clear();
+    vmDaemon.calls.length = 0;
+    vmDaemon.restartAfterStatusCalls = undefined;
+    const fakeDocker = installTokenSyncDockerFake();
+    const opBin = path.join(tmpBase, `vm-op-${Math.random().toString(16).slice(2)}`);
+    fs.mkdirSync(opBin, { recursive: true });
+    const opLog = path.join(tmpBase, `vm-op-${Math.random().toString(16).slice(2)}.jsonl`);
+    installFakeOp(opBin, { logPath: opLog, output: "ghp_vm_placeholder\n" });
+    return {
+      env: {
+        FAKE_DOCKER_LOG: fakeDocker.dockerLog,
+        OP_SERVICE_ACCOUNT_TOKEN: "op-session",
+        PATH: `${fakeDocker.fakeBin}${path.delimiter}${opBin}${path.delimiter}${process.env.PATH ?? ""}`,
+      },
+      dockerLog: fakeDocker.dockerLog,
+      opLog,
+    };
+  }
+
+  const pushes = () => vmDaemon.calls.filter((call) => call.op === "setToken" && call.data !== null);
+
+  beforeEach(() => {
+    selectRuntimeBackend({ RUNFREE_BACKEND: "vm" });
+  });
+  afterEach(() => {
+    selectRuntimeBackend({});
+  });
+
+  test("a sync pushes the token bound to the observed boot and generation, records a boot-bound receipt, and makes no Docker call", async () => {
+    const { env, dockerLog } = fixture();
+    const first = await runAdmin(() => credentialSyncIntent(syncInput), env, { policyAccess: "effective-read-only" });
+    expect(first.status, `${first.stdout}\n${first.stderr}`).toBe(0);
+    expect(pushes()).toEqual([{ op: "setToken", name: "github", data: "ghp_vm_placeholder", bootId: vmDaemon.bootId, controlGeneration: vmDaemon.controlGeneration }]);
+    expect(vmDaemon.values.get("github")).toBe("ghp_vm_placeholder");
+    const receipts = JSON.parse(fs.readFileSync(path.join(adminStateDir(), `token-resolution-receipts-${projectHash(tmp)}.json`), "utf8")) as { receipts: Array<{ proxyStoreGeneration: string }> };
+    expect(receipts.receipts.map((receipt) => receipt.proxyStoreGeneration)).toEqual([`vm-boot:${vmDaemon.bootId}`]);
+    expect(readJsonLines(dockerLog)).toEqual([]);
+  });
+
+  test("a restarted proxy VM (new boot, no tokens) gets the token pushed again", async () => {
+    const { env } = fixture();
+    expect((await runAdmin(() => credentialSyncIntent(syncInput), env, { policyAccess: "effective-read-only" })).status).toBe(0);
+    vmDaemon.bootId = "0b0b0b0b-0000-4000-8000-000000000009";
+    vmDaemon.tokens.clear();
+    vmDaemon.values.clear();
+    vmDaemon.calls.length = 0;
+    const again = await runAdmin(() => credentialSyncIntent(syncInput), env, { policyAccess: "effective-read-only" });
+    expect(again.status, again.stderr).toBe(0);
+    expect(pushes()).toEqual([expect.objectContaining({ name: "github", bootId: "0b0b0b0b-0000-4000-8000-000000000009" })]);
+  });
+
+  test("a proxy VM that has not confirmed the selected generation is refused before any source read or push", async () => {
+    const { env, opLog } = fixture();
+    vmDaemon.controlGeneration = `sha256:${"9".repeat(64)}`;
+    const refused = await runAdmin(() => credentialSyncIntent(syncInput), env, { policyAccess: "effective-read-only" });
+    expect(refused.status).toBe(1);
+    expect(refused.stderr).toContain("credential resolution requires request-proxy and firewall acknowledgement of the selected effective policy generation");
+    expect(pushes()).toEqual([]);
+    expect(readJsonLines(opLog)).toEqual([]);
+  });
+
+  test("held-token names from another proxy boot are no evidence: the sync reports and changes nothing", async () => {
+    const { env } = fixture();
+    // The preflight sees boot 1; the held-name read already sees boot 2.
+    vmDaemon.restartAfterStatusCalls = 1;
+    const result = await runAdmin(() => credentialSyncIntent(syncInput), env, { policyAccess: "effective-read-only" });
+    expect(result.stderr).toContain("github: proxy VM could not be inspected over the project daemon; token store left unchanged");
+    expect(pushes()).toEqual([]);
+  });
+
+  test("a proxy VM restarted between the observation and the write: refused before the push (CRED-3)", async () => {
+    const { env } = fixture();
+    // Preflight and held-name reads see boot 1; the pre-write re-observation sees boot 2.
+    vmDaemon.restartAfterStatusCalls = 2;
+    const refused = await runAdmin(() => credentialSyncIntent(syncInput), env, { policyAccess: "effective-read-only" });
+    expect(refused.status).toBe(1);
+    expect(refused.stderr).toContain("exact proxy or token store changed during credential resolution");
+    expect(pushes()).toEqual([]);
+    expect(vmDaemon.values.size).toBe(0);
   });
 });

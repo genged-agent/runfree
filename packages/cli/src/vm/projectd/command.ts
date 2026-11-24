@@ -9,7 +9,7 @@ import { CliError } from "../../errors.ts";
 import { assertVmHostSupported } from "../host-support.ts";
 import { runProjectdCall } from "./client.ts";
 import { PROJECTD_IDLE_MS, runProjectdProcess } from "./daemon.ts";
-import { isProjectHash, projectdPaths } from "./state.ts";
+import { assertVmFolder, isProjectHash, projectdPaths } from "./state.ts";
 
 /** This CLI's build label in `hello`. */
 export const PROJECTD_BUILD = RUNFREE_VERSION;
@@ -37,5 +37,8 @@ export async function runProjectdCommand(argv: Readonly<{ project?: unknown; idl
 
 export async function runProjectdCallCommand(argv: Readonly<{ project?: unknown }>): Promise<number> {
   const hash = checkedHash(argv.project);
-  return runProjectdCall(projectdPaths(hash), PROJECTD_BUILD, process.stdin, process.stdout);
+  const paths = projectdPaths(hash);
+  // SEC-12: a request may carry a real token; check the folder before connecting.
+  assertVmFolder(paths.vmDir);
+  return runProjectdCall(paths, PROJECTD_BUILD, process.stdin, process.stdout);
 }

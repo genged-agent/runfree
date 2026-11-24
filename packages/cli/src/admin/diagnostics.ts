@@ -15,7 +15,8 @@ import { projectInfo, resolveAgentCommand } from "../config.ts";
 import { remedy } from "../remedies.ts";
 import { RUNFREE_RUNTIME_TARGETS } from "../runtime/mount-target-policy.ts";
 import { combinedServiceRegistry } from "../user-services.ts";
-import { runtimeBackend } from "../runtime/backend.ts";
+import { runtimeBackend, runtimeBackendName } from "../runtime/backend.ts";
+import { vmHostPrerequisiteReport } from "../vm/host-support.ts";
 import {
   currentAdminState,
   die,
@@ -47,6 +48,11 @@ export function doctorIntent(input: DoctorInput): void {
   const policy = loadPolicy();
   const inboxGrantWarning = claudeInboxGrantWarning();
   if (inboxGrantWarning && !postFailure) console.log(inboxGrantWarning);
+  // Developer builds only (RUNFREE_BACKEND=vm, spec VM-AST-1): the host
+  // prerequisites first, so a missing one shows before any runtime read.
+  if (!postFailure && runtimeBackendName() === "vm") {
+    for (const line of vmHostPrerequisiteReport()) console.log(line);
+  }
   const logs = runtimeBackend().logs({ kind: "tail", tail });
 
   if (!logs.ok) {

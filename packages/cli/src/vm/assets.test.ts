@@ -234,7 +234,14 @@ describe("VM parts manifest shape", () => {
     ["a loose version", (m) => (m.version = "0.7"), /exact x.y.z/],
     ["an unknown field", (m) => (m.extra = 1), /unexpected field extra/],
     ["no virtiofsd libraries", (m) => delete m.parts["virtiofsd/lib/x86_64-linux-gnu/libc.so.6"], /no libraries/],
+    ["a proxy build label without its sha256: prefix", (m) => (m.proxyBuild = "a".repeat(64)), /proxyBuild must be sha256/],
+    ["a proxy build label that is not a string", (m) => (m.proxyBuild = 1), /proxyBuild must be sha256/],
   ];
+  test("keeps the proxy build label (OLD-2) when it has one, and accepts a manifest without one", () => {
+    const label = `sha256:${"b".repeat(64)}`;
+    expect(parseVmPartsManifest({ ...good(), proxyBuild: label }, "parts-manifest.json").proxyBuild).toBe(label);
+    expect(parseVmPartsManifest(good(), "parts-manifest.json").proxyBuild).toBeUndefined();
+  });
   test.each(cases)("%s is refused", (_label, change, message) => {
     const m = good();
     change(m);

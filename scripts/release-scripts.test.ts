@@ -212,6 +212,20 @@ describe("release packaging scripts", () => {
     expect(log).toContain("--target bun-darwin-arm64");
   });
 
+  // VM runtime spec VM-SEL-1: a release build turns the developer switches
+  // off, so RUNFREE_BACKEND refuses (scripts/release-dev-switches.test.ts runs
+  // a binary built with this flag).
+  test("package script builds every target with the developer switches off", () => {
+    const result = runScript("scripts/package-homebrew-artifacts.sh", ["darwin-arm64", "linux-x64"], {
+      RUNFREE_SKIP_CHECKSUM: "1",
+    });
+
+    expect(result.status, result.stderr).toBe(0);
+    const builds = fs.readFileSync(fakeLog, "utf8").split("\n").filter((line) => line.startsWith("build ") && line.includes("--compile"));
+    expect(builds).toHaveLength(2);
+    for (const line of builds) expect(line).toContain("--define RUNFREE_DEV_SWITCHES=false");
+  });
+
   // The release workflow passes RUNFREE_ARTIFACT_DIR as a workspace-relative
   // path. The bun compile runs from a scratch working directory, so an
   // unresolved relative outfile wrote the binary there and left the build

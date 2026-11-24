@@ -80,8 +80,8 @@ export const dockerRuntimeBackend: RuntimeBackend = Object.freeze({
   inspectActiveSessions: (context, io) => sessionsRuntime(context, io),
 
   setPolicy: (context, io, options) => activateApprovedControlsAfterMutation(context, io, options),
-  setToken: (proxyId, name, value) => writeProxyRuntimeToken(proxyId, name, value),
-  removeToken: (proxyId, name) => removeProxyRuntimeToken(proxyId, name),
+  setToken: (runtime, name, value) => writeProxyRuntimeToken(runtime.id, name, value),
+  removeToken: (runtime, name) => removeProxyRuntimeToken(runtime.id, name),
   decide: async (input, context, io) => {
     assertDockerAvailable(context, io);
     return approveRuntime(input, context, io);

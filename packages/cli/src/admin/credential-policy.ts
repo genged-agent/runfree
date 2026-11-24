@@ -22,6 +22,7 @@ import {
   type CredentialSyncInput,
   currentAdminState,
   describeCredential,
+  credentialRuntimeTarget,
   describeCredentialOwner,
   describeSource,
   die,
@@ -628,7 +629,7 @@ export function revokeDesiredCredentialState(name: string): "removed" | "not-pre
   let present = false;
   withTokenStoreLock(() => {
     if (runtime.id) {
-      runtimeBackend().removeToken(runtime.id, name);
+      runtimeBackend().removeToken(credentialRuntimeTarget(runtime.id, runtime), name);
       present = true;
     }
     const config = loadTokenConfig();
@@ -683,7 +684,7 @@ export async function credentialClearSourceIntent(input: CredentialClearSourceIn
     let proxyValue: "removed" | "none held" = "none held";
     if (runtime.id) {
       try {
-        runtimeBackend().removeToken(runtime.id, input.name);
+        runtimeBackend().removeToken(credentialRuntimeTarget(runtime.id, runtime), input.name);
         proxyValue = "removed";
       } catch (error) {
         die([

@@ -10,6 +10,13 @@ const seams = vi.hoisted(() => ({
   dockerCalls: [] as string[],
   processCalls: [] as string[],
   commandContexts: 0,
+  devSwitches: true,
+}));
+
+vi.mock("../dev-switches.ts", () => ({
+  get DEV_SWITCHES_ENABLED() {
+    return seams.devSwitches;
+  },
 }));
 
 vi.mock("./docker-client.ts", async (importOriginal) => {
@@ -63,12 +70,14 @@ import {
   createRuntimeBackend,
   createVmRuntimeBackend,
   parseRuntimeBackendName,
+  RELEASE_BUILD_BACKEND_REFUSAL,
   RUNTIME_BACKEND_OPERATIONS,
   runtimeBackend,
   selectRuntimeBackend,
   type RuntimeBackend,
 } from "./backend.ts";
 import { dockerRuntimeBackend } from "./backend-docker.ts";
+import { VM_BACKEND_BUILT_OPERATIONS } from "../vm/vm-backend.ts";
 
 const FS_WRITES = ["writeFileSync", "mkdirSync", "openSync", "renameSync", "rmSync", "unlinkSync", "symlinkSync", "linkSync", "copyFileSync", "appendFileSync"] as const;
 
@@ -96,6 +105,7 @@ beforeEach(() => {
   seams.dockerCalls.length = 0;
   seams.processCalls.length = 0;
   seams.commandContexts = 0;
+  seams.devSwitches = true;
 });
 
 afterEach(() => {
@@ -157,6 +167,36 @@ describe("RUNFREE_BACKEND parse (VM-SEL-1, VM-SEL-2)", () => {
   });
 });
 
+describe("release build (VM-SEL-1)", () => {
+  it.each(["vm", "docker", "", "podman"])("refuses RUNFREE_BACKEND=%j, naming the reclaim", (value) => {
+    const error = thrown(() => parseRuntimeBackendName({ RUNFREE_BACKEND: value }, false));
+    expect(error).toBeInstanceOf(CliError);
+    expect((error as Error).message).toBe(RELEASE_BUILD_BACKEND_REFUSAL);
+    expect((error as Error).message).toContain("Unset RUNFREE_BACKEND");
+  });
+
+  it("reclaim: with the variable unset a release build runs the Docker backend", () => {
+    expect(parseRuntimeBackendName({}, false)).toBe("docker");
+    seams.devSwitches = false;
+    expect(selectRuntimeBackend({})).toBe(dockerRuntimeBackend);
+  });
+
+  it("refuses at the CLI entry before any command context, Docker call, process or file write", async () => {
+    seams.devSwitches = false;
+    const writes = recordFsWrites();
+    const projectRoot = path.join(os.tmpdir(), "runfree-backend-release-never-created");
+    await expect(runCli(["--workspace", projectRoot, "status"], { RUNFREE_BACKEND: "vm" })).rejects.toThrow(RELEASE_BUILD_BACKEND_REFUSAL);
+    expect(seams.commandContexts).toBe(0);
+    expect(seams.dockerCalls).toEqual([]);
+    expect(seams.processCalls).toEqual([]);
+    expect(writes).toEqual([]);
+  });
+
+  it("a developer build reads the variable (the switch is on unless the release build defines it off)", () => {
+    expect(parseRuntimeBackendName({ RUNFREE_BACKEND: "vm" }, true)).toBe("vm");
+  });
+});
+
 describe("backend selection", () => {
   it("selects the Docker backend by default and the VM stub for vm", () => {
     expect(createRuntimeBackend("docker")).toBe(dockerRuntimeBackend);
@@ -175,8 +215,31 @@ describe("backend selection", () => {
   });
 });
 
-describe("VM backend stub (S2)", () => {
-  it.each([...RUNTIME_BACKEND_OPERATIONS])("%s refuses at once, naming RUNFREE_BACKEND=docker, with no Docker call, process or file write", (operation) => {
+// The VM operations not built yet (plan S2). Each later WP moves names from
+// this list to VM_BACKEND_BUILT_OPERATIONS (vm/vm-backend.ts).
+const VM_REFUSED_OPERATIONS = [
+  "startSession",
+  "inspectActiveSessions",
+  "status",
+  "proxyStatusFile",
+  "logs",
+  "up",
+  "stop",
+  "rebuild",
+  "destroy",
+  "resources",
+  "recover",
+  "forward",
+  "vnc",
+  "mcpCallback",
+] as const;
+
+describe("VM backend: operations not built yet (S2)", () => {
+  it("built and refused operations split the interface exactly", () => {
+    expect([...VM_REFUSED_OPERATIONS, ...VM_BACKEND_BUILT_OPERATIONS].sort()).toEqual([...RUNTIME_BACKEND_OPERATIONS].sort());
+  });
+
+  it.each([...VM_REFUSED_OPERATIONS])("%s refuses at once, naming RUNFREE_BACKEND=docker, with no Docker call, process or file write", (operation) => {
     const vm: RuntimeBackend = createVmRuntimeBackend();
     const writes = recordFsWrites();
     const method = vm[operation] as (...args: unknown[]) => unknown;

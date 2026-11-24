@@ -229,7 +229,7 @@ export const approveCommand: CommandModule = {
 
 // Materialize the runtime context, honor the dry-run front, then assert Docker
 // and run the typed audit core — mirroring the legacy `audit` switch case.
-function runAudit(context: RunfreeCommandContext, input: AuditInput): number {
+function runAudit(context: RunfreeCommandContext, input: AuditInput): number | Promise<number> {
   const rc = context.runtimeContext();
   const dry = runtimeDryRun(rc, nodeRuntimeIO, "audit");
   if (dry !== undefined) return dry;

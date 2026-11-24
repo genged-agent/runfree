@@ -168,6 +168,28 @@ describe("setToken (SEC-17, S11)", () => {
     expect(logged).toContain("token github pushed");
     expect(logged).not.toContain(TOKEN);
   });
+
+  test("status lists the token names pushed into this proxy boot (names only); a refused push, a removal and a restart drop them", async () => {
+    const h = harness();
+    await start(h.deps);
+    const c = await client();
+    expect(await c.call("status")).toMatchObject({ tokens: [] });
+    await c.call("setPolicy", { build: BUILD });
+    const status = (await c.call("status")).proxy as { bootId: string; controlGeneration: string };
+    const push = (name: string, bootId = status.bootId) => c.call("setToken", { name, data: TOKEN, bootId, controlGeneration: status.controlGeneration });
+    expect(await push("github", "00000009-0000-4000-8000-000000000000")).toMatchObject({ code: "binding-stale" });
+    expect(await c.call("status")).toMatchObject({ tokens: [] });
+    await push("npm");
+    await push("github");
+    const listed = await c.call("status");
+    expect(listed.tokens).toEqual(["github", "npm"]);
+    expect(JSON.stringify(listed)).not.toContain(TOKEN);
+    await c.call("setToken", { name: "npm", data: null });
+    expect((await c.call("status")).tokens).toEqual(["github"]);
+    // A fresh proxy VM holds no token: the list starts empty again.
+    await c.call("restart");
+    expect((await c.call("status")).tokens).toEqual([]);
+  });
 });
 
 describe("approvals: pending, decide, clearDeny", () => {
@@ -197,8 +219,11 @@ describe("approvals: pending, decide, clearDeny", () => {
     vm?.files.set(`${APPROVALS_PENDING_DIR}/process-epoch`, EPOCH);
     vm?.files.set(`${APPROVALS_PENDING_DIR}/${ID}.json`, JSON.stringify(pendingRecord));
     vm?.files.set(`${APPROVALS_PENDING_DIR}/${"2".repeat(32)}.json`, "{not json");
+    expect(await c.call("pending")).toMatchObject({ ok: true, writeApprovals: null });
+    const snapshot = JSON.stringify({ held: 0, denyId: "3".repeat(32), grants: [], updatedAt: "2026-11-24T00:00:00.000Z" });
+    vm?.files.set("/run/runfree-proxy-status/request-proxy/write-approvals.json", `${snapshot}\n`);
     const pending = await c.call("pending", { heartbeat: true });
-    expect(pending).toMatchObject({ ok: true, processEpoch: EPOCH });
+    expect(pending).toMatchObject({ ok: true, processEpoch: EPOCH, writeApprovals: snapshot });
     expect((pending.records as { id: string }[]).map((r) => r.id)).toEqual([ID]);
     expect(vm?.files.get(`${APPROVALS_DECISIONS_DIR}/watcher-heartbeat`)).toBe(EPOCH);
 
@@ -223,7 +248,11 @@ describe("audit, verbose, logs, restart", () => {
     const c = await client();
     await c.call("setPolicy", { build: BUILD });
     expect(await c.call("audit", { on: true, durationMs: 9 * 60 * 60 * 1000 })).toMatchObject({ code: "bad-request" });
+    expect(await c.call("status")).toMatchObject({ audit: { active: false } });
     expect(await c.call("audit", { on: true, durationMs: 60_000 })).toMatchObject({ ok: true, active: true });
+    const status = await c.call("status");
+    expect(status).toMatchObject({ audit: { active: true } });
+    expect(Date.parse(String((status.audit as { expiresAt?: string }).expiresAt))).toBeGreaterThan(Date.now());
     expect(await c.call("verbose", { on: true, name: "cli-1" })).toMatchObject({ ok: true });
     expect(h.dialerCalls).toContain("audit 60000");
     await c.call("restart");
@@ -231,6 +260,7 @@ describe("audit, verbose, logs, restart", () => {
     expect(vm2?.files.has("/run/runfree-proxy-audit/active.json")).toBe(true);
     expect(vm2?.files.has(`${PROXY_VM_PATHS.verboseDir}/cli-1`)).toBe(true);
     expect(await c.call("audit", { on: false })).toMatchObject({ ok: true, active: false });
+    expect(await c.call("status")).toMatchObject({ audit: { active: false } });
     expect(vm2?.files.has("/run/runfree-proxy-audit/active.json")).toBe(false);
     expect(h.dialerCalls.at(-1)).toBe("audit 0");
   });

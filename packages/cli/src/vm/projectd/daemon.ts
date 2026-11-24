@@ -459,6 +459,8 @@ export class Projectd {
           ...this.#helloReply(),
           proxy: this.#proxy?.status() ?? { state: "down", bootId: null, controlGeneration: null, boots: 0, lastFailure: null },
           liveSessions: this.#sessions?.live() ?? [],
+          audit: this.#ops?.auditState ?? { active: false },
+          tokens: this.#ops?.tokenNames ?? [],
         };
       case "stop": {
         const sessions = this.sessions;

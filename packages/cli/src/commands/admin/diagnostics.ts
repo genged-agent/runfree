@@ -53,7 +53,7 @@ export const runtimeAdminCommand: CommandModule = {
           "Reload runtime policy and sync credentials",
           (cmd) => cmd.option("force", { type: "boolean", default: false, describe: "Authorize proxy restart while sessions are live" })
             .epilogue("Restart the proxy, reload policy, and re-sync proxy-managed tokens. Live sessions require --force."),
-          handler((argv: ArgumentsCamelCase<{ force: boolean }>) => adminRun(context, () => runtimeBackend().restart({ force: argv.force }))),
+          handler((argv: ArgumentsCamelCase<{ force: boolean }>) => adminRun(context, () => runtimeBackend().restart({ force: argv.force }, () => context.runtimeContext()))),
         );
         built.command("recover", "Resume the pending compatible proxy replacement",
           (cmd) => cmd.option("retry", { type: "boolean", default: false, describe: "Grant this transaction a new 120-second, two-creation allowance" }),

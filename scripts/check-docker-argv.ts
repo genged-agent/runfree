@@ -86,8 +86,14 @@ export const DOCKER_LITERAL_ALLOWLIST: Readonly<Record<string, DockerLiteralAllo
 
   // classifier: the backend seam names its backends; builds no argv.
   "packages/cli/src/runtime/backend.ts": {
-    reason: "classifier: `RuntimeBackendName = \"docker\" | \"vm\"`, its list, and the RUNFREE_BACKEND parse compare and return the backend name; builds no argv",
-    count: 5,
+    reason: "classifier: `RuntimeBackendName = \"docker\" | \"vm\"`, its list, and the RUNFREE_BACKEND parse (developer and release builds) compare and return the backend name; builds no argv",
+    count: 6,
+  },
+
+  // classifier: `runfree doctor` on the VM backend looks the builder up on PATH.
+  "packages/cli/src/vm/host-support.ts": {
+    reason: "classifier: the VM host prerequisite check looks `docker` (the image builder, spec VM-AST-1) up on PATH; runs nothing, builds no argv",
+    count: 1,
   },
 
   // classifier: the one remaining literal names the probe target for

@@ -63,6 +63,14 @@ export type VmPartsManifest = Readonly<{
   target: typeof VM_PARTS_TARGET;
   /** Path relative to the parts folder → lowercase hex SHA-256. */
   parts: Readonly<Record<string, string>>;
+  /**
+   * The build label of the proxy binary inside `proxy.squashfs`
+   * (`sha256:<hex>`, what the proxy VM reports in its control `hello`): the
+   * proxy this CLI contains (OLD-2, plan S4). Written by the parts build that
+   * compiled the binary; absent when the manifest was made from a parts
+   * folder alone, and then no running proxy counts as this CLI's build.
+   */
+  proxyBuild?: string;
 }>;
 
 export type VmParts = Readonly<{ dir: string; prefix: string; manifest: VmPartsManifest }>;
@@ -95,6 +103,7 @@ function refuse(message: string): never {
 const SEGMENT = /^[A-Za-z0-9_+-][A-Za-z0-9._+-]*$/;
 const VERSION = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$/;
 const SHA256 = /^[0-9a-f]{64}$/;
+const PROXY_BUILD = /^sha256:[0-9a-f]{64}$/;
 
 export function isVmPartName(name: string): boolean {
   return name !== VM_PARTS_SUMS && name.split("/").every((s) => SEGMENT.test(s) && s !== "." && s !== "..");
@@ -110,7 +119,8 @@ export function parseVmPartsManifest(raw: unknown, label: string): VmPartsManife
   };
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) bad("not an object");
   const m = raw as Record<string, unknown>;
-  for (const key of Object.keys(m)) if (!["version", "target", "parts"].includes(key)) bad(`unexpected field ${key}`);
+  for (const key of Object.keys(m)) if (!["version", "target", "parts", "proxyBuild"].includes(key)) bad(`unexpected field ${key}`);
+  if (m.proxyBuild !== undefined && (typeof m.proxyBuild !== "string" || !PROXY_BUILD.test(m.proxyBuild))) bad("proxyBuild must be sha256:<64 hex>");
   if (typeof m.version !== "string" || !VERSION.test(m.version)) bad("version must be an exact x.y.z version");
   if (m.target !== VM_PARTS_TARGET) bad(`target must be ${VM_PARTS_TARGET}`);
   if (typeof m.parts !== "object" || m.parts === null || Array.isArray(m.parts)) bad("parts must be an object");
@@ -126,7 +136,7 @@ export function parseVmPartsManifest(raw: unknown, label: string): VmPartsManife
   }
   for (const required of VM_REQUIRED_PARTS) if (parts[required] === undefined) bad(`missing required part ${required}`);
   if (!Object.keys(parts).some((n) => n.startsWith("virtiofsd/lib/x86_64-linux-gnu/"))) bad("virtiofsd has no libraries");
-  return { version: m.version as string, target: VM_PARTS_TARGET, parts: Object.fromEntries(Object.entries(parts).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) };
+  return { version: m.version as string, target: VM_PARTS_TARGET, ...(m.proxyBuild === undefined ? {} : { proxyBuild: m.proxyBuild as string }), parts: Object.fromEntries(Object.entries(parts).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) };
 }
 
 /** `<prefix>/libexec/runfree/<version>` for a binary whose real path is `<prefix>/<bin>/runfree`. */
