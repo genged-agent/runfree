@@ -87,6 +87,13 @@ export type HelloReply = Readonly<{
   build: string;
   /** The running proxy VM's build label, or null when no proxy runs (OLD-2, plan S4). */
   proxyBuild: string | null;
+  /**
+   * The proxy build label of the parts this daemon boots (its parts
+   * manifest's `proxyBuild`), whether or not a proxy runs now; null when its
+   * manifest carries none or the daemon predates the field. Lets a CLI tell a
+   * same-version daemon of another install (other parts) from its own.
+   */
+  partsProxyBuild?: string | null;
   pid: number;
   sessions: number;
   clients: number;
@@ -243,13 +250,17 @@ export function parseLiveSessions(reply: Readonly<Record<string, unknown>>): rea
 
 /** The shape check a CLI applies to a `hello` reply before trusting any field. */
 export function parseHelloReply(reply: Readonly<Record<string, unknown>>): HelloReply | undefined {
-  const { protocol, build, proxyBuild, pid, sessions, clients } = reply;
+  const { protocol, build, proxyBuild, partsProxyBuild, pid, sessions, clients } = reply;
   if (reply.ok !== true) return undefined;
   if (typeof protocol !== "number" || !Number.isSafeInteger(protocol) || protocol < 1) return undefined;
   if (!isBuildLabel(build)) return undefined;
   if (proxyBuild !== null && !isBuildLabel(proxyBuild)) return undefined;
+  if (partsProxyBuild !== undefined && partsProxyBuild !== null && !isBuildLabel(partsProxyBuild)) return undefined;
   for (const n of [pid, sessions, clients]) {
     if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 0) return undefined;
   }
-  return Object.freeze({ ok: true, protocol, build, proxyBuild, pid: pid as number, sessions: sessions as number, clients: clients as number });
+  return Object.freeze({
+    ok: true, protocol, build, proxyBuild, partsProxyBuild: (partsProxyBuild ?? null) as string | null,
+    pid: pid as number, sessions: sessions as number, clients: clients as number,
+  });
 }

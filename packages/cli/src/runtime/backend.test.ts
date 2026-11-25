@@ -217,18 +217,11 @@ describe("backend selection", () => {
 
 // The VM operations not built yet (plan S2). Each later WP moves names from
 // this list to VM_BACKEND_BUILT_OPERATIONS (vm/vm-backend.ts).
+// WP6.4 built the lifecycle and observation operations; WP6.5 builds the rest.
 const VM_REFUSED_OPERATIONS = [
   "startSession",
   "inspectActiveSessions",
-  "status",
   "proxyStatusFile",
-  "logs",
-  "up",
-  "stop",
-  "rebuild",
-  "destroy",
-  "resources",
-  "recover",
   "forward",
   "vnc",
   "mcpCallback",
@@ -251,6 +244,18 @@ describe("VM backend: operations not built yet (S2)", () => {
     expect((error as Error).message).toContain("the VM backend is not built yet");
     expect((error as Error).message).toContain(operation);
     expect((error as Error).message).toContain("RUNFREE_BACKEND=docker");
+    expect(seams.dockerCalls).toEqual([]);
+    expect(seams.processCalls).toEqual([]);
+    expect(writes).toEqual([]);
+  });
+
+  it("runfree deps (outside the interface) refuses on the VM backend before any runtime context, Docker call, process or file write", async () => {
+    const writes = recordFsWrites();
+    const projectRoot = path.join(os.tmpdir(), "runfree-backend-never-created");
+    for (const args of [["deps", "plan"], ["deps", "reset", "--force"], ["deps", "install"]]) {
+      await expect(runCli(["--workspace", projectRoot, ...args], { RUNFREE_BACKEND: "vm" }))
+        .rejects.toThrow(/VM backend is not built yet: it cannot run deps.*RUNFREE_BACKEND=docker/s);
+    }
     expect(seams.dockerCalls).toEqual([]);
     expect(seams.processCalls).toEqual([]);
     expect(writes).toEqual([]);

@@ -11,6 +11,7 @@ const seams = vi.hoisted(() => ({
   generation: `sha256:${"a".repeat(64)}`,
   dockerCalls: [] as string[],
   processCalls: [] as string[],
+  lockBusy: false,
 }));
 
 vi.mock("../control/activation.ts", () => ({
@@ -123,6 +124,19 @@ function deps(running: FakeDaemon | undefined, over: Partial<VmBackendDeps> = {}
       seams.log.push("sync-tokens");
       return { failed: [], stale: [], failedMessages: {} };
     },
+    lifecycle: new Proxy({
+      lifecycleLock: async () => {
+        if (seams.lockBusy) return undefined;
+        seams.log.push("lock");
+        return { assertHeld: () => {}, release: () => seams.log.push("unlock") };
+      },
+      lockBlocker: () => "lock: /x/lifecycle.lock",
+    } as unknown as VmBackendDeps["lifecycle"], {
+      get: (target, name) => {
+        if (name in target) return (target as Record<string | symbol, unknown>)[name];
+        throw new Error(`test: no lifecycle dep ${String(name)} in this test`);
+      },
+    }),
     ...over,
   };
 }
@@ -135,6 +149,7 @@ beforeEach(() => {
   seams.dockerCalls.length = 0;
   seams.processCalls.length = 0;
   seams.previous = undefined;
+  seams.lockBusy = false;
 });
 
 afterEach(() => {
@@ -181,6 +196,69 @@ describe("setPolicy on the VM backend: OLD-2 (plan S4, spec VM-PD-7)", () => {
     expect(seams.log.indexOf("publish")).toBeLessThan(seams.log.indexOf("fresh:setPolicy"));
     expect(d.warnings.join("\n")).toMatch(/replaced before the change applies/);
     expect(fresh?.closed).toBe(true);
+  });
+
+  it("this build's daemon with no proxy VM running (a fresh daemon on runfree up): applied in place, no replacement, no warning", async () => {
+    for (const state of ["down", "failed"]) {
+      const running = fakeDaemon("fresh", { proxyBuild: null, partsProxyBuild: OURS, sessions: 0 }, {
+        status: () => ({ build: BUILD, proxyBuild: running.proxyBuild, sessions: 0, proxy: { state: running.proxyBuild === null ? state : "ready" } }),
+      });
+      const d = deps(running);
+      expect(await vmSetPolicy(context, io, {}, d)).toEqual({ kind: "converged", controlGeneration: seams.generation });
+      expect(d.replaced).toEqual([]);
+      expect(d.warnings).toEqual([]);
+      expect(sent(running, "setPolicy")).toHaveLength(1);
+    }
+  });
+
+  it("F4: the same version from another install (other parts label), proxy down → replaced; no setPolicy to the old daemon", async () => {
+    for (const parts of [OTHER, null, undefined]) {
+      seams.log.length = 0;
+      const running = fakeDaemon("old", { proxyBuild: null, partsProxyBuild: parts, sessions: 0 }, {
+        status: () => ({ build: BUILD, proxyBuild: null, sessions: 0, proxy: { state: "down" } }),
+      });
+      const d = deps(running);
+      expect((await vmSetPolicy(context, io, {}, d)).kind).toBe("converged");
+      expect(seams.log).toContain("replace:old");
+      expect(sent(running, "setPolicy")).toEqual([]);
+      expect(sent(d.replaced[0], "setPolicy")).toHaveLength(1);
+    }
+  });
+
+  it("the replacement runs under the lifecycle lock: a lifecycle change in progress refuses it before any stop, and nothing is applied", async () => {
+    seams.lockBusy = true;
+    const running = fakeDaemon("old", { proxyBuild: OTHER, sessions: 0 });
+    const d = deps(running);
+    await expect(vmSetPolicy(context, io, {}, d)).rejects.toThrow(/lifecycle change is in progress.*saved.*runfree policy use-approved/);
+    expect(d.replaced).toEqual([]);
+    expect(seams.log).not.toContain("replace:old");
+    expect(seams.log).not.toContain("publish");
+    expect(sent(running, "setPolicy")).toEqual([]);
+    // Reclaim: once the lock is free, the same change applies.
+    seams.lockBusy = false;
+    seams.log.length = 0;
+    const again = deps(fakeDaemon("old", { proxyBuild: OTHER, sessions: 0 }));
+    expect((await vmSetPolicy(context, io, {}, again)).kind).toBe("converged");
+    expect(seams.log.indexOf("lock")).toBeLessThan(seams.log.indexOf("replace:old"));
+    expect(seams.log.indexOf("replace:old")).toBeLessThan(seams.log.indexOf("unlock"));
+  });
+
+  it("a caller that already holds the lifecycle lock (up, rebuild) replaces without taking it again", async () => {
+    seams.lockBusy = true;
+    const d = deps(fakeDaemon("old", { proxyBuild: OTHER, sessions: 0 }));
+    expect((await vmSetPolicy(context, io, { lifecycleLockHeld: true }, d)).kind).toBe("converged");
+    expect(seams.log).toContain("replace:old");
+    expect(seams.log).not.toContain("lock");
+  });
+
+  it("another build's daemon with no proxy VM running is still replaced", async () => {
+    const running = fakeDaemon("old", { build: "0.6.9", proxyBuild: null, sessions: 0 }, {
+      status: () => ({ build: "0.6.9", proxyBuild: null, sessions: 0, proxy: { state: "down" } }),
+    });
+    const d = deps(running);
+    expect((await vmSetPolicy(context, io, {}, d)).kind).toBe("converged");
+    expect(seams.log).toContain("replace:old");
+    expect(sent(running, "setPolicy")).toEqual([]);
   });
 
   it("a missing label with zero sessions is replaced too", async () => {
@@ -361,11 +439,6 @@ describe("audit on the VM backend (NET-8)", () => {
     expect(out).toEqual(["network audit: unknown (proxy not running)", "network audit: inactive (proxy not running)"]);
   });
 
-  it("audit report (event log, WP6.4) refuses, naming RUNFREE_BACKEND=docker, before contacting the daemon", async () => {
-    const d = deps(fakeDaemon("ours", {}));
-    await expect(createVmRuntimeBackend(d).audit({ kind: "report", json: false }, context, io)).rejects.toThrow(/not built yet.*RUNFREE_BACKEND=docker/s);
-    expect(seams.log).toEqual([]);
-  });
 });
 
 describe("runtime reload-policy on the VM backend (spec §14)", () => {

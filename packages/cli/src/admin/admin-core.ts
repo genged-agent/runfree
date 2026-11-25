@@ -5002,11 +5002,48 @@ async function restartProxyAndSync(project: string, proxyId: string, policy: Loa
   } finally { clearPreparedRuntimeTokenSources(hostProject); }
 }
 
+/** The runtime context of this admin state: the supplied one, or one built from the admin project (as the restart path does). */
+function adminRuntimeContext(): RuntimeContext {
+  const supplied = currentAdminState().runtimeContext;
+  if (supplied) return supplied;
+  const project = adminProjectInfo();
+  return { projectRoot: projectRoot(), project, runtimeRoot: runtimeRootForSecurityContract(project), env: childEnv() };
+}
+
+/**
+ * convergeProxyPolicy on the VM backend: projectd `setPolicy` (it replies
+ * once the request proxy reports the generation, so it is the ack), then the
+ * same receipt-gated token sync. No daemon → the "not running" tail, which is
+ * then true; another build or an unapproved policy → saved, reported.
+ */
+async function convergeVmProxyPolicy(policy: LoadedNetworkPolicy, options: ProxyReloadOptions): Promise<void> {
+  const { nodeRuntimeIO } = await import("../runtime.ts");
+  const activation = await runtimeBackend().setPolicy(adminRuntimeContext(), nodeRuntimeIO);
+  if (activation.kind === "selected") {
+    await syncTokensWithoutRunningProxy("proxy VM not running; policy and tokens will apply on next runfree", options);
+    return;
+  }
+  if (activation.kind !== "converged") {
+    // Saved, not applied: a failure, as `runfree policy use-approved` reports it.
+    die(`effective policy: saved, not applied: ${activation.reason}`);
+  }
+  const { ok, sync } = await runQuietTokenSync("convergence", options);
+  if (!ok) return;
+  printProxyReloadSummary("proxy policy converged (no restart)", policy, sync);
+}
+
 // Explicit recovery / big-hammer tool (`runfree runtime reload-policy`): container
 // restart plus full source-truth token re-sync. Also required when the proxy
 // container is stopped or for changes a running proxy cannot pick up (CA
 // material, compose topology). Policy mutations use convergeProxyPolicy.
 export async function reloadProxy(options: ProxyReloadOptions = {}): Promise<void> {
+  // The VM backend has no proxy container: `reload-policy` is its own
+  // setPolicy or proxy VM restart (spec §14), never a Docker probe that
+  // would report a running proxy VM as "proxy not running".
+  if (runtimeBackendName() === "vm") {
+    await runtimeBackend().restart({ force: options.force === true }, adminRuntimeContext);
+    return;
+  }
   const policy = loadPolicy();
 
   if (!dockerAvailable()) {
@@ -5083,6 +5120,10 @@ export async function convergeProxyPolicy(options: ProxyReloadOptions = {}): Pro
   // Re-load the policy file just written through the shared policyGeneration
   // path so CLI and proxy hash identical normalized bytes.
   const policy = loadPolicy();
+  if (runtimeBackendName() === "vm") {
+    await convergeVmProxyPolicy(policy, options);
+    return;
+  }
 
   if (!dockerAvailable()) {
     await syncTokensWithoutRunningProxy("proxy not inspected: docker unavailable; policy and tokens will apply on next runfree", options);

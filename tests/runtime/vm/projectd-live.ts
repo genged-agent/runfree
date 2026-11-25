@@ -252,7 +252,7 @@ export class LiveProject {
         });
       },
     };
-    this.daemon = await Projectd.start({ paths, build: LIVE_BUILD, idleMs: 60 * 60_000, platform: "linux" }, deps);
+    this.daemon = await Projectd.start({ paths, build: LIVE_BUILD, idleMs: 60 * 60_000, platform: "linux", partsProxyBuild: devPartsManifest().proxyBuild ?? null }, deps);
     return this.daemon;
   }
 

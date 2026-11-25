@@ -9,11 +9,12 @@
 
 import type { ArgumentsCamelCase } from "yargs";
 
+import { CliError } from "../errors.ts";
 import { nodeRuntimeIO } from "../runtime.ts";
 import { createRuntimeAdapters } from "../runtime/adapters.ts";
 import { type ApprovalsInput, type ApproveInput } from "../runtime/approvals.ts";
 import { type AuditInput, parseAuditDuration, type UpOptions } from "../runtime/audit.ts";
-import { runtimeBackend } from "../runtime/backend.ts";
+import { runtimeBackend, runtimeBackendName, vmBackendNotBuiltMessage } from "../runtime/backend.ts";
 import { type DepsInput, depsRuntime } from "../runtime/dependency-overlays.ts";
 import { runtimeDryRun } from "../runtime/front.ts";
 import { repairWorktreeLinks } from "../runtime/git-layout.ts";
@@ -265,6 +266,10 @@ export const auditCommand: CommandModule = {
 // deps core. Mirrors the legacy `deps` switch case (which performs no top-level
 // Docker assertion; each subcommand asserts as needed).
 async function runDeps(context: RunfreeCommandContext, input: DepsInput): Promise<number> {
+  // `deps` runs Docker containers and volumes; the VM backend has no deps
+  // operation yet, so it refuses before any side effect rather than reach
+  // Docker (plan review S2).
+  if (runtimeBackendName() === "vm") throw new CliError(vmBackendNotBuiltMessage("deps"));
   const rc = context.runtimeContext();
   const dry = runtimeDryRun(rc, nodeRuntimeIO, "deps");
   if (dry !== undefined) return dry;

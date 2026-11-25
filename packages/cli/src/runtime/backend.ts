@@ -103,12 +103,12 @@ export type RuntimeBackend = {
   restart(options: { force: boolean }, runtimeContext: () => RuntimeContext): Promise<void>;
 
   // observe
-  status(context: RuntimeContext, io: RuntimeIO, options: { verbose?: boolean }): number;
+  status(context: RuntimeContext, io: RuntimeIO, options: { verbose?: boolean }): number | Promise<number>;
   /** `runfree approvals [--watch]` and the hidden approver heartbeat. */
   pending(input: PendingInput, context: RuntimeContext, io: RuntimeIO): Promise<number>;
   /** The live proxy's request-proxy status file, or undefined when none is readable. May throw. */
   proxyStatusFile(context: RuntimeContext, io: RuntimeIO, file: "request-proxy"): ParsedGenerationStatus | undefined;
-  logs(request: FollowLogsRequest): number;
+  logs(request: FollowLogsRequest): number | Promise<number>;
   logs(request: TailLogsRequest): ProxyLogRead;
 
   // lifecycle
@@ -116,7 +116,7 @@ export type RuntimeBackend = {
   stop(context: RuntimeContext, io: RuntimeIO, options: { force?: boolean }): Promise<number>;
   rebuild(context: RuntimeContext, io: RuntimeIO, options: RebuildOptions): Promise<number>;
   destroy(context: RuntimeContext, io: RuntimeIO, options: { force?: boolean }): Promise<number>;
-  resources(context: RuntimeContext, io: RuntimeIO): number;
+  resources(context: RuntimeContext, io: RuntimeIO): number | Promise<number>;
   /** `runfree runtime recover [--retry]`. */
   recover(context: RuntimeContext, io: RuntimeIO, options: { retry: boolean }): Promise<number>;
 
@@ -185,7 +185,7 @@ export function parseRuntimeBackendName(env: NodeJS.ProcessEnv, devSwitches: boo
   throw new CliError(`RUNFREE_BACKEND must be ${RUNTIME_BACKEND_NAMES.join(" or ")}, not ${shown}; unset it to use the Docker backend`);
 }
 
-export function vmBackendNotBuiltMessage(operation: RuntimeBackendOperation): string {
+export function vmBackendNotBuiltMessage(operation: RuntimeBackendOperation | "deps"): string {
   return `the VM backend is not built yet: it cannot run ${operation}. `
     + "Unset RUNFREE_BACKEND or set RUNFREE_BACKEND=docker to use the Docker backend.";
 }

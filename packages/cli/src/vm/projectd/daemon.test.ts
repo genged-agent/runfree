@@ -150,7 +150,16 @@ describe("API (VM-PD-3)", () => {
     await start();
     const c = await connect();
     c.send(hello);
-    expect(await c.next()).toEqual({ ok: true, protocol: PROJECTD_PROTOCOL_VERSION, build: "test-build", proxyBuild: null, pid: process.pid, sessions: 0, clients: 1 });
+    expect(await c.next()).toEqual({ ok: true, protocol: PROJECTD_PROTOCOL_VERSION, build: "test-build", proxyBuild: null, partsProxyBuild: null, pid: process.pid, sessions: 0, clients: 1 });
+    c.socket.destroy();
+  });
+
+  test("hello reports the proxy label of the parts this daemon boots, with no proxy running (F4)", async () => {
+    const parts = `sha256:${"5".repeat(64)}`;
+    daemons.push(await Projectd.start({ paths, build: "test-build", idleMs: 60_000, platform: "linux", partsProxyBuild: parts }, deps()));
+    const c = await connect();
+    c.send(hello);
+    expect(await c.next()).toMatchObject({ ok: true, proxyBuild: null, partsProxyBuild: parts });
     c.socket.destroy();
   });
 

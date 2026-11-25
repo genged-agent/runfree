@@ -7,6 +7,7 @@
 import { RUNFREE_VERSION } from "../../embedded-assets.generated.ts";
 import { CliError } from "../../errors.ts";
 import { assertVmHostSupported } from "../host-support.ts";
+import { VM_PARTS_MANIFEST } from "../parts-manifest.generated.ts";
 import { runProjectdCall } from "./client.ts";
 import { PROJECTD_IDLE_MS, runProjectdProcess } from "./daemon.ts";
 import { assertVmFolder, isProjectHash, projectdPaths } from "./state.ts";
@@ -32,7 +33,7 @@ export async function runProjectdCommand(argv: Readonly<{ project?: unknown; idl
     idleMs = n * 1000;
   }
   assertVmHostSupported();
-  return runProjectdProcess({ paths: projectdPaths(hash), build: PROJECTD_BUILD, idleMs });
+  return runProjectdProcess({ paths: projectdPaths(hash), build: PROJECTD_BUILD, idleMs, partsProxyBuild: VM_PARTS_MANIFEST?.proxyBuild ?? null });
 }
 
 export async function runProjectdCallCommand(argv: Readonly<{ project?: unknown }>): Promise<number> {

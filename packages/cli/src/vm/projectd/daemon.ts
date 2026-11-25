@@ -79,6 +79,8 @@ export type ProjectdOptions = Readonly<{
   platform?: NodeJS.Platform;
   /** Test-only: the API protocol this daemon speaks, to stand in for an older or newer build (VM-PD-7). */
   protocol?: number;
+  /** The proxy build label of the parts this daemon boots (its manifest's `proxyBuild`); reported in `hello`. */
+  partsProxyBuild?: string | null;
 }>;
 
 export type ProjectdDeps = Readonly<{
@@ -154,6 +156,7 @@ type Client = {
 export class Projectd {
   readonly paths: ProjectdPaths;
   readonly build: string;
+  readonly #partsProxyBuild: string | null;
   readonly idleMs: number;
   readonly protocol: number;
   readonly exited: Promise<number>;
@@ -175,6 +178,7 @@ export class Projectd {
   private constructor(options: ProjectdOptions, deps: ProjectdDeps, rotating: RotatingLog) {
     this.paths = options.paths;
     this.build = options.build;
+    this.#partsProxyBuild = options.partsProxyBuild ?? null;
     this.idleMs = options.idleMs ?? PROJECTD_IDLE_MS;
     this.protocol = options.protocol ?? PROJECTD_PROTOCOL_VERSION;
     this.#deps = deps;
@@ -438,6 +442,7 @@ export class Projectd {
       build: this.build,
       // OLD-2 (S4): the running proxy's own build label; null when none is ready.
       proxyBuild: this.#proxy?.build ?? null,
+      partsProxyBuild: this.#partsProxyBuild,
       pid: this.#deps.pid,
       sessions: this.sessions,
       clients: this.#clients.size,

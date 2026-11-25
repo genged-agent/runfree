@@ -91,6 +91,34 @@ function cacheFolder(stateDir: string, deps: DiskCacheDeps): string | undefined 
   return dir;
 }
 
+/**
+ * `destroy` and `rebuild`'s refusal gate, before any teardown (plan Phase 4
+ * hand-off): the cache folder is absent or a real 0700 folder of this user.
+ * The removal checks it again.
+ */
+export function assertImageCacheFolder(stateDir: string, deps: DiskCacheDeps = DEFAULT_DISK_CACHE_DEPS): void {
+  cacheFolder(stateDir, deps);
+}
+
+export type ImageDiskUsage = Readonly<{ disks: number; bytes: number }>;
+
+/** `status` and `resources` (spec §14): the cached disks of this project and the space they take. lstat only. */
+export function imageDiskUsage(stateDir: string, deps: DiskCacheDeps = DEFAULT_DISK_CACHE_DEPS): ImageDiskUsage {
+  const dir = cacheFolder(stateDir, deps);
+  if (dir === undefined) return Object.freeze({ disks: 0, bytes: 0 });
+  let disks = 0;
+  let bytes = 0;
+  for (const name of deps.fs.readdir(dir)) {
+    if (!CACHE_ENTRY.test(name)) continue;
+    const st = deps.fs.lstat(path.join(dir, name));
+    if (st === undefined || !st.isFile()) continue;
+    if (name.endsWith(".ext4")) disks += 1;
+    // Allocated, not apparent: a converted disk is sparse.
+    bytes += st.blocks * 512;
+  }
+  return Object.freeze({ disks, bytes });
+}
+
 /** Unlinks every entry whose image hex `drop` accepts; never follows a link, never removes a folder. */
 function removeEntries(dir: string, drop: (hex: string) => boolean, deps: DiskCacheDeps): DiskCacheRemoval {
   const removed: string[] = [];

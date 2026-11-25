@@ -24,6 +24,10 @@
 //   setToken, removeToken   token sync over projectd (`credential-runtime.ts`),
 //               bound to the observed proxy boot and generation (CRED-3)
 //
+// Built in vm-lifecycle.ts (WP6.4, the lifecycle and observation part): up,
+// stop, rebuild, destroy, status, resources, recover, logs (follow and
+// doctor's tail), audit report and the session-end summary.
+//
 // An authority op never starts a daemon: with none running there is no live
 // proxy, and the change is only saved (as on Docker with no proxy running).
 // The one exception is the OLD-2 replacement above, which the spec names.
@@ -53,20 +57,39 @@ import { type ApprovalChannel, type ApprovalChannelOpener, approvalsClearDeny, a
 import { auditActivationBanner, formatAuditStatusLine } from "../runtime/audit.ts";
 import {
   type AuditRequest,
+  type FollowLogsRequest,
   type PolicyActivationOptions,
   RUNTIME_BACKEND_OPERATIONS,
   type RuntimeBackend,
   type RuntimeBackendOperation,
+  type TailLogsRequest,
   vmBackendNotBuiltMessage,
 } from "../runtime/backend.ts";
 import type { RuntimeContext, RuntimeIO } from "../runtime/types.ts";
 import { runfreeLog } from "../warnings.ts";
 import { adminVmCredentialDeps, syncTokensSettlingSignals } from "../admin/admin-core.ts";
+import { describeLifecycleLockBlocker, tryAcquireProjectLifecycleLockWithRetry } from "../runtime/sessions.ts";
 import { locateVmParts, VM_PART_RFCONFINE, verifyVmParts } from "./assets.ts";
 import { pushVmToken, removeVmToken, type VmCredentialDeps } from "./credential-runtime.ts";
 import { assertVmHostSupported } from "./host-support.ts";
 import { VM_PARTS_MANIFEST } from "./parts-manifest.generated.ts";
 import { connectProjectd, ensureProjectd, type ProjectdReply, stopProjectd } from "./projectd/client.ts";
+import {
+  projectVmHelperPids,
+  randomTrashHex,
+  residentBytes,
+  vmAuditReport,
+  vmDestroy,
+  vmFollowLogs,
+  type VmLifecycleDeps,
+  vmReadRecentLogs,
+  vmRebuild,
+  vmRecover,
+  vmResources,
+  vmStatus,
+  vmStop,
+  vmUp,
+} from "./vm-lifecycle.ts";
 import { PROJECTD_BUILD } from "./projectd/command.ts";
 import { assertVmFolder, projectdPaths } from "./projectd/state.ts";
 
@@ -94,6 +117,8 @@ export type VmBackendDeps = Readonly<{
   credentials(): VmCredentialDeps;
   /** A quiet source-truth token sync of every proxy-managed token (after a proxy VM restart). */
   syncTokens(): Promise<Readonly<{ failed: readonly string[]; stale: readonly string[]; failedMessages: Readonly<Record<string, string>> }>>;
+  /** The lifecycle and observation plumbing (vm-lifecycle.ts). */
+  lifecycle: VmLifecycleDeps;
 }>;
 
 // ── Production deps ─────────────────────────────────────────────────────────
@@ -122,18 +147,43 @@ async function connectRunningDaemon(context: RuntimeContext): Promise<VmDaemon |
   return connection === undefined ? undefined : asVmDaemon(connection);
 }
 
-async function replaceDaemon(context: RuntimeContext, daemon: VmDaemon): Promise<VmDaemon> {
-  daemon.close();
+/** Connects to this project's daemon, starting it when none runs: host checks and verified parts before any spawn. */
+async function startDaemon(context: RuntimeContext): Promise<VmDaemon> {
   assertVmHostSupported();
   const paths = daemonPaths(context);
   const [rfconfine] = verifyVmParts(locateVmParts(VM_PARTS_MANIFEST, process.execPath), [VM_PART_RFCONFINE]);
-  // A daemon with sessions refuses to stop (no force): sessions that started
-  // since `hello` keep it, and the change stays saved.
-  await stopProjectd(paths, { build: PROJECTD_BUILD, force: false });
   const self = currentRunfreeSelfInvocation();
   const connection = await ensureProjectd({ paths, hash: projectHash(context.projectRoot), build: PROJECTD_BUILD, rfconfine: rfconfine as string, self });
   return asVmDaemon(connection);
 }
+
+async function replaceDaemon(context: RuntimeContext, daemon: VmDaemon): Promise<VmDaemon> {
+  daemon.close();
+  assertVmHostSupported();
+  // A daemon with sessions refuses to stop (no force): sessions that started
+  // since `hello` keep it, and the change stays saved.
+  await stopProjectd(daemonPaths(context), { build: PROJECTD_BUILD, force: false });
+  return startDaemon(context);
+}
+
+const DEFAULT_LIFECYCLE_DEPS: VmLifecycleDeps = Object.freeze({
+  build: PROJECTD_BUILD,
+  uid: typeof process.getuid === "function" ? process.getuid() : -1,
+  paths: daemonPaths,
+  connect: connectRunningDaemon,
+  start: startDaemon,
+  stopDaemon: (paths, force) => stopProjectd(paths, { build: PROJECTD_BUILD, force }),
+  lifecycleLock: (context) => tryAcquireProjectLifecycleLockWithRetry(context),
+  lockBlocker: (context) => describeLifecycleLockBlocker(context),
+  // Linux reads /proc; any other host cannot prove the helpers gone yet (phase M).
+  helperPids: (vmDir) => (process.platform === "linux" ? projectVmHelperPids(vmDir) : undefined),
+  residentBytes,
+  verbose: (context, name, on) => vmSetVerboseMarker(context, name, on),
+  credentials: () => adminVmCredentialDeps(),
+  sleep: (ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)),
+  randomHex: randomTrashHex,
+  signals: process,
+});
 
 export const DEFAULT_VM_BACKEND_DEPS: VmBackendDeps = Object.freeze({
   build: PROJECTD_BUILD,
@@ -143,6 +193,7 @@ export const DEFAULT_VM_BACKEND_DEPS: VmBackendDeps = Object.freeze({
   warn: (line: string) => console.error(line),
   credentials: () => adminVmCredentialDeps(),
   syncTokens: () => syncTokensSettlingSignals({ quiet: true, exitOnFailure: false, mode: "source-truth" }),
+  lifecycle: DEFAULT_LIFECYCLE_DEPS,
 });
 
 // ── OLD-2 on the VM path (plan S4, spec VM-PD-7) ────────────────────────────
@@ -179,11 +230,24 @@ type Fenced =
 async function fenceVmProxyFromAnotherBuild(
   context: RuntimeContext,
   daemon: VmDaemon,
-  options: PolicyActivationOptions,
+  options: VmPolicyOptions,
   deps: VmBackendDeps,
 ): Promise<Fenced> {
   const mismatch = proxyBuildMismatch(daemon.hello, deps);
   if (mismatch === undefined) return { kind: "apply", daemon, replaced: false };
+  // This build's daemon reports no running label when no proxy VM runs
+  // (down, or its last boot failed): there is no proxy of another build to
+  // fence, and the apply boots this daemon's own one, whose label is checked
+  // after it (`runfree up` on a fresh daemon). "This build" is the version
+  // and the parts: a same-version daemon of another install boots other
+  // parts, so it must report this CLI's parts label (`partsProxyBuild`), or
+  // it is replaced as before. A daemon that answers no status is fenced too.
+  const expected = deps.expectedProxyBuild();
+  if (daemon.hello.build === deps.build && PROJECTD_SUPPORTED_PROTOCOLS.includes(daemon.hello.protocol) && daemon.hello.proxyBuild === null
+    && expected !== undefined && daemon.hello.partsProxyBuild === expected) {
+    const state = (await readDaemonStatus(daemon).catch(() => undefined))?.proxyState;
+    if (state === "down" || state === "failed") return { kind: "apply", daemon, replaced: false };
+  }
   const sessions = daemon.hello.sessions;
   if (sessions > 0) {
     daemon.close();
@@ -203,8 +267,25 @@ async function fenceVmProxyFromAnotherBuild(
       result: { kind: "waiting", reason: `${mismatch}; replace it with: ${remedy.stop()}, then apply the change with: ${remedy.policyUseApproved()}` },
     };
   }
+  // The replacement starts a daemon (and later its proxy VM): it runs under
+  // the project lifecycle lock, so it never races a destroy that is removing
+  // the disks such a start would use. `up` and `rebuild` already hold it.
+  let lock: Readonly<{ release(): void }> | undefined;
+  if (options?.lifecycleLockHeld !== true) {
+    lock = await deps.lifecycle.lifecycleLock(context);
+    if (lock === undefined) {
+      daemon.close();
+      throw new CliError(`${mismatch}; it is not replaced now: a Runfree runtime lifecycle change is in progress (${deps.lifecycle.lockBlocker(context)}); `
+        + `the change is saved and was not applied; when it finishes, apply it with: ${remedy.policyUseApproved()}`);
+    }
+  }
   deps.warn(`warning: ${mismatch}; no session is live, so the project daemon is replaced before the change applies`);
-  const fresh = await deps.replace(context, daemon);
+  let fresh: VmDaemon;
+  try {
+    fresh = await deps.replace(context, daemon);
+  } finally {
+    lock?.release();
+  }
   if (fresh.hello.build !== deps.build || !PROJECTD_SUPPORTED_PROTOCOLS.includes(fresh.hello.protocol)) {
     fresh.close();
     throw new CliError(`the project daemon replacement left another Runfree build running (${fresh.hello.build}); the change is saved and was not applied; run ${remedy.stop()}, then ${remedy.policyUseApproved()}`);
@@ -232,10 +313,13 @@ async function readDaemonStatus(daemon: VmDaemon): Promise<DaemonStatus> {
 }
 
 /** `setPolicy` on the VM backend: the Docker path's host steps, OLD-2, then projectd `setPolicy`. */
+/** `lifecycleLockHeld`: the caller (`up`, `rebuild`) holds the project lifecycle lock already. */
+export type VmPolicyOptions = PolicyActivationOptions & { lifecycleLockHeld?: boolean };
+
 export async function vmSetPolicy(
   context: RuntimeContext,
   io: RuntimeIO,
-  options: PolicyActivationOptions = {},
+  options: VmPolicyOptions = {},
   deps: VmBackendDeps = DEFAULT_VM_BACKEND_DEPS,
 ): Promise<ControlActivationResult> {
   const previous = readPreviousActiveSelection(context, options?.recoverInvalidActive);
@@ -363,7 +447,7 @@ export function vmApprovalChannel(deps: VmBackendDeps = DEFAULT_VM_BACKEND_DEPS)
 // ── Audit over projectd (NET-8) ─────────────────────────────────────────────
 
 export async function vmAudit(request: AuditRequest, context: RuntimeContext, deps: VmBackendDeps = DEFAULT_VM_BACKEND_DEPS): Promise<number> {
-  if (request.kind === "report") throw new CliError(vmBackendNotBuiltMessage("audit report" as RuntimeBackendOperation));
+  if (request.kind === "report") return vmAuditReport(context, request.json, deps.lifecycle);
   if (request.kind === "enable" && request.options.auditClamped) runfreeLog("--audit-network duration clamped to the 8h maximum");
   const daemon = await deps.connect(context);
   if (daemon === undefined) {
@@ -471,6 +555,14 @@ export const VM_BACKEND_BUILT_OPERATIONS = Object.freeze([
   "pending",
   "audit",
   "restart",
+  "status",
+  "logs",
+  "up",
+  "stop",
+  "rebuild",
+  "destroy",
+  "resources",
+  "recover",
 ] as const satisfies readonly RuntimeBackendOperation[]);
 
 function refuse(operation: RuntimeBackendOperation): never {
@@ -479,6 +571,8 @@ function refuse(operation: RuntimeBackendOperation): never {
 
 export function createVmRuntimeBackend(deps: VmBackendDeps = DEFAULT_VM_BACKEND_DEPS): RuntimeBackend {
   const approvals = vmApprovalChannel(deps);
+  // up and rebuild call it under the lifecycle lock they hold.
+  const setPolicy = (context: RuntimeContext, io: RuntimeIO): Promise<ControlActivationResult> => vmSetPolicy(context, io, { lifecycleLockHeld: true }, deps);
   const built: Partial<RuntimeBackend> = {
     setPolicy: (context, io, options) => vmSetPolicy(context, io, options, deps),
     decide: (input, context, io) => approveRuntime(input, context, io, approvals),
@@ -495,6 +589,20 @@ export function createVmRuntimeBackend(deps: VmBackendDeps = DEFAULT_VM_BACKEND_
       const { nodeRuntimeIO } = await import("../runtime.ts");
       console.log(activationReportLine(await vmSetPolicy(runtimeContext(), nodeRuntimeIO, {}, deps)));
     },
+    status: async (context) => {
+      // The host-side posture line, as on Docker; it reads the selected policy only.
+      const { printWriteApprovalStatusLine } = await import("../runtime.ts");
+      return vmStatus(context, deps.lifecycle, () => printWriteApprovalStatusLine(context));
+    },
+    resources: (context) => vmResources(context, deps.lifecycle),
+    recover: (context) => vmRecover(context, deps.lifecycle),
+    up: (context, io) => vmUp(context, io, deps.lifecycle, setPolicy),
+    stop: (context, _io, options) => vmStop(context, deps.lifecycle, options),
+    rebuild: (context, io, options) => vmRebuild(context, io, options, deps.lifecycle, setPolicy),
+    destroy: (context, _io, options) => vmDestroy(context, deps.lifecycle, options),
+    logs: ((request: FollowLogsRequest | TailLogsRequest) => request.kind === "tail"
+      ? vmReadRecentLogs(request.tail, deps.lifecycle)
+      : vmFollowLogs(request.context, { verbose: request.input.verbose }, deps.lifecycle)) as RuntimeBackend["logs"],
   };
   return Object.freeze(Object.fromEntries(
     RUNTIME_BACKEND_OPERATIONS.map((operation) => [operation, built[operation] ?? (() => refuse(operation))]),

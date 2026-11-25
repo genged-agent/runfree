@@ -51,9 +51,11 @@ describe("replies", () => {
 
   test("hello replies are shape-checked before use", () => {
     const good = { ok: true, protocol: 1, build: "0.7.0", proxyBuild: null, pid: 10, sessions: 0, clients: 1 };
-    expect(parseHelloReply(good)).toEqual(good);
+    // A daemon that predates partsProxyBuild reads as null (another install's parts, F4).
+    expect(parseHelloReply(good)).toEqual({ ...good, partsProxyBuild: null });
     expect(parseHelloReply({ ...good, proxyBuild: "b-1" })).toMatchObject({ proxyBuild: "b-1" });
-    for (const bad of [{ ...good, ok: false }, { ...good, protocol: "1" }, { ...good, build: "" }, { ...good, proxyBuild: 3 }, { ...good, sessions: -1 }, { ...good, pid: 1.5 }]) {
+    expect(parseHelloReply({ ...good, partsProxyBuild: "p-1" })).toMatchObject({ partsProxyBuild: "p-1" });
+    for (const bad of [{ ...good, ok: false }, { ...good, protocol: "1" }, { ...good, build: "" }, { ...good, proxyBuild: 3 }, { ...good, partsProxyBuild: "" }, { ...good, partsProxyBuild: 7 }, { ...good, sessions: -1 }, { ...good, pid: 1.5 }]) {
       expect(parseHelloReply(bad)).toBeUndefined();
     }
   });

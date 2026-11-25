@@ -102,6 +102,11 @@ function readPolicyForSummary(context: RuntimeContext): PolicyJson {
   }
 }
 
+/** The summary for proxy log text read by another backend (the VM backend reads its event log). */
+export function sessionDenialSummaryLines(context: RuntimeContext, logs: string): string[] {
+  return buildSessionDenialSummary(logs, readPolicyForSummary(context), SUMMARY_HOST_LIMIT, combinedServiceRegistry(context.projectRoot, context.env));
+}
+
 export function printSessionDenialSummary(
   context: RuntimeContext,
   io: RuntimeIO,
@@ -122,7 +127,7 @@ export function printSessionDenialSummary(
       logs = readLogs(proxyId);
     }
     if (logs.status !== 0) return;
-    const lines = buildSessionDenialSummary(`${logs.stdout}\n${logs.stderr}`, readPolicyForSummary(context), SUMMARY_HOST_LIMIT, combinedServiceRegistry(context.projectRoot, context.env));
+    const lines = sessionDenialSummaryLines(context, `${logs.stdout}\n${logs.stderr}`);
     for (const line of lines) console.log(line);
   } catch {
     // Never delay or fail session exit because of summary problems.
