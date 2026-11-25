@@ -46,6 +46,17 @@ import type { ExecRequest } from "./exec-client.ts";
 /** The in-guest proxy shim's port (D11): the agent keeps 8080 for its own servers. */
 export const VM_PROXY_SHIM_PORT = 61080;
 export const VM_PROXY_IP = "127.0.0.1";
+/**
+ * Guest loopback ports that are Runfree's own, never a forward target
+ * (review L1): the egress shim, which the host-service relay (VM-AG-9) also
+ * dials. A host forward is reachable by every local user, so a forward to
+ * the shim would hand the session's proxy identity to them.
+ */
+export const VM_RESERVED_GUEST_PORTS: ReadonlySet<number> = new Set([VM_PROXY_SHIM_PORT]);
+
+export function reservedGuestPortRefusal(port: number): string | undefined {
+  return VM_RESERVED_GUEST_PORTS.has(port) ? `agent port ${port} is Runfree's own proxy port in the session; pick another --agent-port` : undefined;
+}
 /** Set by `agent-init.sh` (`hostname`, `/etc/hosts`); Docker names a container by its ID. */
 export const VM_GUEST_HOSTNAME = "runfree";
 export const VM_AGENT_HOME = "/home/agent";

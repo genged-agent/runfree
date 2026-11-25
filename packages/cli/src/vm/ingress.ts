@@ -13,8 +13,9 @@
 //     `resolveAgentExecTarget`), and the listener keeps that session's key.
 //     A later connection never moves to another session: once that session
 //     ends, projectd refuses the open and the connection is closed.
-//   - `runfree vnc`: `x11vnc` runs as uid 1000 over a held exec stream
-//     (`startDetachedExec`); closing it hangs x11vnc up (VM-EX-3).
+//   - `runfree vnc`: `x11vnc` runs as uid 1000, started guest-detached by
+//     a capture exec through busybox `setsid` (D36); it lives as long as the
+//     VM, and `vnc stop` closes only the forward.
 //   - MCP OAuth callback: the session's own CLI holds a listener bound to its
 //     own key (MCP-6), picks the port, and writes the port file over exec
 //     before the entry runs. There is no in-session bridge: the ingress
@@ -28,8 +29,9 @@
 // open ingress (VM-MX-5, SEC-1). The port is routing, not a secret: the
 // client checks OAuth state, PKCE and issuer, as today (MCP-6).
 //
-// This module is not wired into `runfree forward`, `vnc` or `mcp auth` yet
-// (plan WP6.5); the VM backend refuses those until then.
+// `runfree forward` and `vnc` do not hold a listener in the CLI: projectd
+// holds it through its `forward` op (projectd/forwards.ts, D36), built on
+// `listenIngress`. The MCP OAuth callback stays the session CLI's own.
 
 import net from "node:net";
 import type { Duplex } from "node:stream";
@@ -38,7 +40,7 @@ import { parseLiveSessions, type ProjectdLiveSession } from "@runfree/runtime-co
 
 import { CliError } from "../errors.ts";
 import { remedy } from "../remedies.ts";
-import type { CapturedExec, DetachedExec, ExecRequest } from "./exec-client.ts";
+import type { CapturedExec, ExecRequest } from "./exec-client.ts";
 import type { ProjectdConnection } from "./projectd/client.ts";
 import { GUEST_BUSYBOX, GUEST_RF_DIR } from "./session-env.ts";
 
@@ -302,9 +304,8 @@ export type VncServerOptions = Readonly<{
 }>;
 
 export type VncExec = Readonly<{
+  /** One exec on the session's VM, captured; it ends when its command ends. */
   capture(request: ExecRequest): Promise<CapturedExec>;
-  /** A held exec stream: x11vnc lives as long as the returned handle. */
-  detached(request: ExecRequest): Promise<DetachedExec>;
 }>;
 
 /** Today's x11vnc command (`runtime/vnc.ts`); clipboard exchange is off unless asked. */
@@ -334,40 +335,53 @@ function agentRequest(argv: readonly string[], env: Readonly<Record<string, stri
 }
 
 /**
+ * Starts today's x11vnc script detached in the guest (spec D36): Runfree's
+ * busybox `setsid` forks it into its own session, with no stdin and its
+ * output discarded, and the exec returns at once. The exec's process group
+ * is not x11vnc's, so the end of the exec stream (VM-EX-3) does not hang it
+ * up: x11vnc lives as long as the VM.
+ */
+export function detachedX11vncRequest(env: Readonly<Record<string, string>>): ExecRequest {
+  return agentRequest(
+    [GUEST_BUSYBOX, "sh", "-c", `exec ${GUEST_BUSYBOX} setsid sh -c "$1" x11vnc </dev/null >/dev/null 2>&1`, "start-x11vnc", X11VNC_SCRIPT],
+    env,
+  );
+}
+
+/**
  * `runfree vnc`'s server bootstrap, as today: an x11vnc already listening on
- * the port is kept (`undefined`); else x11vnc must be in the image, starts
- * over a held exec stream, and must listen within five seconds. The returned
- * handle is the server's life: `stop()` ends it.
+ * the port is kept (`"running"`); else x11vnc must be in the image, starts
+ * guest-detached (`detachedX11vncRequest`), and must listen within five
+ * seconds. Nothing on the host holds it: `vnc stop` closes only the forward.
  */
 export async function startVncServer(
   exec: VncExec,
   o: VncServerOptions,
   delay: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms)),
-): Promise<DetachedExec | undefined> {
+): Promise<"running" | "started"> {
   const port = ingressPort(o.agentPort, "--agent-port");
   if (!VNC_DISPLAY.test(o.display)) throw new CliError("--display requires a value like :0");
   const listening = async (): Promise<boolean> => (await exec.capture(agentRequest([GUEST_BUSYBOX, "sh", "-c", VNC_LISTENING_SCRIPT, "listening", String(port)], o.env))).status === 0;
-  if (await listening()) return undefined;
+  if (await listening()) return "running";
   const probe = await exec.capture(agentRequest(["sh", "-c", "command -v x11vnc >/dev/null 2>&1"], o.env));
   if (probe.status !== 0) {
     throw new CliError(`x11vnc not found in the agent image; add x11vnc and an X server (for example xvfb) to .runfree/image/Dockerfile and run \`${remedy.rebuild()}\``);
   }
-  const server = await exec.detached(
-    agentRequest(["sh", "-c", X11VNC_SCRIPT], {
-      ...o.env,
-      VNC_PORT: String(port),
-      VNC_PASSWORD: o.password,
-      VNC_DISPLAY: o.display,
-      VNC_CLIPBOARD: o.clipboard ? "1" : "0",
-    }),
-  );
-  let ended: string | undefined;
-  void server.exit.then((outcome) => (ended = outcome.kind === "exited" ? `exited ${outcome.status}` : outcome.reason));
+  const started = await exec.capture(detachedX11vncRequest({
+    ...o.env,
+    VNC_PORT: String(port),
+    VNC_PASSWORD: o.password,
+    VNC_DISPLAY: o.display,
+    VNC_CLIPBOARD: o.clipboard ? "1" : "0",
+  }));
+  if (started.status !== 0) {
+    // Guest output: control characters replaced before it reaches the terminal (review L5).
+    const detail = started.stderr.toString("utf8").slice(0, 300).replace(/[\u0000-\u001f\u007f-\u009f]/g, "?").trim();
+    throw new CliError(`x11vnc did not start in the session (exit ${started.status}): ${detail}`);
+  }
   for (let attempt = 0; attempt < VNC_START_POLLS; attempt += 1) {
-    if (ended === undefined && (await listening())) return server;
-    if (ended !== undefined) break;
+    if (await listening()) return "started";
     await delay(VNC_START_POLL_MS);
   }
-  server.stop();
-  throw new CliError(`x11vnc did not start on agent port ${port}${ended ? ` (it ${ended})` : ""}; check /tmp/x11vnc-${port}.log in the session (\`runfree shell\`)`);
+  throw new CliError(`x11vnc did not start on agent port ${port}; it logs to /tmp/x11vnc-${port}.log in the session's VM`);
 }

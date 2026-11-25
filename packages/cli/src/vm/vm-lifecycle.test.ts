@@ -394,6 +394,62 @@ describe("up and rebuild", () => {
     expect(log.indexOf("stop:true")).toBeLessThan(log.indexOf("start"));
   });
 
+  it("rebuild: Docker rebuilds the agent image (forced) before the lock; the new image converts after it, so the disk removal never takes it", async () => {
+    seed();
+    const d = deps({ running: fakeDaemon({ sessions: 0 }) });
+    const image = {
+      build: async () => {
+        log.push("build");
+        return `sha256:${"f".repeat(64)}`;
+      },
+      convert: async (id: string) => {
+        log.push(`convert ${id.slice(7, 11)}`);
+      },
+    };
+    expect(await vmRebuild(context(), io, {}, d, converged, image)).toBe(0);
+    expect(log.indexOf("build")).toBeLessThan(log.indexOf("lock"));
+    expect(log.indexOf("convert ffff")).toBeGreaterThan(log.lastIndexOf("unlock"));
+    expect(present().disk).toBe(false);
+  });
+
+  it("rebuild with live sessions and a no: nothing is built (the question comes first)", async () => {
+    seed();
+    const d = deps({ running: fakeDaemon({ sessions: 1 }) });
+    let built = 0;
+    const image = { build: async () => { built += 1; return `sha256:${"f".repeat(64)}`; }, convert: async () => undefined };
+    expect(await vmRebuild(context(), io, {}, d, converged, image)).toBe(1);
+    expect(built).toBe(0);
+    expect(d.stops).toEqual([]);
+  });
+
+  it("review L4: a session that ended and another that started while the rebuild prepared (same count) is not what the yes covered: nothing stopped", async () => {
+    seed();
+    let reads = 0;
+    const live = (id: string) => [{ key: id.repeat(64).slice(0, 64), sessionId: `rf-20261125-${id.repeat(6)}`, agent: "claude", name: "n" }];
+    const running = fakeDaemon({ sessions: 1 }, { status: () => {
+      reads += 1;
+      return { build: "b", pid: 4242, sessions: 1, proxy: { state: "ready", bootId: "1".repeat(32), controlGeneration: GEN, boots: 1, lastFailure: null }, liveSessions: live(reads === 1 ? "a" : "b"), audit: { active: false }, tokens: [] };
+    } });
+    const d = deps({ running });
+    const yes = { ...io, confirm: () => true } as typeof io;
+    expect(await vmRebuild(context(), yes, {}, d, converged)).toBe(1);
+    expect(d.stops).toEqual([]);
+    expect(present()).toEqual(ALL);
+    // Reclaim: the same session at both reads → the rebuild goes on.
+    reads = -10;
+    const same = fakeDaemon({ sessions: 1 }, { status: () => ({ build: "b", pid: 4242, sessions: 1, proxy: { state: "ready", bootId: "1".repeat(32), controlGeneration: GEN, boots: 1, lastFailure: null }, liveSessions: live("a"), audit: { active: false }, tokens: [] }) });
+    expect(await vmRebuild(context(), yes, {}, deps({ running: same }), converged)).toBe(0);
+  });
+
+  it("rebuild: a failed forced build stops before the lock (nothing stopped or removed)", async () => {
+    seed();
+    const d = deps({ running: fakeDaemon({ sessions: 0 }) });
+    const image = { build: async () => { throw new Error("project agent image build failed with status 1"); }, convert: async () => undefined };
+    await expect(vmRebuild(context(), io, {}, d, converged, image)).rejects.toThrow(/build failed/);
+    expect(d.stops).toEqual([]);
+    expect(present()).toEqual(ALL);
+  });
+
   it("rebuild: a bad image cache refuses before anything stops", async () => {
     seed();
     fs.chmodSync(imagesDir(paths().stateDir), 0o750);

@@ -267,6 +267,7 @@ export class SessionTable {
   #eligibilityWrites: Promise<void> = Promise.resolve();
   #reclaim: Promise<void> | undefined;
   #stopping = false;
+  #onEnd: ((key: string) => Promise<void>) | undefined;
 
   constructor(deps: SessionTableDeps) {
     if (!/^[0-9a-f]{64}$/.test(deps.networkId)) throw new Error("bad agent network id");
@@ -278,6 +279,20 @@ export class SessionTable {
       ...deps.relay,
       onRefused: (slot, reason, detail) => deps.log(`relay refused an egress stream of slot ${slot}: ${reason}${detail ? ` (${detail})` : ""}`),
     });
+  }
+
+  /**
+   * Called first when a session ends, before its relay is cut and its VM
+   * killed: the daemon closes the session's host forwards there (D36).
+   */
+  onSessionEnd(listener: (key: string) => Promise<void>): void {
+    this.#onEnd = listener;
+  }
+
+  /** The live session with this key (not starting, not ending). */
+  liveSession(key: string): Readonly<{ sessionId: string }> | undefined {
+    const s = this.#sessions.get(key);
+    return s?.state === "live" ? { sessionId: s.identity.sessionId } : undefined;
   }
 
   /** Sessions in the table, starting and ending ones included. */
@@ -593,6 +608,12 @@ export class SessionTable {
     session.state = "removing";
     session.removal = (async () => {
       if (session.timer !== undefined) this.#d.clearInterval(session.timer);
+      // D36: the session's host forwards go before anything else of it.
+      try {
+        await this.#onEnd?.(session.key);
+      } catch (error) {
+        this.#d.log(`session ${session.key.slice(0, 12)}: closing its forwards failed: ${(error as Error).message}`);
+      }
       // SESS-8: cut the relay first; later egress opens are refused.
       session.relay?.detach();
       // A launch still in flight kills its VM now; it settles once the VM is gone.

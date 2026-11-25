@@ -43,6 +43,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
+import { parseForwards } from "@runfree/runtime-contracts/projectd-api";
+
 import { type ControlActivationResult } from "../control/activation.ts";
 import { CliError } from "../errors.ts";
 import { remedy } from "../remedies.ts";
@@ -151,6 +153,8 @@ export type DaemonStatusView = Readonly<{
   proxy: Readonly<{ state: string; bootId: string | null; controlGeneration: string | null; lastFailure: string | null }>;
   liveSessions: readonly LiveSession[];
   audit: Readonly<{ active: boolean; expiresAt?: string }>;
+  /** The open host forwards (D36), one line each. */
+  forwards: readonly string[];
 }>;
 
 /** A `status` reply, checked field by field: anything malformed is an error, not a guess. */
@@ -179,7 +183,16 @@ export function parseDaemonStatus(reply: ProjectdReply): DaemonStatusView {
     proxy: { state: p.state, bootId: p.bootId as string | null, controlGeneration: p.controlGeneration as string | null, lastFailure: (p.lastFailure ?? null) as string | null },
     liveSessions: live,
     audit: typeof a?.active === "boolean" ? { active: a.active, ...(typeof a.expiresAt === "string" ? { expiresAt: a.expiresAt } : {}) } : { active: false },
+    forwards: forwardLines(reply.forwards),
   };
+}
+
+/** `runfree status`'s forward lines (D36): the open forwards from the daemon's own `status`. */
+function forwardLines(value: unknown): string[] {
+  if (value === undefined) return [];
+  const forwards = parseForwards({ ok: true, forwards: value });
+  if (forwards === undefined) return ["forwards: unreadable (the project daemon sent a malformed list)"];
+  return forwards.map((f) => `forward open (${f.purpose}): 127.0.0.1:${f.hostPort} -> agent:${f.guestPort} (session ${f.sessionId})`);
 }
 
 type Observed =
@@ -247,6 +260,7 @@ export async function vmStatus(context: RuntimeContext, deps: VmLifecycleDeps, e
     console.log(`agent sessions: ${s.liveSessions.length} live`);
     for (const session of s.liveSessions) console.log(`  ${printable(session.name, 80)} (${printable(session.agent, 32)}, ${printable(session.sessionId, 64)})`);
     if (s.audit.active && s.audit.expiresAt !== undefined) console.log(`network audit: ACTIVE until ${printable(s.audit.expiresAt, 40)} (disable with: runfree audit off)`);
+    for (const line of s.forwards) console.log(line);
   }
   extra();
   console.log(diskLine(paths.stateDir));
@@ -368,7 +382,8 @@ export async function vmStop(context: RuntimeContext, deps: VmLifecycleDeps, opt
   });
 }
 
-type Gate = Readonly<{ paths: ProjectdPaths; sessions: number; hung?: string }>;
+/** `sessionIds`: the live sessions `status` lists (starting ones are counted in `sessions` only); undefined when status gave none. */
+type Gate = Readonly<{ paths: ProjectdPaths; sessions: number; sessionIds?: readonly string[]; hung?: string }>;
 
 /**
  * The refusal gate of `destroy` and `rebuild`: every check that refuses runs
@@ -397,10 +412,32 @@ async function refusalGate(context: RuntimeContext, deps: VmLifecycleDeps, opera
     if (error instanceof ProjectdHungError) return { paths, sessions: 0, hung: error.message };
     throw error;
   }
-  if (daemon === undefined) return { paths, sessions: 0 };
+  if (daemon === undefined) return { paths, sessions: 0, sessionIds: [] };
   const sessions = daemon.hello.sessions;
+  let sessionIds: string[] | undefined;
+  if (sessions > 0) {
+    try {
+      sessionIds = parseDaemonStatus(await daemon.request({ op: "status" }, REQUEST_TIMEOUT_MS)).liveSessions.map((s) => s.sessionId);
+    } catch {
+      sessionIds = undefined;
+    }
+  }
   daemon.close();
-  return { paths, sessions };
+  return { paths, sessions, sessionIds: sessions === 0 ? [] : sessionIds };
+}
+
+/**
+ * Review L4: whether the sessions at the lock are the ones the rebuild's
+ * question covered, by session id (a count can hide one session ending and
+ * another starting). Sessions still starting have no id yet: more of them
+ * than before is a change too.
+ */
+function sameSessions(before: Gate, now: Gate): boolean {
+  if (now.sessions === 0) return true;
+  if (before.sessionIds === undefined || now.sessionIds === undefined) return false;
+  const asked = new Set(before.sessionIds);
+  if (!now.sessionIds.every((id) => asked.has(id))) return false;
+  return now.sessions - now.sessionIds.length <= before.sessions - before.sessionIds.length;
 }
 
 function removeOAuthDisk(stateDir: string): number {
@@ -487,27 +524,47 @@ export async function vmDestroy(context: RuntimeContext, deps: VmLifecycleDeps, 
   });
 }
 
+/** `runfree rebuild`'s image steps (spec §14, D34): the forced Docker build before the lock, the conversion after it. */
+export type RebuildImage = Readonly<{ build(): Promise<string>; convert(imageId: string): Promise<void> }>;
+
 /**
- * `runfree rebuild` (spec §14): as stop, plus the converted disks, then up.
- * Live sessions end only after a yes (prompt or `--yes`), as on Docker.
+ * `runfree rebuild` (spec §14): Docker rebuilds the agent image (forced, as
+ * today's rebuild), then under the lock as stop plus the converted disks,
+ * then up; the new image converts after the lock is released (plan Phase 4:
+ * conversion stays outside the lock). Live sessions end only after a yes
+ * (prompt or `--yes`), as on Docker.
  */
-export async function vmRebuild(context: RuntimeContext, io: RuntimeIO, options: RebuildOptions, deps: VmLifecycleDeps, setPolicy: SetPolicy): Promise<number> {
-  return withLifecycleLock(context, deps, "nothing was rebuilt", remedy.rebuild(), async () => {
+export async function vmRebuild(context: RuntimeContext, io: RuntimeIO, options: RebuildOptions, deps: VmLifecycleDeps, setPolicy: SetPolicy, image?: RebuildImage): Promise<number> {
+  // The live-session question comes before any build (today's order): a no
+  // leaves nothing built, stopped or removed.
+  const asked = await refusalGate(context, deps, "rebuild");
+  const before = asked.sessions;
+  if (before > 0) {
+    runfreeLog(`${before} agent session(s) of this project are live; a rebuild ends them`);
+    if (options.assumeYes) runfreeLog("continuing because --yes was provided");
+    else if (!io.confirm("Continue with rebuild? [y/N] ")) {
+      runfreeLog("rebuild aborted; nothing was stopped");
+      return 1;
+    }
+  }
+  const imageId = image === undefined ? undefined : await image.build();
+  const status = await withLifecycleLock(context, deps, "nothing was rebuilt", remedy.rebuild(), async () => {
     const gate = await refusalGate(context, deps, "rebuild");
     if (gate.hung !== undefined) throw new CliError(`nothing was rebuilt: ${gate.hung}`);
-    if (gate.sessions > 0) {
-      runfreeLog(`${gate.sessions} agent session(s) of this project are live; a rebuild ends them`);
-      if (options.assumeYes) runfreeLog("continuing because --yes was provided");
-      else if (!io.confirm("Continue with rebuild? [y/N] ")) {
-        runfreeLog("rebuild aborted; nothing was stopped");
-        return 1;
-      }
+    // A session that started after the answer was not part of it (as today).
+    if (!options.assumeYes && !sameSessions(asked, gate)) {
+      runfreeLog(`a new agent session started during the rebuild's preparation; nothing was stopped; retry ${remedy.rebuild()} to review the current sessions`);
+      return 1;
     }
     const { paths } = gate;
     if (fs.existsSync(paths.vmDir)) reportStopped(await deps.stopDaemon(paths, gate.sessions > 0));
     removeImageDisks(paths);
     return startUnderLock(context, io, deps, setPolicy);
   });
+  if (status !== 0 || image === undefined || imageId === undefined) return status;
+  await image.convert(imageId);
+  console.log("converted the rebuilt agent image for the next session");
+  return 0;
 }
 
 // ── logs ────────────────────────────────────────────────────────────────────

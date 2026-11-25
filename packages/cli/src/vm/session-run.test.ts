@@ -175,7 +175,7 @@ function entry(o: { tty?: boolean; headless?: boolean } = {}) {
   return vmSessionEntry(target, TEMPLATE, IMAGE);
 }
 
-function setup(o: { tty?: boolean; headless?: boolean; graceMs?: number; cancellation?: VmSessionRunInput["cancellation"]; stdin?: PassThrough | null; callback?: VmSessionRunInput["callback"] } = {}) {
+function setup(o: { tty?: boolean; headless?: boolean; graceMs?: number; cancellation?: VmSessionRunInput["cancellation"]; stdin?: PassThrough | null; callback?: VmSessionRunInput["callback"]; admitted?: boolean } = {}) {
   const daemon = new FakeDaemon();
   const signals = new EventEmitter();
   const stdout = new Sink();
@@ -198,6 +198,7 @@ function setup(o: { tty?: boolean; headless?: boolean; graceMs?: number; cancell
       graceMs: o.graceMs ?? 10_000,
       ...(o.cancellation === undefined ? {} : { cancellation: o.cancellation }),
       ...(o.callback === undefined ? {} : { callback: o.callback }),
+      ...(o.admitted ? { onAdmitted: () => daemon.events.push("admitted") } : {}),
     });
   return { daemon, signals, stdout, stderr, reports, terminal, run };
 }
@@ -273,6 +274,35 @@ describe("session entry and inspection", () => {
 });
 
 // ---------------------------------------------------------------- run
+
+describe("onAdmitted: the launch's lifecycle lock spans addSession only (plan WP6.5)", () => {
+  test("called once, after the addSession reply and before any exec stream", async () => {
+    const s = setup({ admitted: true });
+    const running = s.run();
+    await until(() => entryRunning(s));
+    expect(s.daemon.events).toEqual(["addSession:5", "admitted", "openExec:ffff", "openExec:ffff", "openExec:ffff"]);
+    s.daemon.guests[2]?.exit(0);
+    await running;
+    expect(s.daemon.events.filter((e) => e === "admitted")).toHaveLength(1);
+  });
+
+  test("a refused addSession: called once, before the connection closes", async () => {
+    const s = setup({ admitted: true });
+    s.daemon.reply = { ok: false, code: "session-failed", message: "the session did not start: x" };
+    await expect(s.run()).rejects.toThrow(VmSessionRefused);
+    expect(s.daemon.events).toEqual(["addSession:5", "admitted", "closed:cli"]);
+  });
+
+  test("a signal while addSession is pending: the connection closes first (projectd kills the VM), then the lock goes", async () => {
+    const s = setup({ admitted: true });
+    s.daemon.reply = new Promise(() => {});
+    const running = s.run();
+    await tick();
+    s.signals.emit("SIGINT");
+    expect((await running).exitCode).toBe(130);
+    expect(s.daemon.events).toEqual(["addSession:5", "closed:cli", "admitted"]);
+  });
+});
 
 describe("run order (VM-AG-7, review S3)", () => {
   test("addSession, then share mount and CA as root, then the entry as 1000; its status is the exit; the connection closes after", async () => {

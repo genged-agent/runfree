@@ -52,6 +52,9 @@ import { defaultDialerLauncher, DialerSupervisor, ProxyNet } from "./proxy-net.t
 import { ProxyOps, proxyFailure } from "./proxy-ops.ts";
 import { defaultProxyVmDeps, ProxyVm, type ProxyVmDeps, type ProxyVmOptions } from "./proxy-vm.ts";
 import { spliceStreams } from "./relay.ts";
+import { ForwardTable } from "./forwards.ts";
+import { listenIngress } from "../ingress.ts";
+import { registeredHostServicePortRefusal } from "../../host-service-registry.ts";
 import { AgentVmLauncher, defaultAgentVmDeps } from "../agent-vm.ts";
 import { sweepSessionFolders } from "../session-folder.ts";
 import { defaultSessionTableDeps, type SessionProxy, SessionTable } from "./sessions.ts";
@@ -68,8 +71,11 @@ const NOT_BUILT: Readonly<Record<string, string>> = Object.freeze({
   addSession: "WP3.1: the session table, which this daemon was started without",
   removeSession: "WP3.1: the session table, which this daemon was started without",
   openStream: "WP3.1: the session table, which this daemon was started without",
+  forward: "WP3.1: the session table, which this daemon was started without",
+  unforward: "WP3.1: the session table, which this daemon was started without",
+  listForwards: "WP3.1: the session table, which this daemon was started without",
 });
-const PROXY_OPS = new Set(["setPolicy", "setToken", "pending", "decide", "clearDeny", "audit", "verbose", "logs", "restart"]);
+const PROXY_OPS = new Set(["setPolicy", "setToken", "pending", "decide", "clearDeny", "audit", "verbose", "logs", "restart", "requestProxyStatus"]);
 
 export type ProjectdOptions = Readonly<{
   paths: ProjectdPaths;
@@ -100,6 +106,10 @@ export type ProjectdDeps = Readonly<{
   proxyVmDeadlines?: ProxyVmOptions["deadlines"];
   /** Test-only: a smaller cap per event log file than the 8 MiB default, so rotation is reachable live. */
   proxyEventLogCap?: number;
+  /** Why a forward may not bind this host port (default: the host-service port registry, HS7). */
+  forwardHostPortRefusal?: (port: number) => string | undefined;
+  /** The forward listener (default `listenIngress`: 127.0.0.1 only). */
+  listenForward?: typeof listenIngress;
 }>;
 
 export function defaultProjectdDeps(paths?: ProjectdPaths): ProjectdDeps {
@@ -169,6 +179,7 @@ export class Projectd {
   readonly #proxy: ProxyVm | undefined;
   readonly #ops: ProxyOps | undefined;
   readonly #eventLog: ProxyEventLog | undefined;
+  readonly #forwards: ForwardTable | undefined;
   #server: net.Server | undefined;
   #socketIno: bigint | undefined;
   #idle: NodeJS.Timeout | undefined;
@@ -212,6 +223,23 @@ export class Projectd {
       this.#ops = ops;
     }
     this.#sessions = deps.sessions?.(log, this.#proxyNet, this.#ops?.sessionProxy(), this.#children);
+    const sessions = this.#sessions;
+    if (sessions !== undefined) {
+      const projectId = path.basename(this.paths.stateDir);
+      const forwards = new ForwardTable({
+        listen: deps.listenForward ?? listenIngress,
+        open: async (key, guestPort) => {
+          const opened = sessions.openStream({ key, service: "ingress", port: guestPort });
+          if ("ok" in opened) throw new Error(opened.message);
+          return opened;
+        },
+        session: (key) => sessions.liveSession(key),
+        hostPortRefusal: deps.forwardHostPortRefusal ?? ((port) => registeredHostServicePortRefusal(process.env, port, projectId)),
+        log,
+      });
+      sessions.onSessionEnd((key) => forwards.endSession(key));
+      this.#forwards = forwards;
+    }
     this.exited = new Promise((resolve) => (this.#resolveExit = resolve));
   }
 
@@ -466,6 +494,7 @@ export class Projectd {
           liveSessions: this.#sessions?.live() ?? [],
           audit: this.#ops?.auditState ?? { active: false },
           tokens: this.#ops?.tokenNames ?? [],
+          forwards: this.#forwards?.forwards() ?? [],
         };
       case "stop": {
         const sessions = this.sessions;
@@ -501,6 +530,15 @@ export class Projectd {
         // Checked and opened by #handleOpenStream once this reply says ok.
         if (this.#sessions === undefined) break;
         return { ok: true };
+      case "forward":
+        if (this.#forwards === undefined || !("body" in request)) break;
+        return this.#forwards.forward(request.body);
+      case "unforward":
+        if (this.#forwards === undefined || !("body" in request)) break;
+        return this.#forwards.unforward(request.body);
+      case "listForwards":
+        if (this.#forwards === undefined || !("body" in request)) break;
+        return this.#forwards.list(request.body);
       default:
         if (PROXY_OPS.has(request.op) && this.#ops !== undefined && "body" in request) return this.#proxyOp(request.op, request.body);
         break;
@@ -528,6 +566,8 @@ export class Projectd {
         return ops.verbose(body);
       case "logs":
         return ops.logs(body);
+      case "requestProxyStatus":
+        return ops.requestProxyStatus(body);
       default:
         if (Object.keys(body).length > 0) return projectdError("bad-request", "restart takes no fields");
         return ops.restart();
@@ -553,7 +593,8 @@ export class Projectd {
     await Promise.all([...this.#clients].map((c) => c.queue));
     for (const c of this.#clients) c.socket.end();
     for (const c of this.#clients) c.socket.destroySoon?.();
-    // Every session ends: relay cut, agent VM killed, file deleted (SESS-8 order).
+    // D36: forwards first, then every session ends: relay cut, agent VM killed, file deleted (SESS-8 order).
+    await this.#forwards?.closeAll();
     await this.#sessions?.stopAll(reason);
     await this.#proxy?.stop().catch((error: unknown) => this.log(`proxy VM stop failed: ${(error as Error).message}`));
     this.#proxyNet?.close();

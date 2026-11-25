@@ -1516,6 +1516,16 @@ function parseActiveAgentSessions(stdout: string, context: RuntimeContext): Acti
   }).sort((left, right) => (left.sessionId ?? left.containerTty).localeCompare(right.sessionId ?? right.containerTty));
 }
 
+/** The inspector's output as today's rows, for a backend that runs the inspector itself (the VM backend, over exec). */
+export function parseActiveAgentSessionsOutput(stdout: string, context: RuntimeContext): ActiveAgentSession[] {
+  return parseActiveAgentSessions(stdout, context);
+}
+
+/** The bundled `inspect-active-sessions.sh` source, or the read error. */
+export function activeAgentSessionInspectorSource(context: RuntimeContext): { source?: string; error?: string } {
+  return activeAgentSessionProbeSource(context);
+}
+
 export function activeAgentSessions(project: string, context: RuntimeContext, io: RuntimeIO): ActiveAgentSession[] {
   const agentId = serviceContainerId(project, "agent", context, io);
   if (!agentId) return [];

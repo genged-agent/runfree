@@ -45,6 +45,20 @@ vi.mock("../runtime/docker-client.ts", async (importOriginal) => {
     },
   };
 });
+// Resume and mcp auth: the recovery item and the MCP entry are stand-ins, so
+// the test reaches the launch with no project state.
+vi.mock("../runtime/recovery.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../runtime/recovery.ts")>()),
+  assertRecoveryClaimOwnerIdentity: () => undefined,
+  classifyRecoveryItemLive: (item: object) => ({ ...item, state: "interrupted" }),
+  buildResumeLaunchPlan: () => ({ argv: [], env: {}, precision: "exact", label: "x" }),
+  sessionContainerRecoveryLiveInputs: () => ({ records: [], unreadable: false }),
+  runWithRecoveryClaim: async (_c: unknown, _i: unknown, action: () => Promise<number>) => ({ status: await action(), consumed: false }),
+}));
+vi.mock("../runtime/mcp-auth.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../runtime/mcp-auth.ts")>()),
+  resolveMcpAuthEntry: () => ({ agent: "claude", name: "docs" }),
+}));
 vi.mock("node:child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:child_process")>();
   const record = (name: string) => () => {
@@ -137,6 +151,24 @@ function deps(running: FakeDaemon | undefined, over: Partial<VmBackendDeps> = {}
         throw new Error(`test: no lifecycle dep ${String(name)} in this test`);
       },
     }),
+    sessions: async () => {
+      throw new Error("test: no session deps in this test");
+    },
+    ingress: {
+      connect: async () => running,
+      connectRaw: async () => {
+        throw new Error("test: no raw connection in this test");
+      },
+      delay: async () => undefined,
+      print: () => undefined,
+      hostPortRefusal: () => undefined,
+    },
+    rebuildImage: async () => {
+      throw new Error("test: no image build in this test");
+    },
+    convertImage: async () => {
+      throw new Error("test: no conversion in this test");
+    },
     ...over,
   };
 }
@@ -486,5 +518,63 @@ describe("runtime reload-policy on the VM backend (spec §14)", () => {
     await createVmRuntimeBackend(deps(daemon)).restart({ force: false }, () => context);
     expect(sent(daemon, "setPolicy")).toHaveLength(1);
     expect(out).toEqual([`effective policy: live now (effective policy generation ${seams.generation})`]);
+  });
+});
+
+// S2, restored for WP6.5: every VM session op reaches the VM launch (its
+// preparation) and never Docker's launch, a Docker client or a process.
+describe("session ops never fall back to Docker (S2)", () => {
+  function sessionDeps(prepared: string[]) {
+    const stop = new Error("test: stop at the VM preparation");
+    return async () => ({
+      launch: {} as never,
+      lifecycle: {} as never,
+      prepare: async (_c: RuntimeContext, _io: RuntimeIO, o: unknown) => {
+        prepared.push(JSON.stringify(o));
+        throw stop;
+      },
+      connect: async () => undefined,
+      connectRaw: async () => {
+        throw new Error("test: no raw connection");
+      },
+      runtime: async () => ({
+        // The host-side reviews pass; the launch they are handed must be the VM's.
+        runAgentCommand: async (c: RuntimeContext, i: RuntimeIO, agent: string | undefined, options: object, launch?: (...args: unknown[]) => Promise<number>) => {
+          if (launch === undefined) throw new Error("test: the VM path passed no launch: it would run Docker's");
+          return launch(c, i, agent ?? "claude", options);
+        },
+        withWriteApprovalSession: async (_c: RuntimeContext, run: () => Promise<number>) => run(),
+        withTokenAutoRefresh: async (_c: RuntimeContext, _i: RuntimeIO, _x: unknown, run: () => Promise<number>) => run(),
+        reviewHeadlessAgentLaunch: async () => undefined,
+        requireLaunchApprovalSelection: async () => undefined,
+        reviewAgentServicesForLaunch: async () => 0,
+      }) as never,
+      report: () => undefined,
+      signals: { on: () => undefined, off: () => undefined },
+      terminal: () => ({ input: process.stdin, output: process.stdout }),
+    });
+  }
+
+  it("resume and mcpCallback reach the VM preparation only", async () => {
+    const prepared: string[] = [];
+    const vm = createVmRuntimeBackend(deps(undefined, { sessions: sessionDeps(prepared) as never }));
+    const item = { id: "r1", agent: "claude", conversationId: "11111111-2222-4333-8444-555555555555" };
+    await expect(vm.startSession({ mode: "resume", context, io, item, options: {} } as never)).rejects.toThrow(/stop at the VM preparation/);
+    await expect(vm.mcpCallback({ agent: "claude", server: "docs" }, context, io)).rejects.toThrow(/stop at the VM preparation/);
+    expect(prepared).toHaveLength(2);
+    expect(seams.dockerCalls).toEqual([]);
+    expect(seams.processCalls).toEqual([]);
+  });
+
+  it.each(["interactive", "shell"] as const)("startSession %s reaches the VM preparation only", async (mode) => {
+    const prepared: string[] = [];
+    const vm = createVmRuntimeBackend(deps(undefined, { sessions: sessionDeps(prepared) as never }));
+    const request = mode === "interactive"
+      ? { mode, context, io, agent: "claude", options: { quiet: true, verbose: false } }
+      : { mode, context, io, options: { verbose: false } };
+    await expect(vm.startSession(request as never)).rejects.toThrow(/stop at the VM preparation/);
+    expect(prepared).toHaveLength(1);
+    expect(seams.dockerCalls).toEqual([]);
+    expect(seams.processCalls).toEqual([]);
   });
 });

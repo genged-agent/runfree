@@ -6,7 +6,7 @@ import { afterEach, describe, expect, test } from "vitest";
 
 import { PROXY_EVENT_MAX_LINE_BYTES } from "@runfree/runtime-contracts/vm-control";
 
-import { ProxyEventLog, readEventLog } from "./event-log.ts";
+import { ProxyEventLog, readEventLog, readEventLogResult } from "./event-log.ts";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -70,5 +70,25 @@ describe("VM-PX-8: proxy lines only, host-stamped, joined across reads", () => {
     expect(readEventLog(file, { tail: 2 })).toEqual(all.slice(-2));
     expect(readEventLog(file, { match: " odd" }).every((l) => l.endsWith("odd"))).toBe(true);
     expect(readEventLog(file, { since: "2026-11-23T10:00:12.000Z" })).toEqual([all.at(-1)]);
+  });
+});
+
+describe("readEventLogResult: complete only when no line from after `since` can have been dropped (review M2)", () => {
+  test("a log that never rotated is complete, even when it starts after `since` (a daemon started during the run)", () => {
+    const { file, log } = logAt();
+    log.push(Buffer.from("[proxy] a\n[proxy] b\n"));
+    log.close();
+    expect(readEventLogResult(file, { since: "2026-11-23T09:00:00.000Z" })).toMatchObject({ complete: true });
+  });
+
+  test("rotation during a run: the oldest retained line is after `since`, so the answer is not complete", () => {
+    const { file, log } = logAt(200);
+    for (let i = 0; i < 30; i += 1) log.push(Buffer.from(`[proxy] event ${i}\n`));
+    log.close();
+    expect(readEventLogResult(file, { since: "2026-11-23T10:00:01.000Z" }).complete).toBe(false);
+    // A `since` inside what is still retained: complete.
+    const all = readEventLog(file);
+    const oldest = (all[0] as string).slice(0, (all[0] as string).indexOf(" "));
+    expect(readEventLogResult(file, { since: oldest }).complete).toBe(true);
   });
 });

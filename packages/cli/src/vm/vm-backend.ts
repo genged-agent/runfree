@@ -1,8 +1,8 @@
 // The VM implementation of `RuntimeBackend` (VM runtime plan phase 6, spec
 // D20, §14). Every operation reaches the runtime through the project daemon
-// (`projectd.sock`); none ever calls the Docker code (review S2). An
-// operation that is not built yet refuses before any side effect and names
-// `RUNFREE_BACKEND=docker`.
+// (`projectd.sock`); none ever calls the Docker code (review S2). Every
+// operation of the interface is built (S2, WP6.5). Docker builds the agent
+// image only (D6, D34).
 //
 // Built here (WP6.3, the authority part):
 //
@@ -26,7 +26,14 @@
 //
 // Built in vm-lifecycle.ts (WP6.4, the lifecycle and observation part): up,
 // stop, rebuild, destroy, status, resources, recover, logs (follow and
-// doctor's tail), audit report and the session-end summary.
+// doctor's tail), audit report and the session-end summary. `rebuild` runs
+// the forced Docker build of the agent image before its lock and converts it
+// after (WP6.5).
+//
+// Built in vm-session-backend.ts and vm-session.ts (WP6.5, the session
+// part): startSession (interactive, shell, headless, resume),
+// inspectActiveSessions, mcpCallback; in vm-ingress-backend.ts: forward,
+// vnc (projectd holds the listeners, D36) and proxyStatusFile.
 //
 // An authority op never starts a daemon: with none running there is no live
 // proxy, and the change is only saved (as on Docker with no proxy running).
@@ -59,13 +66,12 @@ import {
   type AuditRequest,
   type FollowLogsRequest,
   type PolicyActivationOptions,
-  RUNTIME_BACKEND_OPERATIONS,
   type RuntimeBackend,
   type RuntimeBackendOperation,
   type TailLogsRequest,
-  vmBackendNotBuiltMessage,
 } from "../runtime/backend.ts";
 import type { RuntimeContext, RuntimeIO } from "../runtime/types.ts";
+import type { VmLiveSessions } from "../runtime/live-sessions.ts";
 import { runfreeLog } from "../warnings.ts";
 import { adminVmCredentialDeps, syncTokensSettlingSignals } from "../admin/admin-core.ts";
 import { describeLifecycleLockBlocker, tryAcquireProjectLifecycleLockWithRetry } from "../runtime/sessions.ts";
@@ -73,7 +79,7 @@ import { locateVmParts, VM_PART_RFCONFINE, verifyVmParts } from "./assets.ts";
 import { pushVmToken, removeVmToken, type VmCredentialDeps } from "./credential-runtime.ts";
 import { assertVmHostSupported } from "./host-support.ts";
 import { VM_PARTS_MANIFEST } from "./parts-manifest.generated.ts";
-import { connectProjectd, ensureProjectd, type ProjectdReply, stopProjectd } from "./projectd/client.ts";
+import { connectProjectd, ensureProjectd, type ProjectdConnection, ProjectdHungError, type ProjectdReply, stopProjectd } from "./projectd/client.ts";
 import {
   projectVmHelperPids,
   randomTrashHex,
@@ -91,7 +97,10 @@ import {
   vmUp,
 } from "./vm-lifecycle.ts";
 import { PROJECTD_BUILD } from "./projectd/command.ts";
-import { assertVmFolder, projectdPaths } from "./projectd/state.ts";
+import { registeredHostServicePortRefusal } from "../host-service-registry.ts";
+import { vmMcpCallback, vmSessions, type VmSessionBackendDeps, vmStartSession } from "./vm-session-backend.ts";
+import { vmForward, type VmIngressDeps, vmProxyStatusFile, vmVnc } from "./vm-ingress-backend.ts";
+import { assertVmFolder, ensureVmFolder, projectdPaths } from "./projectd/state.ts";
 
 /** A `status` read is short; a hung daemon is reported, not waited on. */
 const STATUS_TIMEOUT_MS = 5_000;
@@ -101,6 +110,8 @@ export type VmDaemon = Readonly<{
   hello: HelloReply;
   request(body: Readonly<Record<string, unknown>> & { op: string }, timeoutMs?: number): Promise<ProjectdReply>;
   close(): void;
+  /** The raw connection, when this is a real one: a session launch adds its session on it (VM-PD-4a). */
+  connection?: ProjectdConnection;
 }>;
 
 export type VmBackendDeps = Readonly<{
@@ -119,6 +130,14 @@ export type VmBackendDeps = Readonly<{
   syncTokens(): Promise<Readonly<{ failed: readonly string[]; stale: readonly string[]; failedMessages: Readonly<Record<string, string>> }>>;
   /** The lifecycle and observation plumbing (vm-lifecycle.ts). */
   lifecycle: VmLifecycleDeps;
+  /** The session part (vm-session-backend.ts); built lazily so the authority ops load none of it. */
+  sessions(): Promise<VmSessionBackendDeps>;
+  /** `runfree forward` / `vnc` (vm-ingress-backend.ts). */
+  ingress: VmIngressDeps;
+  /** `runfree rebuild`'s forced Docker build of the agent image (D34), before the lock; returns its image ID. */
+  rebuildImage(context: RuntimeContext, io: RuntimeIO): Promise<string>;
+  /** Converts that image once the rebuild's lock is released (plan Phase 4). */
+  convertImage(context: RuntimeContext, imageId: string): Promise<void>;
 }>;
 
 // ── Production deps ─────────────────────────────────────────────────────────
@@ -134,7 +153,7 @@ function asVmDaemon(connection: NonNullable<Awaited<ReturnType<typeof connectPro
     connection.close();
     throw new CliError("the project daemon connection has no hello reply");
   }
-  return { hello, request: (body, timeoutMs) => connection.request(body, timeoutMs), close: () => connection.close() };
+  return { hello, request: (body, timeoutMs) => connection.request(body, timeoutMs), close: () => connection.close(), connection };
 }
 
 async function connectRunningDaemon(context: RuntimeContext): Promise<VmDaemon | undefined> {
@@ -153,6 +172,11 @@ async function startDaemon(context: RuntimeContext): Promise<VmDaemon> {
   const paths = daemonPaths(context);
   const [rfconfine] = verifyVmParts(locateVmParts(VM_PARTS_MANIFEST, process.execPath), [VM_PART_RFCONFINE]);
   const self = currentRunfreeSelfInvocation();
+  // D37: the CLI creates the project proxy CA before the proxy VM's first
+  // boot (every caller holds the lifecycle lock); a valid pair is kept.
+  const { ensureProjectProxyCa } = await import("./project-ca.ts");
+  ensureVmFolder(paths);
+  await ensureProjectProxyCa(paths.stateDir);
   const connection = await ensureProjectd({ paths, hash: projectHash(context.projectRoot), build: PROJECTD_BUILD, rfconfine: rfconfine as string, self });
   return asVmDaemon(connection);
 }
@@ -185,6 +209,31 @@ const DEFAULT_LIFECYCLE_DEPS: VmLifecycleDeps = Object.freeze({
   signals: process,
 });
 
+async function connectRawDaemon(context: RuntimeContext): Promise<ProjectdConnection> {
+  const connection = await connectProjectd(daemonPaths(context), PROJECTD_BUILD);
+  if (connection === undefined) throw new CliError(`the project daemon stopped; run \`${remedy.up()}\` or start a session again`);
+  return connection;
+}
+
+async function defaultSessionDeps(): Promise<VmSessionBackendDeps> {
+  const [{ launchDepsFor }, prepare, runtime] = await Promise.all([
+    import("./vm-session-wiring.ts"),
+    import("./vm-session-prepare.ts"),
+    import("../runtime.ts"),
+  ]);
+  return {
+    launch: launchDepsFor({ lifecycle: DEFAULT_LIFECYCLE_DEPS, start: startDaemon, connect: connectRawDaemon, setPolicy: (context, io) => vmSetPolicy(context, io, { lifecycleLockHeld: true }, DEFAULT_VM_BACKEND_DEPS), readCa: prepare.readProjectProxyCaCert }),
+    lifecycle: DEFAULT_LIFECYCLE_DEPS,
+    prepare: (context, io, options) => prepare.prepareVmSession(context, io, options),
+    connect: connectRunningDaemon,
+    connectRaw: connectRawDaemon,
+    runtime: async () => runtime,
+    report: (line) => console.error(line),
+    signals: process,
+    terminal: () => ({ input: process.stdin, output: process.stdout }),
+  };
+}
+
 export const DEFAULT_VM_BACKEND_DEPS: VmBackendDeps = Object.freeze({
   build: PROJECTD_BUILD,
   expectedProxyBuild: () => VM_PARTS_MANIFEST?.proxyBuild,
@@ -194,7 +243,42 @@ export const DEFAULT_VM_BACKEND_DEPS: VmBackendDeps = Object.freeze({
   credentials: () => adminVmCredentialDeps(),
   syncTokens: () => syncTokensSettlingSignals({ quiet: true, exitOnFailure: false, mode: "source-truth" }),
   lifecycle: DEFAULT_LIFECYCLE_DEPS,
+  sessions: defaultSessionDeps,
+  ingress: Object.freeze({
+    connect: connectRunningDaemon,
+    connectRaw: connectRawDaemon,
+    delay: (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)),
+    print: (line: string) => console.log(line),
+    hostPortRefusal: (context: RuntimeContext, port: number) => registeredHostServicePortRefusal(context.env ?? process.env, port, projectHash(context.projectRoot)),
+  }),
+  rebuildImage: async (context: RuntimeContext, io: RuntimeIO) => (await import("./vm-session-prepare.ts")).buildVmAgentImage(context, io, { force: true }),
+  convertImage: async (context: RuntimeContext, imageId: string) => {
+    await (await import("./vm-session-prepare.ts")).convertVmAgentImage(context, imageId);
+  },
 });
+
+// ── Live sessions for host-side consumers (plan WP6.5) ──────────────────────
+
+/**
+ * This project's VM sessions as the daemon's `hello` counts them (adding and
+ * ending ones included). No daemon → none; a daemon that does not answer →
+ * unknown, which callers treat as live (R-2). Never starts a daemon.
+ */
+export async function vmProjectLiveSessions(
+  context: RuntimeContext,
+  connect: (context: RuntimeContext) => Promise<VmDaemon | undefined> = connectRunningDaemon,
+): Promise<VmLiveSessions> {
+  let daemon: VmDaemon | undefined;
+  try {
+    daemon = await connect(context);
+  } catch (error) {
+    return { kind: "unknown", reason: error instanceof Error ? error.message : String(error), hung: error instanceof ProjectdHungError };
+  }
+  if (daemon === undefined) return { kind: "none" };
+  const count = daemon.hello.sessions;
+  daemon.close();
+  return count > 0 ? { kind: "live", count } : { kind: "none" };
+}
 
 // ── OLD-2 on the VM path (plan S4, spec VM-PD-7) ────────────────────────────
 
@@ -545,17 +629,20 @@ export async function vmRestartProxy(context: RuntimeContext, deps: VmBackendDep
 
 // ── The backend ─────────────────────────────────────────────────────────────
 
-/** The operations this backend runs; every other one refuses (S2). */
+/** The operations this backend runs (S2): since WP6.5 every one of the interface (backend.test.ts checks it). */
 export const VM_BACKEND_BUILT_OPERATIONS = Object.freeze([
+  "startSession",
+  "inspectActiveSessions",
   "setPolicy",
   "setToken",
   "removeToken",
   "decide",
   "clearDeny",
-  "pending",
   "audit",
   "restart",
   "status",
+  "pending",
+  "proxyStatusFile",
   "logs",
   "up",
   "stop",
@@ -563,17 +650,16 @@ export const VM_BACKEND_BUILT_OPERATIONS = Object.freeze([
   "destroy",
   "resources",
   "recover",
+  "forward",
+  "vnc",
+  "mcpCallback",
 ] as const satisfies readonly RuntimeBackendOperation[]);
-
-function refuse(operation: RuntimeBackendOperation): never {
-  throw new CliError(vmBackendNotBuiltMessage(operation));
-}
 
 export function createVmRuntimeBackend(deps: VmBackendDeps = DEFAULT_VM_BACKEND_DEPS): RuntimeBackend {
   const approvals = vmApprovalChannel(deps);
   // up and rebuild call it under the lifecycle lock they hold.
   const setPolicy = (context: RuntimeContext, io: RuntimeIO): Promise<ControlActivationResult> => vmSetPolicy(context, io, { lifecycleLockHeld: true }, deps);
-  const built: Partial<RuntimeBackend> = {
+  const built: RuntimeBackend = {
     setPolicy: (context, io, options) => vmSetPolicy(context, io, options, deps),
     decide: (input, context, io) => approveRuntime(input, context, io, approvals),
     clearDeny: (context, io) => approvalsClearDeny(context, io, {}, approvals),
@@ -598,13 +684,20 @@ export function createVmRuntimeBackend(deps: VmBackendDeps = DEFAULT_VM_BACKEND_
     recover: (context) => vmRecover(context, deps.lifecycle),
     up: (context, io) => vmUp(context, io, deps.lifecycle, setPolicy),
     stop: (context, _io, options) => vmStop(context, deps.lifecycle, options),
-    rebuild: (context, io, options) => vmRebuild(context, io, options, deps.lifecycle, setPolicy),
+    rebuild: (context, io, options) => vmRebuild(context, io, options, deps.lifecycle, setPolicy, {
+      build: () => deps.rebuildImage(context, io),
+      convert: (imageId) => deps.convertImage(context, imageId),
+    }),
+    startSession: async (request) => vmStartSession(request, await deps.sessions()),
+    inspectActiveSessions: async (context, io) => vmSessions(context, io, await deps.sessions()),
+    mcpCallback: async (input, context, io) => vmMcpCallback(input, context, io, await deps.sessions()),
+    forward: (options, context) => vmForward(options, context, deps.ingress),
+    vnc: (options, context) => vmVnc(options, context, deps.ingress),
+    proxyStatusFile: (context) => vmProxyStatusFile(context),
     destroy: (context, _io, options) => vmDestroy(context, deps.lifecycle, options),
     logs: ((request: FollowLogsRequest | TailLogsRequest) => request.kind === "tail"
       ? vmReadRecentLogs(request.tail, deps.lifecycle)
       : vmFollowLogs(request.context, { verbose: request.input.verbose }, deps.lifecycle)) as RuntimeBackend["logs"],
   };
-  return Object.freeze(Object.fromEntries(
-    RUNTIME_BACKEND_OPERATIONS.map((operation) => [operation, built[operation] ?? (() => refuse(operation))]),
-  )) as unknown as RuntimeBackend;
+  return Object.freeze(built);
 }

@@ -10,9 +10,8 @@
 //
 // The Docker implementation (`backend-docker.ts`) wraps today's functions with
 // no change in behaviour. The VM implementation (`../vm/vm-backend.ts`) runs
-// the operations built so far over the project daemon; every other operation
-// refuses before any side effect and names `RUNFREE_BACKEND=docker`. It never
-// falls back to the Docker code (review S2).
+// every operation over the project daemon and the VM code; it never falls
+// back to the Docker code (review S2).
 //
 // The backend comes from the host environment only (`RUNFREE_BACKEND`, spec
 // VM-SEL-1), never from a `.runfree/` file: project files are repo-controlled,
@@ -76,7 +75,7 @@ export type RuntimeBackend = {
   // session
   startSession(request: SessionStartRequest): Promise<number>;
   /** `runfree sessions`. */
-  inspectActiveSessions(context: RuntimeContext, io: RuntimeIO): number;
+  inspectActiveSessions(context: RuntimeContext, io: RuntimeIO): number | Promise<number>;
 
   // authority
   /** Apply the approved controls to the live proxy, if any. */
@@ -121,7 +120,7 @@ export type RuntimeBackend = {
   recover(context: RuntimeContext, io: RuntimeIO, options: { retry: boolean }): Promise<number>;
 
   // ingress
-  forward(options: ForwardOptions, context: RuntimeContext, io: RuntimeIO): number;
+  forward(options: ForwardOptions, context: RuntimeContext, io: RuntimeIO): number | Promise<number>;
   vnc(options: VncOptions, context: RuntimeContext, io: RuntimeIO): Promise<number>;
   /** `runfree mcp auth` and `runfree mcp enable --login`: an agent session whose MCP OAuth callback reaches the host. */
   mcpCallback(input: McpAuthInput, context: RuntimeContext, io: RuntimeIO): Promise<number>;

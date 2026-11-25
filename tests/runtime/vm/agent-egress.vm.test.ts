@@ -26,6 +26,8 @@ import { chooseAccelerator, canOpenKvmDevice } from "../../../packages/cli/src/v
 import type { AgentVmShare } from "../../../packages/cli/src/vm/agent-vm-spec.ts";
 import { locateVmParts } from "../../../packages/cli/src/vm/assets.ts";
 import { convertImage, type ImageConvertResult } from "../../../packages/cli/src/vm/image-convert.ts";
+import { ensureProjectProxyCa } from "../../../packages/cli/src/vm/project-ca.ts";
+import { projectCaPaths } from "../../../packages/cli/src/vm/projectd/proxy-authority.ts";
 import type { Projectd } from "../../../packages/cli/src/vm/projectd/daemon.ts";
 import type { TestPolicy } from "../../../packages/cli/src/vm/projectd/proxy-authority.test-harness.ts";
 import { projectdVmFolders } from "../../../packages/cli/src/vm/projectd/state.ts";
@@ -316,4 +318,59 @@ describe("real: the project agent image through the real proxy VM (VM-T-1 `real`
     expect(hostHits.stdout).toBe("");
     await s.end();
   }, 5 * 60_000);
+});
+
+describe("D37: a fresh project's proxy CA, made by the CLI on the host, is the one the guest trusts", () => {
+  let project: LiveProject;
+  let c: LiveClient;
+  afterAll(async () => {
+    c?.close();
+    if (project === undefined) return;
+    await project.stop();
+    await waitFor("every helper to be gone", () => processesMentioning(project.root).length === 0);
+    fs.rmSync(project.root, { recursive: true, force: true });
+    expect(leftoverFixtureState()).toEqual([]);
+  });
+
+  test("no CA before; ensureProjectProxyCa creates it; the proxy VM boots on it; a real session's curl verifies api.github.com through the proxy", async () => {
+    const policy: TestPolicy = { hosts: ["api.github.com"], writeApproval: "allow" };
+    project = new LiveProject();
+    project.prepare(policy, { mintCa: false });
+    const ca = projectCaPaths(project.paths.stateDir);
+    expect([fs.existsSync(ca.cert), fs.existsSync(ca.key)]).toEqual([false, false]);
+    expect(await ensureProjectProxyCa(project.paths.stateDir)).toBe("created");
+    const image = await convertImage({
+      imageId: realAgentImageId(),
+      folders: projectdVmFolders(project.paths),
+      parts: locateVmParts(devPartsManifest(), project.execPath),
+      accel: chooseAccelerator({ env: {}, canOpenKvm: () => canOpenKvmDevice() }),
+    });
+    await project.start({ policy, dialer: "real", realAgents: true });
+    c = await liveClient(project.paths);
+    expect(await c.call("setPolicy", { build: LIVE_BUILD })).toMatchObject({ ok: true });
+    await project.dialerReady();
+    const workspace = path.join(project.root, "work");
+    fs.mkdirSync(workspace, { recursive: true });
+    const sessionId = "rf-20261125-0ca0ca";
+    const s = await startLiveSession({
+      paths: project.paths,
+      build: LIVE_BUILD,
+      body: { ...sessionBody(1, [{ name: "m0", kind: "dir", source: workspace, target: "/workspace", readOnly: false }], image.disk), sessionId },
+      caPem: fs.readFileSync(ca.cert, "utf8"),
+      args: ["/bin/sh", "-c", "curl -sS --fail -o /dev/null -w 'tls-ok %{http_code}\\n' https://api.github.com/zen; echo curl-done; exec sleep 600"],
+      env: sessionEnvironment(sessionId),
+      image: image.config,
+      graceMs: 5_000,
+    });
+    await s.started("curl-done", 180_000);
+    expect(s.stdout.text(), s.stderr.text()).toMatch(/tls-ok 200/);
+    // The guest's CA is the host's certificate (the guest install ends the file with a newline); its key never left the host and the proxy VM.
+    const guestCa = await s.exec(["/bin/sh", "-c", "cat /etc/proxy-ca/proxy-ca.crt"], { env: { PATH: "/usr/bin:/bin" } });
+    expect(guestCa.stdout.toString().trimEnd()).toBe(fs.readFileSync(ca.cert, "utf8").trimEnd());
+    const keyScan = await s.exec(["/bin/sh", "-c", "grep -rl 'PRIVATE KEY' /etc/proxy-ca 2>/dev/null | wc -l"], { env: { PATH: "/usr/bin:/bin" } });
+    expect(keyScan.stdout.toString().trim()).toBe("0");
+    await s.end();
+    // Kept on the next start: never replaced.
+    expect(await ensureProjectProxyCa(project.paths.stateDir)).toBe("kept");
+  }, 15 * 60_000);
 });

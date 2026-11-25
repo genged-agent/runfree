@@ -11,7 +11,7 @@ import type { ProjectdLiveSession } from "@runfree/runtime-contracts/projectd-ap
 import { describe, expect, test } from "vitest";
 
 import { SESSION_MCP_CALLBACK_PORT_FILE } from "../runtime/probes.ts";
-import type { CapturedExec, DetachedExec, ExecOutcome, ExecRequest } from "./exec-client.ts";
+import type { CapturedExec, ExecRequest } from "./exec-client.ts";
 import {
   callbackPortFileRequest,
   chooseIngressSession,
@@ -24,6 +24,8 @@ import {
   resolveIngressSession,
   startSessionCallback,
   startVncServer,
+  detachedX11vncRequest,
+  X11VNC_SCRIPT,
   VNC_LISTENING_SCRIPT,
 } from "./ingress.ts";
 import type { ProjectdConnection } from "./projectd/client.ts";
@@ -321,15 +323,12 @@ describe("the session's MCP OAuth callback (MCP-6)", () => {
 // ---------------------------------------------------------------- VNC
 
 /** A fake exec: answers by argv; records every request. */
-function fakeVncExec(o: { listeningAfter: number; hasX11vnc: boolean; exitEarly?: boolean }) {
+function fakeVncExec(o: { listeningAfter: number; hasX11vnc: boolean; startStatus?: number; stderr?: string }) {
   const requests: ExecRequest[] = [];
   let listenChecks = 0;
-  let stopped = 0;
   let started = 0;
-  let resolveExit: (o: ExecOutcome) => void = () => {};
   return {
     requests,
-    stopped: () => stopped,
     started: () => started,
     exec: {
       capture: async (r: ExecRequest): Promise<CapturedExec> => {
@@ -338,20 +337,11 @@ function fakeVncExec(o: { listeningAfter: number; hasX11vnc: boolean; exitEarly?
         let status = 1;
         if (r.argv.includes(VNC_LISTENING_SCRIPT)) status = listenChecks++ >= o.listeningAfter ? 0 : 1;
         else if (script.includes("command -v x11vnc")) status = o.hasX11vnc ? 0 : 1;
-        return { status, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) };
-      },
-      detached: async (r: ExecRequest): Promise<DetachedExec> => {
-        requests.push(r);
-        started += 1;
-        const exit = new Promise<ExecOutcome>((resolve) => (resolveExit = resolve));
-        if (o.exitEarly) resolveExit({ kind: "exited", status: 1 });
-        return {
-          exit,
-          stop: () => {
-            stopped += 1;
-            resolveExit({ kind: "exited", status: 143 });
-          },
-        };
+        else if (r.argv.includes(X11VNC_SCRIPT)) {
+          started += 1;
+          status = o.startStatus ?? 0;
+        }
+        return { status, stdout: Buffer.alloc(0), stderr: Buffer.from(r.argv.includes(X11VNC_SCRIPT) ? o.stderr ?? "" : "") };
       },
     },
   };
@@ -360,10 +350,10 @@ function fakeVncExec(o: { listeningAfter: number; hasX11vnc: boolean; exitEarly?
 const VNC = { agentPort: 5901, display: ":0", password: "pw123456", clipboard: false, env: { PATH: "/usr/bin:/bin", HOME: "/home/agent" } };
 const noDelay = async () => undefined;
 
-describe("startVncServer (x11vnc over a held exec stream, as uid 1000)", () => {
+describe("startVncServer (x11vnc guest-detached through setsid, as uid 1000; D36)", () => {
   test("already listening: kept, no x11vnc started", async () => {
     const f = fakeVncExec({ listeningAfter: 0, hasX11vnc: true });
-    expect(await startVncServer(f.exec, VNC, noDelay)).toBeUndefined();
+    expect(await startVncServer(f.exec, VNC, noDelay)).toBe("running");
     expect(f.started()).toBe(0);
   });
 
@@ -380,24 +370,26 @@ describe("startVncServer (x11vnc over a held exec stream, as uid 1000)", () => {
     expect(f.requests).toEqual([]);
   });
 
-  test("started: today's script with the VNC values in the exec env (never argv), as uid 1000; returns the held handle", async () => {
+  test("started: today's script under busybox setsid, VNC values in the exec env (never argv), as uid 1000; no handle is held", async () => {
     const f = fakeVncExec({ listeningAfter: 2, hasX11vnc: true });
-    const server = await startVncServer(f.exec, VNC, noDelay);
-    expect(server).toBeDefined();
-    const start = f.requests.find((r) => r.argv[2]?.includes("exec x11vnc"));
-    expect(start).toMatchObject({ uid: 1000, gid: 1000, env: { ...VNC.env, VNC_PORT: "5901", VNC_PASSWORD: "pw123456", VNC_DISPLAY: ":0", VNC_CLIPBOARD: "0" } });
+    expect(await startVncServer(f.exec, VNC, noDelay)).toBe("started");
+    const start = f.requests.find((r) => r.argv.includes(X11VNC_SCRIPT));
+    expect(start).toEqual(detachedX11vncRequest({ ...VNC.env, VNC_PORT: "5901", VNC_PASSWORD: "pw123456", VNC_DISPLAY: ":0", VNC_CLIPBOARD: "0" }));
+    expect(start?.argv.slice(0, 3)).toEqual([GUEST_BUSYBOX, "sh", "-c"]);
+    expect(start?.argv[3]).toContain(`${GUEST_BUSYBOX} setsid sh -c`);
+    expect(start?.argv[3]).toContain("</dev/null >/dev/null 2>&1");
     expect(start?.argv.join(" ")).not.toContain("pw123456");
-    expect(f.requests.every((r) => r.uid === 1000)).toBe(true);
-    server?.stop();
-    expect(f.stopped()).toBe(1);
+    expect(f.requests.every((r) => r.uid === 1000 && r.gid === 1000)).toBe(true);
   });
 
-  test("never listens, or exits first: stopped, and a refusal naming its log", async () => {
+  test("a failed start or no listener in time: a refusal naming its log", async () => {
+    const failed = fakeVncExec({ listeningAfter: 99, hasX11vnc: true, startStatus: 127, stderr: "bad\u001b]0;pwned\u0007 x" });
+    const error = (await startVncServer(failed.exec, VNC, noDelay).catch((e: unknown) => e)) as Error;
+    expect(error.message).toMatch(/x11vnc did not start in the session \(exit 127\)/);
+    expect(error.message).not.toContain("\u001b");
+    expect(error.message).toContain("bad?]0;pwned? x");
     const slow = fakeVncExec({ listeningAfter: 99, hasX11vnc: true });
-    await expect(startVncServer(slow.exec, VNC, noDelay)).rejects.toThrow(/x11vnc did not start on agent port 5901; check \/tmp\/x11vnc-5901\.log/);
-    expect(slow.stopped()).toBe(1);
-    const dead = fakeVncExec({ listeningAfter: 99, hasX11vnc: true, exitEarly: true });
-    await expect(startVncServer(dead.exec, VNC, async () => new Promise((r) => setTimeout(r, 1)))).rejects.toThrow(/\(it exited 1\)/);
+    await expect(startVncServer(slow.exec, VNC, noDelay)).rejects.toThrow(/x11vnc did not start on agent port 5901; it logs to \/tmp\/x11vnc-5901\.log/);
   });
 
   test("VNC_LISTENING_SCRIPT reads /proc for real: a listener on the port passes, a free port fails", async () => {

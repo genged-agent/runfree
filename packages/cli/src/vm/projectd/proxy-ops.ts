@@ -36,10 +36,11 @@ import {
   type PendingApprovalRecord,
   writeApprovalsStatusPath,
 } from "@runfree/runtime-contracts/write-approvals";
+import { requestProxyStatusPath } from "@runfree/runtime-contracts/proxy-status";
 import { BOOT_ID_PATTERN, CONTROL_GENERATION_PATTERN, PROXY_VM_PATHS, VM_CONTROL_MAX_FILE_BYTES } from "@runfree/runtime-contracts/vm-control";
 
 import type { ProxyControlClient } from "./control-client.ts";
-import { type EventLogQuery, readEventLog } from "./event-log.ts";
+import { type EventLogQuery, readEventLogResult } from "./event-log.ts";
 import type { EffectiveGeneration } from "./proxy-authority.ts";
 import type { ProxyNet } from "./proxy-net.ts";
 import { type ProxyVm, ProxyVmError } from "./proxy-vm.ts";
@@ -286,6 +287,22 @@ export class ProxyOps {
     }
   }
 
+  /**
+   * `requestProxyStatus`: the request proxy's own status file (generation,
+   * OAuth state epochs), as text for the CLI's strict parse, as `docker exec
+   * cat` passes it today (`runfree mcp` OAuth clear reads it). Read-only.
+   */
+  async requestProxyStatus(body: Readonly<Record<string, unknown>>): Promise<Reply> {
+    const bad = fields(body, "requestProxyStatus", []);
+    if (bad) return bad;
+    try {
+      const data = await this.#o.proxy.control().get(requestProxyStatusPath());
+      return { ok: true, status: data === undefined ? null : data.toString("utf8").trim() };
+    } catch (error) {
+      return proxyFailure("requestProxyStatus", error);
+    }
+  }
+
   /** One decision for one pending hold, once, bound to the proxy's process epoch. */
   async decide(body: Readonly<Record<string, unknown>>): Promise<Reply> {
     const bad = fields(body, "decide", ["record"]);
@@ -397,10 +414,16 @@ export class ProxyOps {
     if (since !== undefined && (typeof since !== "string" || !Number.isFinite(Date.parse(since)))) return projectdError("bad-request", "logs since must be an ISO time");
     if (match !== undefined && (typeof match !== "string" || match.length > 256)) return projectdError("bad-request", "logs match must be text up to 256 characters");
     const query: EventLogQuery = { ...(tail === undefined ? {} : { tail }), ...(since === undefined ? {} : { since }), ...(match === undefined ? {} : { match }) };
-    const lines = readEventLog(this.#o.eventLogFile, query);
+    const read = readEventLogResult(this.#o.eventLogFile, query);
+    const { lines } = read;
+    let complete = read.complete;
     let bytes = lines.reduce((n, l) => n + Buffer.byteLength(l) + 4, 0);
-    while (bytes > LOGS_MAX_BYTES && lines.length > 0) bytes -= Buffer.byteLength(lines.shift() as string) + 4;
-    return { ok: true, lines };
+    while (bytes > LOGS_MAX_BYTES && lines.length > 0) {
+      bytes -= Buffer.byteLength(lines.shift() as string) + 4;
+      complete = false;
+    }
+    // `complete`: every line the query names is here (a headless run's denial count needs that).
+    return { ok: true, lines, complete };
   }
 
   async restart(): Promise<Reply> {

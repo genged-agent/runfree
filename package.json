@@ -36,6 +36,7 @@
   },
   "dependencies": {
     "@clack/prompts": "^1.6.0",
+    "@peculiar/x509": "1.14.3",
     "@runfree/proxy": "workspace:*",
     "@runfree/runtime-contracts": "workspace:*",
     "smol-toml": "^1.9.1",

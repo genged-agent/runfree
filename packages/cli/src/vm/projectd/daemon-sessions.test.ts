@@ -80,8 +80,9 @@ function fakes() {
 
 let f: ReturnType<typeof fakes>;
 
-async function start(): Promise<Projectd> {
+async function start(over: Partial<ProjectdDeps> = {}): Promise<Projectd> {
   const deps: ProjectdDeps = {
+    ...over,
     pid: process.pid,
     owner: { uid },
     holdsLock: () => true,
@@ -162,6 +163,52 @@ beforeEach(() => {
 afterEach(async () => {
   for (const d of daemons.splice(0)) await d.stop("test end");
   fs.rmSync(root, { recursive: true, force: true });
+});
+
+describe("forward ops on projectd.sock (D36)", () => {
+  test("a forward binds only after the host-service check, is listed in status, and ends with its session", async () => {
+    const binds: number[] = [];
+    const closes: number[] = [];
+    const d = await start({
+      forwardHostPortRefusal: (port) => (port === 5432 ? "port 5432 is already approved as a host service for the project at /other" : undefined),
+      listenForward: async (o) => {
+        binds.push(o.hostPort);
+        return { host: "127.0.0.1", port: o.hostPort, agentPort: o.agentPort, connections: () => 0, close: async () => {
+          closes.push(o.hostPort);
+          f.events.push(`unforward ${o.hostPort}`);
+        } };
+      },
+    });
+    const c = await connect();
+    const observer = await connect();
+    const { key } = await c.call(ADD);
+    expect(await observer.call({ op: "forward", key, hostPort: 5432, guestPort: 5432, purpose: "port" })).toMatchObject({ ok: false, code: "port-refused" });
+    expect(binds).toEqual([]);
+    expect(await observer.call({ op: "forward", key, hostPort: 3000, guestPort: 8080, purpose: "port" })).toMatchObject({ ok: true, forward: { hostPort: 3000, guestPort: 8080, key } });
+    expect(await observer.call({ op: "status" })).toMatchObject({ forwards: [{ hostPort: 3000, purpose: "port" }] });
+    expect(await observer.call({ op: "listForwards", purpose: "vnc" })).toEqual({ ok: true, forwards: [] });
+    c.socket.destroy();
+    await until(() => d.sessions === 0, "the session to end");
+    expect(closes).toEqual([3000]);
+    // The forward went before the VM was killed (closed first in teardown).
+    expect(f.events.indexOf("unforward 3000")).toBeLessThan(f.events.indexOf("kill 1"));
+    expect(await observer.call({ op: "listForwards" })).toEqual({ ok: true, forwards: [] });
+    // Reclaim: a new session forwards the freed port.
+    const c2 = await connect();
+    const second = await c2.call(ADD);
+    expect(await observer.call({ op: "forward", key: second.key, hostPort: 3000, guestPort: 8080, purpose: "port" })).toMatchObject({ ok: true });
+  });
+
+  test("an unknown session key is refused before any bind", async () => {
+    const binds: number[] = [];
+    await start({ listenForward: async (o) => {
+      binds.push(o.hostPort);
+      throw new Error("must not bind");
+    } });
+    const c = await connect();
+    expect(await c.call({ op: "forward", key: "e".repeat(64), hostPort: 3000, guestPort: 3000, purpose: "port" })).toMatchObject({ ok: false, code: "unknown-session" });
+    expect(binds).toEqual([]);
+  });
 });
 
 describe("session ops on projectd.sock", () => {

@@ -126,6 +126,8 @@ export type LiveOptions = Readonly<{
   dialer?: "test" | "real";
   /** Real agent VMs (AgentVmLauncher, production attach) instead of the stand-in. */
   realAgents?: boolean;
+  /** ProjectdDeps.forwardHostPortRefusal: a stand-in for the host-global registry (this host's real one is not the test's). */
+  forwardHostPortRefusal?: (port: number) => string | undefined;
 }>;
 
 export type StandInAgent = { launch: AgentVmLaunch; killed: boolean };
@@ -158,10 +160,11 @@ export class LiveProject {
     return fs.readFileSync(projectCaPaths(this.paths.stateDir).cert);
   }
 
-  prepare(policy: TestPolicy): void {
+  /** `mintCa: false`: no test CA; the test creates the project CA with the production code (spec D37). */
+  prepare(policy: TestPolicy, o: Readonly<{ mintCa?: boolean }> = {}): void {
     this.#execPath = installParts(path.join(this.root, "prefix"));
     ensureVmFolder(this.paths);
-    mintTestProjectCa(this.paths.stateDir);
+    if (o.mintCa !== false) mintTestProjectCa(this.paths.stateDir);
     publishTestGeneration(this.paths.stateDir, policy);
   }
 
@@ -212,6 +215,7 @@ export class LiveProject {
       proxyNet: (log) => new ProxyNet({ dialer: new DialerSupervisor(this.#dialerLauncher(o), log), log }),
       proxyVm: (log, children) => defaultProxyVmDeps({ paths, uid, children, log, execPath: this.#execPath, manifest: devPartsManifest() }),
       ...(o.eventLogCap === undefined ? {} : { proxyEventLogCap: o.eventLogCap }),
+      forwardHostPortRefusal: o.forwardHostPortRefusal ?? (() => undefined),
       sessions: (log, _net, proxy, children) => {
         if (proxy === undefined) throw new Error("no session proxy");
         if (o.realAgents) {

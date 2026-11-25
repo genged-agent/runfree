@@ -10605,6 +10605,41 @@ describe("runtime command flow", () => {
   });
 
 
+  test("S2 (plan WP6.5): the VM session ops drive the real reviews into the VM launch, never Docker (interactive, headless)", async () => {
+    const projectRoot = path.join(tmp, "project");
+    const project = prepareProject(projectRoot);
+    const io = createRuntimeIO({ admin: async () => 0, confirm: () => true, isInteractive: () => true });
+    const context = { projectRoot, project, runtimeRoot: path.join(tmp, "runtime"), env: { PATH: "/fake-bin" }, network: fixedNetwork };
+    const { vmStartSession } = await import("./vm/vm-session-backend.ts");
+    const runtime = await import("./runtime.ts");
+    const prepared: string[] = [];
+    const deps = {
+      launch: {} as never,
+      lifecycle: {} as never,
+      prepare: async () => {
+        prepared.push("prepare");
+        throw new Error("test: stop at the VM preparation");
+      },
+      connect: async () => undefined,
+      connectRaw: async () => {
+        throw new Error("test: no raw connection");
+      },
+      runtime: async () => runtime,
+      report: () => undefined,
+      signals: { on: () => undefined, off: () => undefined },
+      terminal: () => ({ input: process.stdin, output: process.stdout }),
+    } as never;
+    await expect(vmStartSession({ mode: "interactive", context, io, agent: "claude", options: { quiet: true, verbose: false } } as never, deps))
+      .rejects.toThrow(/stop at the VM preparation/);
+    const prompt = path.join(tmp, "prompt.txt");
+    fs.writeFileSync(prompt, "hello\n");
+    const headless = await vmStartSession({ mode: "headless", context, io, agent: "claude", options: { promptFile: prompt, acceptDeniedWrites: false } } as never, deps);
+    // A failure before the VM exists is a refusal (65), as on Docker.
+    expect(headless).toBe(65);
+    expect(prepared).toEqual(["prepare", "prepare"]);
+    expect(io.calls.filter((call) => call.command === "docker"), "a VM session op reached Docker").toEqual([]);
+  });
+
   test("claude preserves the up failure status", async () => {
     const projectRoot = path.join(tmp, "project");
     const project = prepareProject(projectRoot);

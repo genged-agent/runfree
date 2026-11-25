@@ -236,6 +236,12 @@ export type VmSessionRunInput = Readonly<{
   graceMs?: number;
   setupTimeoutMs?: number;
   /**
+   * Called once addSession settled (a reply, a refusal or an error), and in
+   * any case before this call returns: the launch holds the project
+   * lifecycle lock across addSession only (vm-session.ts).
+   */
+  onAdmitted?: () => void;
+  /**
    * The session's MCP OAuth callback (MCP-6, plan WP5.1): a host listener
    * bound to this session's key only, set up after the CA and before the
    * entry, closed before the daemon connection on every path out. Given only
@@ -355,12 +361,20 @@ export async function runVmSession(input: VmSessionRunInput): Promise<VmSessionR
 
   let key: string | undefined;
   let callback: IngressListener | undefined;
+  let admitted = false;
+  const admit = (): void => {
+    if (admitted) return;
+    admitted = true;
+    input.onAdmitted?.();
+  };
   try {
     // 1. addSession: projectd boots the VM and proves it; closing the connection aborts that.
     let reply: ProjectdReply;
     try {
       reply = await daemon.addSession(input.body);
+      admit();
     } catch (error) {
+      admit();
       if (stop !== undefined) return stopped();
       if (daemonClosed && !closedByUs) return daemonGone();
       throw error;
@@ -435,6 +449,7 @@ export async function runVmSession(input: VmSessionRunInput): Promise<VmSessionR
     // MCP-6: the callback route goes before the session (closing the connection ends the VM).
     void callback?.close();
     closeAll();
+    admit();
     for (const [signal, handler] of handlers) input.signals.off(signal, handler);
     input.cancellation?.signal.removeEventListener("abort", onCancel);
     input.cancellation?.escalate.removeEventListener("abort", onEscalate);

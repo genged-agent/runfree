@@ -45,6 +45,10 @@ export const PROJECTD_OPS = Object.freeze([
   "restart",
   "stop",
   "openStream",
+  "forward",
+  "unforward",
+  "listForwards",
+  "requestProxyStatus",
 ] as const);
 export type ProjectdOp = (typeof PROJECTD_OPS)[number];
 
@@ -70,7 +74,11 @@ export type ProjectdErrorCode =
   | "proxy-down"
   | "no-policy"
   | "not-pending"
-  | "already-decided";
+  | "already-decided"
+  | "forward-conflict"
+  | "port-refused"
+  | "port-in-use"
+  | "forward-failed";
 
 export type ProjectdError = Readonly<{ ok: false; code: ProjectdErrorCode; message: string }>;
 
@@ -150,6 +158,39 @@ export type RemoveSessionReply = Readonly<{ ok: true; removed: true }>;
 /** `openStream` services (VM-MX-7 agent rf.ctl). After `{ok:true}` the connection carries that stream's raw bytes only. */
 export const PROJECTD_STREAM_SERVICES = Object.freeze(["exec", "ingress"] as const);
 export type ProjectdStreamService = (typeof PROJECTD_STREAM_SERVICES)[number];
+
+/**
+ * What a host forward is for (D36): `runfree forward` owns `port`, `runfree
+ * vnc` owns `vnc`, so `forward stop` never closes a VNC forward (today's
+ * forwarder purposes).
+ */
+export const PROJECTD_FORWARD_PURPOSES = Object.freeze(["port", "vnc"] as const);
+export type ProjectdForwardPurpose = (typeof PROJECTD_FORWARD_PURPOSES)[number];
+
+/** One host forward projectd holds: `127.0.0.1:hostPort` → the session's guest `127.0.0.1:guestPort`. */
+export type ProjectdForward = Readonly<{ hostPort: number; guestPort: number; key: string; sessionId: string; purpose: ProjectdForwardPurpose }>;
+
+/** The most forwards a `listForwards` reply carries (one per host port). */
+export const PROJECTD_MAX_FORWARDS = 65535;
+
+/** The shape check a CLI applies to a `listForwards` reply; undefined for anything malformed. */
+export function parseForwards(reply: Readonly<Record<string, unknown>>): readonly ProjectdForward[] | undefined {
+  if (reply.ok !== true || !Array.isArray(reply.forwards) || reply.forwards.length > PROJECTD_MAX_FORWARDS) return undefined;
+  const out: ProjectdForward[] = [];
+  const ports = new Set<number>();
+  const isPort = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 1 && v <= 65535;
+  for (const item of reply.forwards as unknown[]) {
+    if (!isPlainObject(item)) return undefined;
+    const { hostPort, guestPort, key, sessionId, purpose } = item;
+    if (!isPort(hostPort) || !isPort(guestPort) || ports.has(hostPort)) return undefined;
+    if (typeof key !== "string" || !LIVE_SESSION_KEY.test(key)) return undefined;
+    if (typeof sessionId !== "string" || !LIVE_SESSION_ID.test(sessionId)) return undefined;
+    if (typeof purpose !== "string" || !(PROJECTD_FORWARD_PURPOSES as readonly string[]).includes(purpose)) return undefined;
+    ports.add(hostPort);
+    out.push(Object.freeze({ hostPort, guestPort, key, sessionId, purpose: purpose as ProjectdForwardPurpose }));
+  }
+  return Object.freeze(out);
+}
 
 export function projectdError(code: ProjectdErrorCode, message: string): ProjectdError {
   return Object.freeze({ ok: false, code, message });

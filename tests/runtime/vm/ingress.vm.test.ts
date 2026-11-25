@@ -30,7 +30,7 @@ import path from "node:path";
 
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 
-import { captureExec, startDetachedExec, type ExecRequest } from "../../../packages/cli/src/vm/exec-client.ts";
+import { captureExec, type ExecRequest } from "../../../packages/cli/src/vm/exec-client.ts";
 import { type IngressListener, listenIngress, projectdIngressOpener, resolveIngressSession, startVncServer, VNC_LISTENING_SCRIPT } from "../../../packages/cli/src/vm/ingress.ts";
 import { connectProjectd, type ProjectdConnection } from "../../../packages/cli/src/vm/projectd/client.ts";
 import { GUEST_BUSYBOX, leftoverFixtureState, makeAgentImage, processesMentioning, waitFor, waitForAsync } from "./fixture.ts";
@@ -40,6 +40,8 @@ import { prepareSessionProject, sessionBody, startLiveSession } from "./session-
 const B = GUEST_BUSYBOX;
 const SESSION_PATH = `/tmp/bin:/bin`;
 const OAUTH_CLIENT_ID = "runfree-test-client";
+/** A host port the stand-in registry says another project approved as a host service. */
+const REGISTERED_PORT = 45_432;
 
 // ------------------------------------------------------------ host helpers
 
@@ -300,7 +302,7 @@ beforeAll(async () => {
   const prepared = prepareSessionProject({ root: project.root, xdg: path.join(project.root, "s"), execPath: project.execPath, image });
   shares = prepared.shares;
   caPem = prepared.caPem;
-  await project.start({ policy, realAgents: true });
+  await project.start({ policy, realAgents: true, forwardHostPortRefusal: (port) => (port === REGISTERED_PORT ? `port ${port} is already approved as a host service for the project at /other` : undefined) });
   c = await liveClient(project.paths);
   expect(await c.call("setPolicy", { build: LIVE_BUILD })).toMatchObject({ ok: true });
 }, 10 * 60_000);
@@ -362,20 +364,19 @@ describe("forward: host 127.0.0.1 → the one live session's loopback", () => {
 
 // ------------------------------------------------------------ vnc
 
-describe("vnc: x11vnc over a held exec stream, a VNC client handshake through ingress", () => {
+describe("vnc: x11vnc guest-detached through setsid (D36), a VNC client handshake through a projectd forward", () => {
   let s: LiveSession | undefined;
   afterAll(async () => {
     await s?.end();
   });
 
-  test("starts the server as uid 1000, serves the RFB 3.8 greeting and security list on host loopback, and stopping its exec ends it", async () => {
+  test("starts the server as uid 1000 in its own session; it outlives the exec that started it; the RFB 3.8 greeting reaches host loopback; vnc stop closes only the forward", async () => {
     s = await session([B, "sh", "-c", "echo started; exec /run/rf/busybox sleep 600"]);
     await s.started("started", 180_000);
     const live = s;
     const env = { PATH: SESSION_PATH, HOME: "/home/agent" };
     const vncExec = {
       capture: async (r: ExecRequest) => captureExec(await (await connect()).openStream({ key: live.key(), service: "exec" }), r, { label: "vnc", timeoutMs: 30_000 }),
-      detached: async (r: ExecRequest) => startDetachedExec(await (await connect()).openStream({ key: live.key(), service: "exec" }), r),
     };
     // No x11vnc yet: today's refusal, nothing started.
     await expect(startVncServer(vncExec, { agentPort: 5901, display: ":0", password: "", clipboard: false, env })).rejects.toThrow(/x11vnc not found in the agent image/);
@@ -383,13 +384,34 @@ describe("vnc: x11vnc over a held exec stream, a VNC client handshake through in
       const w = await agentExec(live, [B, "sh", "-c", `${B} mkdir -p /tmp/bin && ${B} cat > ${file} && ${B} chmod 755 ${file}`], text);
       expect(w.status, w.stderr.toString()).toBe(0);
     }
-    const server = await startVncServer(vncExec, { agentPort: 5901, display: ":0", password: "pw123456", clipboard: false, env });
-    expect(server).toBeDefined();
+    expect(await startVncServer(vncExec, { agentPort: 5901, display: ":0", password: "pw123456", clipboard: false, env })).toBe("started");
     const seen = await agentExec(live, [B, "sh", "-c", `${B} cat /tmp/x11vnc-seen; ${B} stat -c %u /tmp/x11vnc-seen`]);
     expect(seen.stdout.toString()).toBe("display=:0 clipboard=0\n1000\n");
+    // Guest-detached: the start exec has ended, x11vnc still listens, in a session of its own (not the entry's).
+    expect((await agentExec(live, [B, "sh", "-c", VNC_LISTENING_SCRIPT, "listening", "5901"])).status).toBe(0);
+    // The session id (stat field 6) of the listener and of the session entry, read from /proc.
+    const sid = await agentExec(live, [B, "sh", "-s"], `
+for p in /proc/[0-9]*; do
+  c=$(${B} tr '\\000' ' ' < "$p/cmdline" 2>/dev/null)
+  case "$c" in
+    *"nc -ll -p 5901"*) echo "server $(${B} cut -d' ' -f6 "$p/stat")" ;;
+    *"sleep 600"*) echo "entry $(${B} cut -d' ' -f6 "$p/stat")" ;;
+  esac
+done
+`);
+    const ids = Object.fromEntries(sid.stdout.toString().trim().split("\n").map((l) => l.split(" ") as [string, string]));
+    const [serverSession, entrySession] = [ids.server, ids.entry];
+    expect(serverSession, sid.stderr.toString()).toMatch(/^[1-9]\d*$/);
+    expect(entrySession).toMatch(/^[1-9]\d*$/);
+    expect(serverSession).not.toBe(entrySession);
+    // Already listening: kept as is.
+    expect(await startVncServer(vncExec, { agentPort: 5901, display: ":0", password: "pw123456", clipboard: false, env })).toBe("running");
 
+    // The forward: projectd holds the 127.0.0.1 listener (D36).
     const hostPort = await freePort();
-    const listener = await listenIngress({ hostPort, agentPort: 5901, open: projectdIngressOpener(connect, live.key()) });
+    const opened = await c.call("forward", { key: live.key(), hostPort, guestPort: 5901, purpose: "vnc" });
+    expect(opened).toMatchObject({ ok: true, forward: { hostPort, guestPort: 5901, key: live.key(), purpose: "vnc" } });
+    expect(await refused("127.0.0.2", hostPort)).toBe(true);
     const handshake = await new Promise<{ greeting: string; security: number[] }>((resolve, reject) => {
       const client = net.connect(hostPort, "127.0.0.1");
       let buf = Buffer.alloc(0);
@@ -411,11 +433,38 @@ describe("vnc: x11vnc over a held exec stream, a VNC client handshake through in
     });
     // RFB 3.8: version, then one security type, 2 (VNC authentication).
     expect(handshake).toEqual({ greeting: "RFB 003.008\n", security: [1, 2] });
-    await listener.close();
 
-    // Reclaim: stopping the held exec ends x11vnc; the port is free in the guest again.
-    server?.stop();
-    await waitForAsync("x11vnc to stop listening", async () => (await agentExec(live, [B, "sh", "-c", VNC_LISTENING_SCRIPT, "listening", "5901"])).status === 1);
+    // `vnc stop`: the forward closes; x11vnc keeps listening in the VM.
+    expect(await c.call("unforward", { purpose: "vnc" })).toEqual({ ok: true, closed: [hostPort] });
+    expect(await refused("127.0.0.1", hostPort)).toBe(true);
+    expect((await agentExec(live, [B, "sh", "-c", VNC_LISTENING_SCRIPT, "listening", "5901"])).status).toBe(0);
+  }, 5 * 60_000);
+});
+
+describe("projectd forward ops (D36): the daemon holds the 127.0.0.1 listener", () => {
+  let s: LiveSession | undefined;
+  afterAll(async () => {
+    await s?.end();
+  });
+
+  test("a registered host-service port is refused before the bind; a forward reaches the session's loopback, binds 127.0.0.1 only, is listed, and ends with its session", async () => {
+    s = await session(httpdEntry("F"));
+    await s.started("started", 180_000);
+    const key = s.key();
+    // Refused before the bind: nothing listens on that host port afterwards.
+    expect(await c.call("forward", { key, hostPort: REGISTERED_PORT, guestPort: 8000, purpose: "port" })).toMatchObject({ ok: false, code: "port-refused" });
+    expect(await refused("127.0.0.1", REGISTERED_PORT)).toBe(true);
+    const hostPort = await freePort();
+    expect(await c.call("forward", { key, hostPort, guestPort: 8000, purpose: "port" })).toMatchObject({ ok: true });
+    expect(await refused("127.0.0.2", hostPort)).toBe(true);
+    expect(await get(hostPort)).toBe("hello-from-F\n");
+    expect(await c.call("listForwards", { purpose: "port" })).toMatchObject({ ok: true, forwards: [{ hostPort, guestPort: 8000, key, purpose: "port" }] });
+    expect(((await c.call("status")).forwards as unknown[]).length).toBe(1);
+    // The session ends: its forward goes with it, and the host port is free.
+    await s.end();
+    s = undefined;
+    await waitForAsync("the forward to close", async () => (((await c.call("listForwards", {})).forwards as unknown[]) ?? []).length === 0);
+    expect(await refused("127.0.0.1", hostPort)).toBe(true);
   }, 5 * 60_000);
 });
 

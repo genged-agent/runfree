@@ -96,21 +96,49 @@ export type EventLogQuery = Readonly<{
 
 export const EVENT_LOG_QUERY_MAX_LINES = 5_000;
 
-function readCapped(file: string): string {
+/** The file's text (its last cap bytes); `whole` false when its head was cut; `present` false when there is no file. */
+function readCappedFile(file: string): Readonly<{ text: string; whole: boolean; present: boolean }> {
   let fd: number | undefined;
   try {
     fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
     const stat = fs.fstatSync(fd);
-    if (!stat.isFile()) return "";
+    if (!stat.isFile()) return { text: "", whole: false, present: true };
     const size = Math.min(stat.size, EVENT_LOG_CAP_BYTES + EVENT_LINE_MAX * 2);
     const buffer = Buffer.alloc(size);
     const read = fs.readSync(fd, buffer, 0, size, Math.max(0, stat.size - size));
-    return buffer.subarray(0, read).toString("utf8");
-  } catch {
-    return "";
+    return { text: buffer.subarray(0, read).toString("utf8"), whole: size === stat.size && read === size, present: true };
+  } catch (error) {
+    return { text: "", whole: (error as NodeJS.ErrnoException).code === "ENOENT", present: false };
   } finally {
     if (fd !== undefined) fs.closeSync(fd);
   }
+}
+
+function readCapped(file: string): string {
+  return readCappedFile(file).text;
+}
+
+/**
+ * `readEventLog`, plus whether the answer is every line the query names
+ * (plan WP6.5 review M2). It is not when lines were cut by the line bound or
+ * the read cap, or when the log has rotated (`.1` exists) and its oldest
+ * retained line is after `since`: an earlier `.1` that held lines from after
+ * `since` may have been dropped. A log that never rotated holds every line
+ * it was ever given.
+ */
+export function readEventLogResult(file: string, query: EventLogQuery = {}): Readonly<{ lines: string[]; complete: boolean }> {
+  const older = readCappedFile(`${file}.1`);
+  const current = readCappedFile(file);
+  const all = [older.text, current.text].flatMap((text) => text.split("\n")).filter((line) => line !== "");
+  const lines = readEventLog(file, query);
+  let complete = older.whole && current.whole;
+  const since = query.since === undefined ? undefined : Date.parse(query.since);
+  if (older.present && since !== undefined) {
+    const oldest = all[0] === undefined ? Number.NaN : Date.parse(all[0].slice(0, all[0].indexOf(" ")));
+    if (!(oldest <= since)) complete = false;
+  }
+  if (lines.length >= Math.min(query.tail ?? EVENT_LOG_QUERY_MAX_LINES, EVENT_LOG_QUERY_MAX_LINES) && query.tail === undefined) complete = false;
+  return { lines, complete };
 }
 
 /** Reads both files, oldest first, filtered; at most `EVENT_LOG_QUERY_MAX_LINES` lines. */

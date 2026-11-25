@@ -122,6 +122,14 @@ export type HeadlessRunDeps = Readonly<{
   setTimer: (ms: number, fire: () => void) => () => void;
   now: () => Date;
   stdout: (line: string) => void;
+  /**
+   * Whether the run lock records the allocated session (default true). A
+   * Docker session container can outlive its holder, so a dead holder's lock
+   * is reclaimed only once Docker proves the container gone; a VM ends with
+   * its CLI's daemon connection (spec VM-PD-4a), so the VM backend records
+   * none.
+   */
+  recordSessionInLock?: boolean;
 }>;
 
 const DEFAULT_DEPS: HeadlessRunDeps = Object.freeze({
@@ -429,7 +437,7 @@ async function runUnderLock(input: RunInput): Promise<number> {
               observer: {
                 allocated: (allocated) => {
                   session.sessionId = allocated.sessionId;
-                  lock.recordSession(allocated);
+                  if (deps.recordSessionInLock !== false) lock.recordSession(allocated);
                 },
                 containerCreated: (containerId) => {
                   session.containerId = containerId;

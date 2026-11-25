@@ -74,7 +74,6 @@ import {
   RUNTIME_BACKEND_OPERATIONS,
   runtimeBackend,
   selectRuntimeBackend,
-  type RuntimeBackend,
 } from "./backend.ts";
 import { dockerRuntimeBackend } from "./backend-docker.ts";
 import { VM_BACKEND_BUILT_OPERATIONS } from "../vm/vm-backend.ts";
@@ -215,38 +214,12 @@ describe("backend selection", () => {
   });
 });
 
-// The VM operations not built yet (plan S2). Each later WP moves names from
-// this list to VM_BACKEND_BUILT_OPERATIONS (vm/vm-backend.ts).
-// WP6.4 built the lifecycle and observation operations; WP6.5 builds the rest.
-const VM_REFUSED_OPERATIONS = [
-  "startSession",
-  "inspectActiveSessions",
-  "proxyStatusFile",
-  "forward",
-  "vnc",
-  "mcpCallback",
-] as const;
-
-describe("VM backend: operations not built yet (S2)", () => {
-  it("built and refused operations split the interface exactly", () => {
-    expect([...VM_REFUSED_OPERATIONS, ...VM_BACKEND_BUILT_OPERATIONS].sort()).toEqual([...RUNTIME_BACKEND_OPERATIONS].sort());
-  });
-
-  it.each([...VM_REFUSED_OPERATIONS])("%s refuses at once, naming RUNFREE_BACKEND=docker, with no Docker call, process or file write", (operation) => {
-    const vm: RuntimeBackend = createVmRuntimeBackend();
-    const writes = recordFsWrites();
-    const method = vm[operation] as (...args: unknown[]) => unknown;
-    // Arguments that would make the Docker implementation act; the stub must
-    // not look at them.
-    const context = { projectRoot: "/nonexistent", project: {}, runtimeRoot: "/nonexistent", env: {} };
-    const error = thrown(() => method(context, {}, { force: true, verbose: true }));
-    expect(error).toBeInstanceOf(CliError);
-    expect((error as Error).message).toContain("the VM backend is not built yet");
-    expect((error as Error).message).toContain(operation);
-    expect((error as Error).message).toContain("RUNFREE_BACKEND=docker");
-    expect(seams.dockerCalls).toEqual([]);
-    expect(seams.processCalls).toEqual([]);
-    expect(writes).toEqual([]);
+// S2 (WP6.1 to WP6.5): the VM backend now builds every operation of the
+// interface. That no session op falls back to Docker is proved in
+// vm/vm-backend.test.ts ("session ops never fall back to Docker").
+describe("VM backend: every operation built (S2)", () => {
+  it("the built list is the whole interface", () => {
+    expect([...VM_BACKEND_BUILT_OPERATIONS].sort()).toEqual([...RUNTIME_BACKEND_OPERATIONS].sort());
   });
 
   it("runfree deps (outside the interface) refuses on the VM backend before any runtime context, Docker call, process or file write", async () => {
@@ -261,17 +234,4 @@ describe("VM backend: operations not built yet (S2)", () => {
     expect(writes).toEqual([]);
   });
 
-  it("an interactive start on the VM backend never falls back to the Docker session launch", () => {
-    selectRuntimeBackend({ RUNFREE_BACKEND: "vm" });
-    const error = thrown(() => runtimeBackend().startSession({
-      mode: "interactive",
-      context: {} as never,
-      io: {} as never,
-      agent: "claude",
-      options: { quiet: false, verbose: false },
-    }));
-    expect((error as Error).message).toMatch(/VM backend is not built yet.*startSession.*RUNFREE_BACKEND=docker/s);
-    expect(seams.dockerCalls).toEqual([]);
-    expect(seams.processCalls).toEqual([]);
-  });
 });
