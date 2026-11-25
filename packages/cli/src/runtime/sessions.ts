@@ -121,6 +121,13 @@ export type RebuildOptions = {
    * lifecycle lock itself. The caller must dispose an untaken handoff.
    */
   launchHandoff?: boolean;
+  /**
+   * The start is `runfree up`: like a session launch (`launch`), its
+   * source-truth credential sync waits out a control lock another launch
+   * holds instead of refusing at once. Policy, admin, and recovery starts
+   * leave it unset and keep failing fast.
+   */
+  controlLockWait?: boolean;
 };
 
 export type CreateSessionMetadataOptions = {

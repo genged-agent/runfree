@@ -422,6 +422,16 @@ describe("runCommandApp parser", () => {
     expect(refusal.message.endsWith("the runtime did not start")).toBe(true);
   });
 
+  test("runfree up asks its start to wait out a busy control lock, as a session launch does", async () => {
+    const seen: unknown[] = [];
+    const status = await runUp({} as RuntimeContext, {}, async (_context, _io, _removeExisting, options) => {
+      seen.push(options);
+      return 0;
+    });
+    expect(status).toBe(0);
+    expect(seen).toEqual([expect.objectContaining({ controlLockWait: true })]);
+  });
+
   test("the rebind remedy does not classify a plain Error by message text", async () => {
     const plain = new Error("proved candidate control-plane authority contradicts the rebind journal");
     await expect(runUp(

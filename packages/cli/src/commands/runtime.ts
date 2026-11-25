@@ -60,7 +60,7 @@ export async function runUp(
     subject: "The runtime did not start",
     final: "the runtime did not start",
     verbose: options.verbose === true,
-  }, () => start(rc, nodeRuntimeIO, false, options));
+  }, () => start(rc, nodeRuntimeIO, false, { ...options, controlLockWait: true }));
   if (status !== 0 || options.auditDurationMs === undefined) return status;
   return runtimeBackend().audit({ kind: "enable", options }, rc, nodeRuntimeIO);
 }

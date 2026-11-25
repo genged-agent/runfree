@@ -386,3 +386,60 @@ describe("no widening test hooks in production source (S10)", () => {
     }
   });
 });
+
+describe("scratch folder (VM-AG-1, M1): the agent QEMU's snapshot layer on host disk", () => {
+  const SCRATCH = `${SESSION}/scratch`;
+  const agentQemu = (scratchDir?: string) =>
+    qemuProfile({
+      side: SESSION_SIDE,
+      folders: FOLDERS,
+      accel: "kvm",
+      bootFiles: [`${ASSETS}/kernel/vmlinuz`],
+      roDisks: ["/home/u/.cache/runfree/vm-disks/sha256-x.img"],
+      socketDirs: [],
+      serverSocketDir: SESSION,
+      ...(scratchDir === undefined ? {} : { scratchDir }),
+    });
+
+  test("the agent QEMU takes its session folder's scratch/ under its socket folder; argv carries --scratch once", () => {
+    const p = agentQemu(SCRATCH);
+    expect(p.scratch).toBe(SCRATCH);
+    expect(p.sock).toEqual([SESSION]);
+    const argv = confineArgv({ rfconfine: "/x/rfconfine", parentPid: 7, profile: p, command: [QEMU_BINARY] });
+    expect(argv.slice(0, 5)).toEqual(["/x/rfconfine", "run", "7", "--scratch", SCRATCH]);
+    expect(argv.filter((a) => a === "--scratch")).toHaveLength(1);
+  });
+
+  test("without a scratch folder no flag is emitted (virtiofsd, the proxy, the converter and the dialer keep the tmpfs)", () => {
+    const profiles = [...Object.values(agentProfiles()), agentQemu()];
+    for (const p of profiles) {
+      expect(p.scratch).toBeUndefined();
+      expect(confineArgv({ rfconfine: "/x/rfconfine", parentPid: 7, profile: p, command: ["/bin/x"] })).not.toContain("--scratch");
+    }
+  });
+
+  test("only a session's QEMU may take one: refused for virtiofsd, the dialer, an unnamed helper and the proxy side", () => {
+    const base = { ro: [], rw: [], dev: [], shares: [], scratch: SCRATCH };
+    for (const helper of ["virtiofsd", "dialer", undefined] as const) {
+      expect(() => assertProfileShape({ ...base, ...(helper === undefined ? {} : { helper }) })).toThrow(/only the agent QEMU takes a scratch folder/);
+    }
+    expect(() => assertProfileShape({ ...base, helper: "dialer", net: "host" })).toThrow(/scratch/);
+    expect(() => assertAuthoritySocketRule({ ...base, helper: "qemu", scratch: `${FOLDERS.proxyDir}/scratch` }, PROXY_SIDE, FOLDERS)).toThrow(/only a session's QEMU takes a scratch folder/);
+  });
+
+  test("it must be inside the session's own folder, and overlaps nothing but a socket folder strictly above it", () => {
+    expect(() => agentQemu(`${OTHER_SESSION}/scratch`)).toThrow(/outside the helper's own folder/);
+    expect(() => agentQemu(`${FOLDERS.vmDir}/scratch`)).toThrow(/outside the helper's own folder/);
+    expect(() => agentQemu(SESSION)).toThrow(/overlap/);
+    expect(() => agentQemu("/scratch")).toThrow(/reserved/);
+    expect(() => agentQemu("scratch")).toThrow(/absolute and normalized/);
+    const q = { helper: "qemu" as const, ro: [], rw: [], dev: [], shares: [], scratch: SCRATCH };
+    for (const field of ["ro", "rw", "dev"] as const) {
+      expect(() => assertProfileShape({ ...q, [field]: [SESSION] })).toThrow(/overlap/);
+      expect(() => assertProfileShape({ ...q, [field]: [`${SCRATCH}/a`] })).toThrow(/overlap/);
+    }
+    expect(() => assertProfileShape({ ...q, sock: [`${SCRATCH}/a`] })).toThrow(/overlap/);
+    expect(() => assertProfileShape({ ...q, shares: [{ name: "w", hostPath: SESSION, readOnly: false }] })).toThrow(/overlap/);
+    expect(() => assertProfileShape({ ...q, sock: [SESSION] })).not.toThrow();
+  });
+});

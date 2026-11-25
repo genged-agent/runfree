@@ -6,7 +6,7 @@
 //
 //   1. the image ID is a full `sha256:<64 hex>` (never a tag: the cache key is
 //      exactly what is exported, S14)
-//   2. cache hit (`<state>/images/<hex>.ext4`) → done
+//   2. cache hit (`<state>/vm-images/<hex>.ext4`) → done
 //   3. reclaim: temp files and converter folders of a dead converter run, and
 //      the `runfree.image-converter` containers whose owner process is gone
 //   4. `docker image inspect` of that ID: its size and its config (env,
@@ -50,7 +50,11 @@ import { gcImageDisks } from "./disk-cache.ts";
 import { procStartTime, readPidFile, writePidFile } from "./projectd/state.ts";
 import { imageConfigPath, parseImageConfig, readImageConfig, type VmImageConfig, writeImageConfig } from "./session-env.ts";
 
-export const IMAGES_FOLDER = "images";
+/**
+ * Not `images`: that is the legacy image inbox name, which inbox.ts moves into
+ * `<state>/inbox` (shared into the agent at /runfree/inbox).
+ */
+export const IMAGES_FOLDER = "vm-images";
 /** VM-IC-5: the proposed limit. */
 export const CONVERTER_TIME_LIMIT_MS = 10 * 60_000;
 const GIB = 1024 * 1024 * 1024;
@@ -244,7 +248,7 @@ function safeList(dir: string): string[] {
   }
 }
 
-/** `<state>/images`, 0700, a real folder owned by this user. */
+/** `<state>/vm-images`, 0700, a real folder owned by this user. */
 function ensureImagesDir(stateDir: string): string {
   const dir = imagesDir(stateDir);
   try {
@@ -293,7 +297,7 @@ export type ImageConvertResult = Readonly<{ disk: string; converted: boolean; co
 
 export class ConverterTimeLimitError extends CliError {}
 
-/** Converts the image to `<state>/images/<hex>.ext4`, or returns the cached disk. */
+/** Converts the image to `<state>/vm-images/<hex>.ext4`, or returns the cached disk. */
 export async function convertImage(o: ImageConvertOptions, deps: ImageConvertDeps = DEFAULT_IMAGE_CONVERT_DEPS): Promise<ImageConvertResult> {
   const hex = parseImageId(o.imageId);
   const timeLimitMs = o.timeLimitMs ?? CONVERTER_TIME_LIMIT_MS;

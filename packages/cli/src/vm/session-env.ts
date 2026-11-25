@@ -4,7 +4,7 @@
 // The session env is today's Docker session env, so both backends give the
 // agent the same names and values except where the VM is different:
 //
-//   image Config.Env ─┐ (recorded at conversion, <state>/images/<hex>.config.json)
+//   image Config.Env ─┐ (recorded at conversion, <state>/vm-images/<hex>.config.json)
 //   Docker template   ├─▶ merged, later wins ─▶ exec S frame, uid 1000, project root
 //   VM overrides      ┘   PROXY_IP=127.0.0.1, *_PROXY=http://127.0.0.1:61080,
 //                         probe and relay port envs = 61080
@@ -164,7 +164,7 @@ export function parseImageConfig(imageId: string, config: unknown): VmImageConfi
   return Object.freeze({ version: 1, imageId, env: Object.freeze(checked), user, workingDir });
 }
 
-/** `<state>/images/<hex>.config.json`, next to the converted disk `<hex>.ext4`. */
+/** `<state>/vm-images/<hex>.config.json`, next to the converted disk `<hex>.ext4`. */
 export function imageConfigPath(imagesDir: string, imageId: string): string {
   if (!IMAGE_ID.test(imageId)) refuseImage(imageId, "not a full image ID");
   return path.join(imagesDir, `${imageId.slice("sha256:".length)}.config.json`);

@@ -43,14 +43,17 @@ function canary(dir: string): string {
 }
 
 describe("claim (VM-PD-1a, S1)", () => {
-  test("one mkdir of s-<slot>-<6 hex> directly in vm/, 0700, with its fs/ and f/ folders", () => {
+  test("one mkdir of s-<slot>-<6 hex> directly in vm/, 0700, with its fs/, f/ and scratch/ folders", () => {
     const f = folders();
     const folder = f.claim(7);
     expect(folder.name).toMatch(/^s-7-[0-9a-f]{6}$/);
     expect(path.dirname(folder.path)).toBe(vmDir);
     const stat = fs.lstatSync(folder.path);
     expect(stat.isDirectory() && (stat.mode & 0o7777) === 0o700).toBe(true);
-    expect(fs.readdirSync(folder.path).sort()).toEqual(["f", "fs"]);
+    expect(fs.readdirSync(folder.path).sort()).toEqual(["f", "fs", "scratch"]);
+    // VM-AG-1 (M1): the agent QEMU's snapshot layer, on host disk, private.
+    const scratch = fs.lstatSync(path.join(folder.path, "scratch"));
+    expect(scratch.isDirectory() && (scratch.mode & 0o7777) === 0o700).toBe(true);
     expect([...f.live]).toEqual([folder.name]);
   });
 

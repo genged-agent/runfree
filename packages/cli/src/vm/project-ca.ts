@@ -16,8 +16,16 @@
 //   both valid (owner, regular single-link, the cert a CA, the key its key) ─▶ keep
 //   neither                                                               ─▶ create
 //   key only (a creation cut between the two writes: the key goes first)  ─▶ create both again
-//   cert only, an invalid pair                                            ─▶ refuse, naming the files to remove
-//   a link, a hard link, a folder or special file, another owner          ─▶ refuse
+//   cert only, an invalid pair                                            ─▶ refuse, naming `runfree destroy`
+//   a link, a hard link, a special file, another owner                    ─▶ refuse, naming `runfree destroy`
+//   a folder at a CA name                                                 ─▶ refuse, naming the folder to remove
+//
+// Reclaim (Phase 7.1 L2): `runfree destroy` clears a broken or partial pair
+// (`clearBrokenProjectCa`), never a valid one. Link checks first: the CA
+// folders must be real folders (never followed); then only the two known
+// names are removed, each by `unlink` of the name itself (a link goes as the
+// link, a hard link loses this name only). A folder at a CA name is never
+// walked: it is reported for removal by hand.
 //
 // Each file is created by link(2) from a 0600/0644 temp file, so it appears
 // whole or not at all, and an existing name is never overwritten (EEXIST).
@@ -26,9 +34,12 @@ import crypto, { webcrypto } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
+// Must stay before `@peculiar/x509` (see the module).
+import "./reflect-metadata-polyfill.ts";
 import * as x509 from "@peculiar/x509";
 
 import { CliError } from "../errors.ts";
+import { remedy } from "../remedies.ts";
 import { ensureSafeProjectDir } from "../safe-fs.ts";
 import { projectCaPaths, readProjectCa } from "./projectd/proxy-authority.ts";
 
@@ -82,13 +93,17 @@ export async function generateProjectCa(now: Date = new Date()): Promise<Project
 
 type Slot = "absent" | "file";
 
+/** The reclaim every refusal but a folder names (L2). */
+const CLEAR = `Run \`${remedy.destroy()}\` to clear it, then run \`runfree\` again (a new CA is created; running sessions keep the old one until they end).`;
+
 /** What is at one CA path: nothing, or a regular single-link file of this user; anything else refuses. */
 function slot(file: string, uid: number): Slot {
   const st = fs.lstatSync(file, { throwIfNoEntry: false });
   if (st === undefined) return "absent";
   if (st.isSymbolicLink() || !st.isFile() || st.nlink !== 1 || st.uid !== uid) {
     const kind = st.isSymbolicLink() ? "a link" : !st.isFile() ? "not a regular file" : st.nlink !== 1 ? `a file with ${st.nlink} hard links` : "owned by another user";
-    throw new CliError(`refusing to use the project proxy CA: ${file} is ${kind}. Remove it yourself, then run \`runfree\` again (a new CA is created).`);
+    if (st.isDirectory()) throw new CliError(`refusing to use the project proxy CA: ${file} is a folder; remove it yourself, then run \`runfree\` again (a new CA is created).`);
+    throw new CliError(`refusing to use the project proxy CA: ${file} is ${kind}. ${CLEAR}`);
   }
   return "file";
 }
@@ -133,12 +148,11 @@ export async function ensureProjectProxyCa(stateDir: string, deps: ProjectCaDeps
       readProjectCa(stateDir, deps.uid);
       return "kept";
     } catch (error) {
-      throw new CliError(`refusing to use the project proxy CA: ${(error as Error).message.replace(/^refusing to start the proxy VM: /, "")}. `
-        + `Remove ${paths.cert} and ${paths.key}, then run \`runfree\` again (a new CA is created; running sessions keep the old one until they end).`);
+      throw new CliError(`refusing to use the project proxy CA: ${(error as Error).message.replace(/^refusing to start the proxy VM: /, "")}. ${CLEAR}`);
     }
   }
   if (cert === "file") {
-    throw new CliError(`refusing to use the project proxy CA: ${paths.cert} exists without its key ${paths.key}. Remove ${paths.cert}, then run \`runfree\` again (a new CA is created).`);
+    throw new CliError(`refusing to use the project proxy CA: ${paths.cert} exists without its key ${paths.key}. ${CLEAR}`);
   }
   // Neither, or the key of a creation cut before its certificate: create both.
   const pair = await deps.generate();
@@ -147,4 +161,67 @@ export async function ensureProjectProxyCa(stateDir: string, deps: ProjectCaDeps
   createWhole(paths.cert, pair.cert, 0o644);
   readProjectCa(stateDir, deps.uid);
   return "created";
+}
+
+export type ClearedProjectCa =
+  | Readonly<{ kind: "none" }>
+  | Readonly<{ kind: "kept" }>
+  | Readonly<{ kind: "cleared"; removed: readonly string[] }>
+  /** Something there could not be cleared without following a link or walking a folder. */
+  | Readonly<{ kind: "left"; reason: string; removed: readonly string[] }>;
+
+/**
+ * `runfree destroy` (L2): clears a broken or partial CA pair so the next
+ * start creates a fresh one; a valid pair is kept. The CA folders are
+ * checked first (`lstat`: a link or a non-folder stops the step, nothing
+ * below it is touched); then only the two known names go, each by `unlink`
+ * of the name itself. A folder at a CA name is left and reported. Never
+ * throws for what it finds; the caller prints the result.
+ */
+export function clearBrokenProjectCa(stateDir: string, uid: number, read: (stateDir: string, uid: number) => unknown = readProjectCa): ClearedProjectCa {
+  try {
+    return clearBroken(stateDir, uid, read);
+  } catch (error) {
+    // Never throws: an fs error mid-way is reported, the pair is not guessed at.
+    return { kind: "left", reason: `could not check the project proxy CA: ${(error as Error).message}`, removed: [] };
+  }
+}
+
+function clearBroken(stateDir: string, uid: number, read: (stateDir: string, uid: number) => unknown): ClearedProjectCa {
+  const paths = projectCaPaths(stateDir);
+  const root = path.dirname(path.dirname(paths.key));
+  const dirs = [root, path.dirname(paths.key), path.dirname(paths.cert)];
+  for (const dir of dirs) {
+    const st = fs.lstatSync(dir, { throwIfNoEntry: false });
+    if (st === undefined) continue;
+    if (st.isSymbolicLink() || !st.isDirectory()) return { kind: "left", reason: `${dir} is a link or not a folder; remove it yourself`, removed: [] };
+  }
+  const present = [paths.key, paths.cert].filter((f) => fs.lstatSync(f, { throwIfNoEntry: false }) !== undefined);
+  if (present.length === 0) return { kind: "none" };
+  if (present.length === 2) {
+    // Only a validation verdict (a CliError from the checks) counts as broken;
+    // any other error (EIO, EMFILE, EACCES) is thrown and reported, nothing removed.
+    try {
+      if (slot(paths.key, uid) === "file" && slot(paths.cert, uid) === "file") {
+        read(stateDir, uid);
+        return { kind: "kept" };
+      }
+    } catch (error) {
+      if (!(error instanceof CliError)) throw error;
+    }
+  }
+  const removed: string[] = [];
+  for (const file of present) {
+    const st = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (st === undefined) continue;
+    if (st.isDirectory()) return { kind: "left", reason: `${file} is a folder; remove it yourself`, removed };
+    try {
+      fs.unlinkSync(file);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw error;
+    }
+    removed.push(file);
+  }
+  return { kind: "cleared", removed };
 }

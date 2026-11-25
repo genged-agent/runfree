@@ -14,18 +14,23 @@ const event = (sessionId: string) => `2026-11-25T10:00:01.000Z ${APPROVAL_HEADLE
 
 function deps(reply: ProjectdReply | Error, present = true) {
   const calls: Array<Record<string, unknown>> = [];
+  const projects: unknown[] = [];
   return {
     calls,
+    projects,
     deps: {
       lifecycle: {
-        credentials: () => ({
-          daemonPresent: () => present,
-          call: (request: Record<string, unknown>) => {
-            calls.push(request);
-            if (reply instanceof Error) throw reply;
-            return reply;
-          },
-        }),
+        credentials: (project?: unknown) => {
+          projects.push(project);
+          return {
+            daemonPresent: () => present,
+            call: (request: Record<string, unknown>) => {
+              calls.push(request);
+              if (reply instanceof Error) throw reply;
+              return reply;
+            },
+          };
+        },
       },
     } as never,
   };
@@ -36,6 +41,14 @@ describe("vmCountHeadlessDenials", () => {
     const d = deps({ ok: true, complete: true, lines: [event(SESSION), event("rf-20261125-other1"), `2026-11-25T10:00:02.000Z noise ${APPROVAL_HEADLESS_DENIED_EVENT_PREFIX}{}`, event(SESSION)] });
     expect(vmCountHeadlessDenials(d.deps, context, "2026-11-25T09:59:00.000Z", SESSION)).toBe(2);
     expect(d.calls[0]).toMatchObject({ op: "logs", since: "2026-11-25T09:59:00.000Z" });
+  });
+
+  test("reads the run's own project daemon: the transport is bound to the run's context, not the process's ambient project", () => {
+    // A headless run counts after its session, outside any admin state; an
+    // unbound transport finds the daemon of the CLI's package root, not the run's.
+    const d = deps({ ok: true, complete: true, lines: [event(SESSION)] });
+    expect(vmCountHeadlessDenials(d.deps, context, "2026-11-25T09:59:00.000Z", SESSION)).toBe(1);
+    expect(d.projects).toEqual([context]);
   });
 
   test("unreadable, malformed, or at the query bound: null (unverified), never 0", () => {

@@ -5,6 +5,7 @@ import { Readable } from "node:stream";
 
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 
+import { ensureInbox } from "../inbox.ts";
 import type { VmFolders } from "./confine.ts";
 import type { ConverterVmStart, ExtractResult } from "./converter-vm.ts";
 import {
@@ -50,6 +51,24 @@ beforeEach(() => {
 });
 afterEach(() => {
   fs.rmSync(root, { recursive: true, force: true });
+});
+
+test("the converted-disk cache is not the legacy image inbox: a later inbox setup neither moves it nor warns", () => {
+  // The project inbox is <state>/inbox, and inbox.ts moves a legacy
+  // <state>/images folder into it. The cache must not sit at that name, or
+  // the first session after a conversion (a rebuild runs one before any
+  // session) would share the converted disks into the agent at /runfree/inbox.
+  const cache = imagesDir(folders.stateDir);
+  fs.mkdirSync(cache, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(cache, `${HEX}.ext4`), "disk");
+  const inbox = path.join(folders.stateDir, "inbox");
+  const warnings: string[] = [];
+
+  ensureInbox(inbox, (line) => warnings.push(line));
+
+  expect(fs.readFileSync(path.join(cache, `${HEX}.ext4`), "utf8")).toBe("disk");
+  expect(fs.readdirSync(inbox)).toEqual([]);
+  expect(warnings).toEqual([]);
 });
 
 type Fakes = {

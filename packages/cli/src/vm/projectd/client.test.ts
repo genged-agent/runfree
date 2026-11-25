@@ -12,6 +12,7 @@ import {
   ensureProjectd,
   type EnsureOptions,
   connectProjectd,
+  connectSocket,
   PROJECTD_HELLO_TIMEOUT_MS,
   ProjectdHungError,
   PROJECTD_ENV_ALLOWLIST,
@@ -217,6 +218,25 @@ describe("stop", () => {
     expect(await stopProjectd(paths, { build: "b", force: false })).toEqual({ kind: "stopped" });
     expect(await d.exited).toBe(0);
     expect(fs.existsSync(paths.socket)).toBe(false);
+  });
+
+  test("a connect reset while the daemon closes its socket is a stop in progress, not a failure (it retries until the socket is gone)", async () => {
+    const d = await inProcessDaemon();
+    let resets = 0;
+    const result = await stopProjectd(paths, { build: "b", force: false }, {
+      sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+      // A connect that lands while the listener closes is reset (seen in the live suite).
+      connectSocket: async (socketPath) => {
+        if (resets < 2) {
+          resets += 1;
+          throw Object.assign(new Error(`connect ECONNRESET ${socketPath}`), { code: "ECONNRESET" });
+        }
+        return connectSocket(socketPath);
+      },
+    });
+    expect(result).toEqual({ kind: "stopped" });
+    expect(resets).toBe(2);
+    expect(await d.exited).toBe(0);
   });
 
   test("hung daemon without --force: the hung refusal, nothing killed", async () => {

@@ -7,6 +7,9 @@
 //       fs/                   virtiofsd's own socket folder (fs/s)
 //       f/<share>/<file>      single-file shares (VM-AG-5a): a folder holding only that file
 //       console               this boot's console file
+//       scratch/              0700, the agent QEMU's `/scratch` (rfconfine
+//                             `--scratch`): its snapshot=on layer, a `vl.*`
+//                             file QEMU unlinks at once (VM-AG-1, M1)
 //
 // The folder is always a direct child of `vm/` with a name that cannot be the
 // proxy folder (`proxy`), the dialer folder or `projectd.sock`, so a session
@@ -32,6 +35,8 @@ const TRASH_PATTERN = /^\.trash-[0-9a-f]{1,32}$/;
 /** Single-file shares, inside the session folder (VM-AG-5a). */
 export const FILE_SHARES_FOLDER = "f";
 export const SESSION_CONSOLE_FILE = "console";
+/** The agent QEMU's scratch folder (its TMPDIR, rfconfine `--scratch`), inside the session folder (VM-AG-1). */
+export const SESSION_SCRATCH_FOLDER = "scratch";
 
 export type SessionFolder = Readonly<{ name: string; path: string; dev: number; ino: number }>;
 
@@ -187,7 +192,7 @@ export class SessionFolders {
     return new Set(this.#live.keys());
   }
 
-  /** One `mkdir` of a fresh `s-<slot>-<6 hex>` (0700) and its `fs/` and `f/` folders; an existing name refuses. */
+  /** One `mkdir` of a fresh `s-<slot>-<6 hex>` (0700) and its `fs/`, `f/` and `scratch/` folders; an existing name refuses. */
   claim(slot: number): SessionFolder {
     const name = sessionVmFolderName(slot, this.#d.randomBytes(3).toString("hex"));
     const dir = path.join(this.vmDir, name);
@@ -204,7 +209,7 @@ export class SessionFolders {
     const folder: SessionFolder = Object.freeze({ name, path: dir, dev: stat.dev, ino: stat.ino });
     this.#live.set(name, folder);
     try {
-      for (const sub of ["fs", FILE_SHARES_FOLDER]) fs.mkdirSync(path.join(dir, sub), { mode: 0o700 });
+      for (const sub of ["fs", FILE_SHARES_FOLDER, SESSION_SCRATCH_FOLDER]) fs.mkdirSync(path.join(dir, sub), { mode: 0o700 });
     } catch (error) {
       this.release(folder);
       throw error;

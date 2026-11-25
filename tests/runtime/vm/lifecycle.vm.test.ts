@@ -27,6 +27,7 @@ import { connectProjectd, stopProjectd } from "../../../packages/cli/src/vm/proj
 import { OAUTH_DISK_FILE } from "../../../packages/cli/src/vm/projectd/oauth-disk.ts";
 import type { VmDaemon } from "../../../packages/cli/src/vm/vm-backend.ts";
 import {
+  agentRootDiskWrites,
   projectVmHelperPids,
   randomTrashHex,
   residentBytes,
@@ -72,6 +73,7 @@ describe("VM lifecycle and observation on the real daemon and proxy VM", () => {
       lockBlocker: () => "test",
       helperPids: projectVmHelperPids,
       residentBytes,
+      rootDiskWrites: agentRootDiskWrites,
       verbose: async (_context, name, on) => {
         const daemon = await connect();
         if (daemon === undefined) return false;
@@ -85,6 +87,9 @@ describe("VM lifecycle and observation on the real daemon and proxy VM", () => {
       },
       credentials: () => {
         throw new Error("test: no sync one-shot here");
+      },
+      prepareControls: () => {
+        throw new Error("test: up is not run here");
       },
       sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
       randomHex: randomTrashHex,

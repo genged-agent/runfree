@@ -8,7 +8,7 @@ import path from "node:path";
 
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 
-import { ensureProjectProxyCa, generateProjectCa, type ProjectCaPem } from "./project-ca.ts";
+import { clearBrokenProjectCa, ensureProjectProxyCa, generateProjectCa, type ProjectCaPem } from "./project-ca.ts";
 import { projectCaPaths, readProjectCa } from "./projectd/proxy-authority.ts";
 
 const uid = process.getuid?.() ?? 0;
@@ -63,9 +63,9 @@ describe("ensureProjectProxyCa", () => {
     const p = projectCaPaths(stateDir);
     fs.mkdirSync(path.dirname(p.cert), { recursive: true });
     fs.writeFileSync(p.cert, real.cert, { mode: 0o644 });
-    await expect(ensureProjectProxyCa(stateDir, deps())).rejects.toThrow(/exists without its key .* Remove .*proxy-ca\.crt, then run `runfree` again/);
+    await expect(ensureProjectProxyCa(stateDir, deps())).rejects.toThrow(/exists without its key .* Run `runfree destroy` to clear it/);
     expect(generated).toBe(0);
-    fs.rmSync(p.cert);
+    expect(clearBrokenProjectCa(stateDir, uid)).toEqual({ kind: "cleared", removed: [p.cert] });
     expect(await ensureProjectProxyCa(stateDir, deps())).toBe("created");
   });
 
@@ -76,9 +76,11 @@ describe("ensureProjectProxyCa", () => {
     fs.mkdirSync(path.dirname(p.cert), { recursive: true });
     fs.writeFileSync(p.key, other.key, { mode: 0o600 });
     fs.writeFileSync(p.cert, real.cert, { mode: 0o644 });
-    await expect(ensureProjectProxyCa(stateDir, deps())).rejects.toThrow(/is not the key of .* Remove .* and .*, then run `runfree` again/);
+    await expect(ensureProjectProxyCa(stateDir, deps())).rejects.toThrow(/is not the key of .* Run `runfree destroy` to clear it/);
     expect(fs.readFileSync(p.key, "utf8")).toBe(other.key);
     expect(generated).toBe(0);
+    expect(clearBrokenProjectCa(stateDir, uid)).toEqual({ kind: "cleared", removed: [p.key, p.cert] });
+    expect(await ensureProjectProxyCa(stateDir, deps())).toBe("created");
   });
 
   test.each(["key", "cert"] as const)("a symlink, hard link or folder at the %s path refuses before any write", async (which) => {
@@ -93,7 +95,7 @@ describe("ensureProjectProxyCa", () => {
       () => fs.mkdirSync(target),
     ]) {
       plant();
-      await expect(ensureProjectProxyCa(stateDir, deps())).rejects.toThrow(/refusing to use the project proxy CA: .*(a link|hard links|not a regular file)/);
+      await expect(ensureProjectProxyCa(stateDir, deps())).rejects.toThrow(/refusing to use the project proxy CA: .*(a link|hard links|not a regular file|a folder)/);
       expect(generated).toBe(0);
       expect(fs.readFileSync(outside, "utf8")).toBe("x");
       fs.rmSync(target, { recursive: true, force: true });
@@ -108,6 +110,84 @@ describe("ensureProjectProxyCa", () => {
       await expect(ensureProjectProxyCa(stateDir, deps())).rejects.toThrow();
       expect(fs.readdirSync(elsewhere)).toEqual([]);
       expect(generated).toBe(0);
+    } finally {
+      fs.rmSync(elsewhere, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("clearBrokenProjectCa (runfree destroy, L2)", () => {
+  test("a valid pair, or none, is left as it is", async () => {
+    expect(clearBrokenProjectCa(stateDir, uid)).toEqual({ kind: "none" });
+    await ensureProjectProxyCa(stateDir, deps());
+    const p = projectCaPaths(stateDir);
+    const before = fs.readFileSync(p.key, "utf8");
+    expect(clearBrokenProjectCa(stateDir, uid)).toEqual({ kind: "kept" });
+    expect(fs.readFileSync(p.key, "utf8")).toBe(before);
+  });
+
+  test.each(["key", "cert"] as const)("a symlink or hard link at the %s path goes as the name itself; its target keeps its bytes; reclaim: a fresh pair", async (which) => {
+    const p = projectCaPaths(stateDir);
+    const target = p[which];
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    const outside = path.join(stateDir, "outside");
+    fs.writeFileSync(outside, "x");
+    for (const plant of [() => fs.symlinkSync(outside, target), () => fs.linkSync(outside, target)]) {
+      plant();
+      await expect(ensureProjectProxyCa(stateDir, deps())).rejects.toThrow(/Run `runfree destroy` to clear it/);
+      expect(clearBrokenProjectCa(stateDir, uid)).toEqual({ kind: "cleared", removed: [target] });
+      expect(fs.lstatSync(target, { throwIfNoEntry: false })).toBeUndefined();
+      expect(fs.readFileSync(outside, "utf8")).toBe("x");
+    }
+    expect(await ensureProjectProxyCa(stateDir, deps())).toBe("created");
+  });
+
+  test("a read error that is not a validation verdict (EIO, EMFILE, EACCES) never clears a pair: reported, both kept", async () => {
+    await ensureProjectProxyCa(stateDir, deps());
+    const p = projectCaPaths(stateDir);
+    for (const code of ["EIO", "EMFILE", "EACCES"]) {
+      const failing = () => {
+        throw Object.assign(new Error(`${code}: transient`), { code });
+      };
+      const r = clearBrokenProjectCa(stateDir, uid, failing);
+      expect(r.kind).toBe("left");
+      expect(r.kind === "left" ? r.reason : "").toMatch(new RegExp(`could not check the project proxy CA: ${code}`));
+      expect([fs.existsSync(p.key), fs.existsSync(p.cert)]).toEqual([true, true]);
+    }
+  });
+
+  test("a name that goes away meanwhile does not throw (destroy goes on)", async () => {
+    const p = projectCaPaths(stateDir);
+    fs.mkdirSync(path.dirname(p.key), { recursive: true });
+    fs.mkdirSync(path.dirname(p.cert), { recursive: true });
+    fs.writeFileSync(p.key, "bad", { mode: 0o600 });
+    fs.writeFileSync(p.cert, "bad", { mode: 0o644 });
+    const vanishing = () => {
+      fs.rmSync(p.cert);
+      return readProjectCa(stateDir, uid);
+    };
+    expect(clearBrokenProjectCa(stateDir, uid, vanishing)).toEqual({ kind: "cleared", removed: [p.key] });
+  });
+
+  test("a folder at a CA name is not walked or removed: reported for removal by hand", async () => {
+    const p = projectCaPaths(stateDir);
+    fs.mkdirSync(path.join(p.key, "inside"), { recursive: true });
+    await expect(ensureProjectProxyCa(stateDir, deps())).rejects.toThrow(/is a folder; remove it yourself/);
+    const r = clearBrokenProjectCa(stateDir, uid);
+    expect(r.kind).toBe("left");
+    expect(fs.existsSync(path.join(p.key, "inside"))).toBe(true);
+  });
+
+  test("a linked CA folder is never followed: nothing behind it is removed", () => {
+    const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), "runfree-ca-elsewhere-"));
+    try {
+      fs.writeFileSync(path.join(elsewhere, "proxy-ca.key"), "k");
+      fs.mkdirSync(path.join(stateDir, "proxy-ca"));
+      fs.symlinkSync(elsewhere, path.join(stateDir, "proxy-ca", "private"));
+      const r = clearBrokenProjectCa(stateDir, uid);
+      expect(r.kind).toBe("left");
+      expect(r.kind === "left" ? r.reason : "").toMatch(/private is a link or not a folder/);
+      expect(fs.readdirSync(elsewhere)).toEqual(["proxy-ca.key"]);
     } finally {
       fs.rmSync(elsewhere, { recursive: true, force: true });
     }

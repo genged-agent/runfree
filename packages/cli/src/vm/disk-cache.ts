@@ -1,7 +1,7 @@
 // The converted-disk cache of one project (VM runtime spec VM-IC-3, §14
 // `rebuild`/`destroy`; plan WP4.1).
 //
-//   <state root>/runfree/projects/<12 hex>/images/    one folder per project, 0700
+//   <state root>/runfree/projects/<12 hex>/vm-images/   one folder per project, 0700
 //     <64 hex>.ext4           a cache entry: the converted disk of image sha256:<64 hex>
 //     <64 hex>.config.json    its config sidecar (session-env.ts)
 //     .convert-<6 hex>.*      a conversion's temp files (image-convert.ts)

@@ -11,8 +11,9 @@
 //   rebuild   lifecycle lock ─▶ refusal gate ─▶ live sessions need a yes ─▶ stop
 //             ─▶ converted disks removed ─▶ up
 //   destroy   lifecycle lock ─▶ refusal gate (below) ─▶ stop ─▶ converted disks,
-//             OAuth disk, session folders ─▶ no VM helper of the project lives
-//             ─▶ overlays moved aside, then removed by budgeted walk (VM-AG-5b)
+//             OAuth disk, broken CA pair, session folders ─▶ no VM helper of
+//             the project lives ─▶ overlays moved aside, then removed by
+//             budgeted walk (VM-AG-5b), with `claude-json-refused/` (L1)
 //   status, resources, recover   reports; never start a daemon
 //   logs      follow: projectd `logs` polled; `--verbose` pushes a named marker
 //             and removes it on the way out; tail (doctor): the sync one-shot
@@ -21,7 +22,7 @@
 // Destroy's refusal gate runs before any teardown, `--force` included:
 //
 //   vm/ folder not a 0700 folder of this user (SEC-12)        ─▶ refuse
-//   <state>/images not a 0700 folder of this user (Phase 4)   ─▶ refuse
+//   <state>/vm-images not a 0700 folder of this user (Phase 4) ─▶ refuse
 //   <state>/vm-volumes a link or not this user's folder        ─▶ refuse
 //   live sessions without --force                              ─▶ refuse
 //   daemon does not answer without --force                    ─▶ refuse
@@ -57,12 +58,13 @@ import { deferSignalExit, SIGNAL_EXIT_CODES } from "../signal-exit.ts";
 import { runfreeLog } from "../warnings.ts";
 import { AGENT_VM_CPUS, AGENT_VM_MEMORY_MIB, VM_VOLUMES_FOLDER } from "./agent-vm.ts";
 import type { VmCredentialDeps } from "./credential-runtime.ts";
+import { CLAUDE_JSON_ASIDE_DIR } from "../claude-json.ts";
 import { assertImageCacheFolder, imageDiskUsage, removeProjectImageDisks } from "./disk-cache.ts";
 import { measureTree, removeTree, type TreeBudget, REMOVE_BUDGET, MEASURE_BUDGET } from "./overlay-walk.ts";
 import { ProjectdHungError, type ProjectdReply, type StopResult } from "./projectd/client.ts";
 import { OAUTH_DISK_BROKEN_SUFFIX, OAUTH_DISK_FILE } from "./projectd/oauth-disk.ts";
 import { assertVmFolder, type ProjectdPaths, projectdVmFolders } from "./projectd/state.ts";
-import { sweepSessionFolders } from "./session-folder.ts";
+import { SESSION_FOLDER_PATTERN, SESSION_SCRATCH_FOLDER, sweepSessionFolders } from "./session-folder.ts";
 import type { VmDaemon } from "./vm-backend.ts";
 
 /** A `status`, `logs` or `stop` reply is short; a hung daemon is reported, not waited on. */
@@ -106,10 +108,18 @@ export type VmLifecycleDeps = Readonly<{
   helperPids(vmDir: string): number[] | undefined;
   /** Resident memory of those processes, when readable. */
   residentBytes(pids: readonly number[]): number | undefined;
+  /** Each live agent VM's root-disk writes, found from the daemon's own children (`agentRootDiskWrites`). */
+  rootDiskWrites(vmDir: string, daemonPid: number): readonly RootDiskWrites[];
   /** Pushes (`on`) or removes the named verbose marker (vm-backend.ts `vmSetVerboseMarker`). */
   verbose(context: RuntimeContext, name: string, on: boolean): Promise<boolean>;
-  /** The sync one-shot transport (doctor's tail runs inside an admin state). */
-  credentials(): VmCredentialDeps;
+  /**
+   * The sync one-shot transport. With no context it is the admin state's
+   * project (doctor's tail runs inside an admin state); a caller outside an
+   * admin state (a headless run's denial count) passes its own context.
+   */
+  credentials(context?: RuntimeContext): VmCredentialDeps;
+  /** `runfree up`'s control review (control/workflow.ts `prepareEffectiveControlsForLaunch`), as Docker's up runs it. */
+  prepareControls(context: RuntimeContext, io: RuntimeIO, options: Readonly<{ useApprovedPolicy?: boolean }>): Promise<Readonly<{ generation: Readonly<{ controlGeneration: string }>; mechanism: string }>>;
   sleep(ms: number): Promise<void>;
   randomHex(): string;
   signals: SignalSource;
@@ -309,6 +319,11 @@ export async function vmResources(context: RuntimeContext, deps: VmLifecycleDeps
   else if (pids.length > 0) {
     const rss = deps.residentBytes(pids);
     console.log(`VM processes: ${pids.length}${rss === undefined ? "" : `, ${mib(rss)} resident`}`);
+    const writes = observed.kind === "running" ? deps.rootDiskWrites(paths.vmDir, observed.status.pid) : [];
+    if (writes.length > 0) {
+      console.log("agent VM root-disk writes (snapshot layers in each session folder's scratch/, on host disk; freed when the VM ends):");
+      for (const w of writes) console.log(`  ${w.session}: ${w.bytes === undefined ? "not measured (its QEMU's snapshot layer could not be read)" : mib(w.bytes)}`);
+    }
   }
   console.log(diskLine(paths.stateDir));
   const oauth = fs.lstatSync(path.join(paths.stateDir, OAUTH_DISK_FILE), { throwIfNoEntry: false });
@@ -351,8 +366,27 @@ async function startUnderLock(context: RuntimeContext, io: RuntimeIO, deps: VmLi
   }
 }
 
-/** `runfree up` (spec §14): ensure the daemon and the proxy VM. `--audit-network` runs after, in runUp. */
-export async function vmUp(context: RuntimeContext, io: RuntimeIO, deps: VmLifecycleDeps, setPolicy: SetPolicy): Promise<number> {
+/**
+ * `runfree up` (spec §14): today's control review first (as Docker's up: a
+ * project whose desired controls are not approved refuses here, printing the
+ * exact approval commands, before any daemon starts), then ensure the daemon
+ * and the proxy VM. `--audit-network` runs after, in runUp.
+ */
+export async function vmUp(
+  context: RuntimeContext,
+  io: RuntimeIO,
+  deps: VmLifecycleDeps,
+  setPolicy: SetPolicy,
+  options: Readonly<{ useApprovedPolicy?: boolean; verbose?: boolean }> = {},
+): Promise<number> {
+  if (options.verbose) runfreeLog("preparing approved effective controls");
+  try {
+    const prepared = await deps.prepareControls(context, io, { useApprovedPolicy: options.useApprovedPolicy });
+    if (options.verbose) runfreeLog(`verbose: selected ${prepared.generation.controlGeneration} via ${prepared.mechanism}`);
+  } catch (error) {
+    runfreeLog(error instanceof Error ? error.message : String(error));
+    return error && typeof error === "object" && "status" in error && typeof error.status === "number" ? error.status : 1;
+  }
   return withLifecycleLock(context, deps, "the runtime did not start", remedy.up(), () => startUnderLock(context, io, deps, setPolicy));
 }
 
@@ -476,17 +510,23 @@ async function removeOverlays(paths: ProjectdPaths, deps: VmLifecycleDeps, budge
   const volumes = path.join(paths.stateDir, VM_VOLUMES_FOLDER);
   if (!fs.existsSync(paths.stateDir)) return true;
   const trash = fs.readdirSync(paths.stateDir).filter((name) => OVERLAY_TRASH.test(name)).map((name) => path.join(paths.stateDir, name));
-  if (!fs.existsSync(volumes) && trash.length === 0) return true;
+  // L1: what launches moved out of the claude-json share. A folder there may
+  // hold guest-made trees, so it is walked only under the same proof; it is
+  // not shared, so it is walked in place (a link goes as itself).
+  const aside = path.join(paths.stateDir, CLAUDE_JSON_ASIDE_DIR);
+  const hasAside = fs.lstatSync(aside, { throwIfNoEntry: false }) !== undefined;
+  if (!fs.existsSync(volumes) && trash.length === 0 && !hasAside) return true;
   const alive = fs.existsSync(paths.vmDir) ? await waitForHelpersGone(paths.vmDir, deps) : [];
   if (alive === undefined || alive.length > 0) {
     runfreeLog(`kept the dependency overlay folders: ${alive === undefined ? "the process table could not be read, so" : `${alive.length} process(es) of this project's VMs still run, so`} no VM may be writing them is unproven; run ${remedy.destroy()} again`);
     return false;
   }
   if (fs.existsSync(volumes)) {
-    const aside = path.join(paths.stateDir, `${OVERLAY_TRASH_PREFIX}${deps.randomHex()}`);
-    fs.renameSync(volumes, aside);
-    trash.push(aside);
+    const moved = path.join(paths.stateDir, `${OVERLAY_TRASH_PREFIX}${deps.randomHex()}`);
+    fs.renameSync(volumes, moved);
+    trash.push(moved);
   }
+  if (hasAside) trash.push(aside);
   let entries = 0;
   for (const tree of trash) {
     const r = removeTree(tree, budget);
@@ -516,9 +556,13 @@ export async function vmDestroy(context: RuntimeContext, deps: VmLifecycleDeps, 
     removeImageDisks(paths);
     const oauth = removeOAuthDisk(paths.stateDir);
     if (oauth > 0) console.log("removed the MCP OAuth disk (MCP OAuth logins start over)");
+    // L2: a broken or partial CA pair (the start refuses it, naming destroy); a valid pair stays.
+    const ca = (await import("./project-ca.ts")).clearBrokenProjectCa(paths.stateDir, deps.uid);
+    if (ca.kind === "cleared") console.log("cleared the broken project proxy CA (a new one is created on the next start)");
+    if (ca.kind === "left") runfreeLog(`kept the project proxy CA: ${printable(ca.reason, 300)}, then run ${remedy.destroy()} again`);
     if (fs.existsSync(paths.vmDir)) sweepSessionFolders(paths.vmDir, () => deps.randomHex());
     const overlays = await removeOverlays(paths, deps, budget);
-    if (!overlays) return 1;
+    if (!overlays || ca.kind === "left") return 1;
     console.log("destroyed this project's VM runtime");
     return 0;
   });
@@ -747,6 +791,114 @@ export function projectVmHelperPids(vmDir: string): number[] | undefined {
       if (state !== "Z" && state !== "X") found.push(Number(entry));
     } catch {
       // Gone meanwhile.
+    }
+  }
+  return found;
+}
+
+export type RootDiskWrites = Readonly<{ session: string; bytes: number | undefined }>;
+
+export type RootDiskProc = Readonly<{
+  /** `pid`'s child pids (every thread's `children`); empty when none or unreadable. */
+  children(pid: number): number[];
+  cmdline(pid: number): string[] | undefined;
+  /** The fd numbers of `pid`; throws when they cannot be read. */
+  fds(pid: number): string[];
+  readlink(file: string): string;
+  /** `stat(2)` of the magic link, so of the open file itself. */
+  stat(file: string): Readonly<{ blocks: number; nlink: number; isFile: boolean; dev: number }>;
+  /** The device of a real folder (`lstat`, never followed); undefined for anything else. */
+  folderDev(dir: string): number | undefined;
+}>;
+
+export const DEFAULT_ROOT_DISK_PROC: RootDiskProc = Object.freeze({
+  children: (pid: number) => {
+    const out: number[] = [];
+    try {
+      for (const tid of fs.readdirSync(`/proc/${pid}/task`)) {
+        try {
+          for (const c of fs.readFileSync(`/proc/${pid}/task/${tid}/children`, "utf8").trim().split(/\s+/)) if (/^[1-9]\d*$/.test(c)) out.push(Number(c));
+        } catch {
+          // Thread gone.
+        }
+      }
+    } catch {
+      // Process gone.
+    }
+    return out;
+  },
+  cmdline: (pid: number) => cmdline(String(pid)),
+  fds: (pid: number) => fs.readdirSync(`/proc/${pid}/fd`),
+  readlink: (file: string) => fs.readlinkSync(file),
+  stat: (file: string) => {
+    const st = fs.statSync(file);
+    return { blocks: st.blocks, nlink: st.nlink, isFile: st.isFile(), dev: st.dev };
+  },
+  folderDev: (dir: string) => {
+    const st = fs.lstatSync(dir, { throwIfNoEntry: false });
+    return st?.isDirectory() ? st.dev : undefined;
+  },
+});
+
+/** QEMU's `snapshot=on` layer as QEMU's own root names it: made in TMPDIR (`/scratch`) and unlinked at once. */
+const SNAPSHOT_LAYER = /^\/scratch\/vl\.[A-Za-z0-9]{1,16} \(deleted\)$/;
+/** Most fds one measurement reads per QEMU; over it the VM is "not measured". */
+const ROOT_DISK_FD_BUDGET = 1024;
+
+/**
+ * Linux (VM-AG-1, M1): each live agent VM's root-disk writes, the space its
+ * QEMU's `snapshot=on` layer takes on host disk. QEMU makes the layer in its
+ * scratch folder (`<session>/scratch`, rfconfine `--scratch`) and unlinks it
+ * at once, so it has no name: it is QEMU's one open fd to an unlinked
+ * regular file on that folder's device.
+ *
+ * Nothing QEMU controls picks the process or the session: the daemon's own
+ * children are the rfconfine waiters (outside the sandbox), a waiter with
+ * `--scratch <vm>/<session>/scratch` names the session, and its one child is
+ * that session's QEMU. QEMU does choose its fds' names, so a name is only a
+ * hint: the open file must be unlinked (`nlink` 0), regular, on the scratch
+ * folder's device, and the only such fd; the walk reads at most
+ * `ROOT_DISK_FD_BUDGET` fds. Anything else is "not measured" (`undefined`).
+ * Only `readlink` and `stat` are used; nothing is opened. A report only.
+ */
+export function agentRootDiskWrites(vmDir: string, daemonPid: number, proc: RootDiskProc = DEFAULT_ROOT_DISK_PROC): RootDiskWrites[] {
+  const out: RootDiskWrites[] = [];
+  for (const waiter of proc.children(daemonPid)) {
+    const argv = proc.cmdline(waiter) ?? [];
+    const at = argv.indexOf("--scratch");
+    const dir = at < 0 ? undefined : argv[at + 1];
+    if (dir === undefined || path.dirname(path.dirname(dir)) !== vmDir || path.basename(dir) !== SESSION_SCRATCH_FOLDER) continue;
+    const session = path.basename(path.dirname(dir));
+    if (!SESSION_FOLDER_PATTERN.test(session)) continue;
+    out.push({ session, bytes: measureLayer(proc, proc.children(waiter), dir) });
+  }
+  return out;
+}
+
+function measureLayer(proc: RootDiskProc, helpers: readonly number[], scratchDir: string): number | undefined {
+  const [qemu] = helpers;
+  if (helpers.length !== 1 || qemu === undefined) return undefined;
+  const dev = proc.folderDev(scratchDir);
+  if (dev === undefined) return undefined;
+  let fds: string[];
+  try {
+    fds = proc.fds(qemu);
+  } catch {
+    return undefined;
+  }
+  if (fds.length > ROOT_DISK_FD_BUDGET) return undefined;
+  let found: number | undefined;
+  for (const fd of fds) {
+    if (!/^\d+$/.test(fd)) continue;
+    const link = `/proc/${qemu}/fd/${fd}`;
+    try {
+      if (!SNAPSHOT_LAYER.test(proc.readlink(link))) continue;
+      const st = proc.stat(link);
+      if (!st.isFile || st.nlink !== 0 || st.dev !== dev) return undefined;
+      if (found !== undefined) return undefined;
+      found = st.blocks * 512;
+    } catch {
+      // Closed meanwhile.
     }
   }
   return found;

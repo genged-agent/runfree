@@ -210,8 +210,9 @@ export function vmHeadlessRunDeps(deps: VmSessionBackendDeps, verbose: boolean):
 }
 
 /** This session's headless denials since the run started, from the event log; null when it cannot be read whole. */
-export function vmCountHeadlessDenials(deps: Pick<VmSessionBackendDeps, "lifecycle">, _context: RuntimeContext, sinceIso: string, sessionId: string): number | null {
-  const transport = deps.lifecycle.credentials();
+export function vmCountHeadlessDenials(deps: Pick<VmSessionBackendDeps, "lifecycle">, context: RuntimeContext, sinceIso: string, sessionId: string): number | null {
+  // The run's own project: the count runs after the session, outside any admin state.
+  const transport = deps.lifecycle.credentials(context);
   if (!transport.daemonPresent()) return null;
   try {
     const reply = transport.call({ op: "logs", since: sinceIso, match: APPROVAL_HEADLESS_DENIED_EVENT_PREFIX });

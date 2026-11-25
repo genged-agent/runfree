@@ -8,15 +8,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { HelloReply } from "@runfree/runtime-contracts/projectd-api";
 
+import { CLAUDE_JSON_ASIDE_DIR } from "../claude-json.ts";
 import { CliError } from "../errors.ts";
 import type { RuntimeContext, RuntimeIO } from "../runtime/types.ts";
 import { VM_VOLUMES_FOLDER } from "./agent-vm.ts";
 import { imagesDir } from "./image-convert.ts";
+import { generateProjectCa } from "./project-ca.ts";
+import { projectCaPaths } from "./projectd/proxy-authority.ts";
 import { ProjectdHungError, type StopResult } from "./projectd/client.ts";
 import { OAUTH_DISK_FILE } from "./projectd/oauth-disk.ts";
 import { projectdPaths } from "./projectd/state.ts";
 import type { VmDaemon } from "./vm-backend.ts";
 import {
+  agentRootDiskWrites,
   ignoredRuntimeSettingsLine,
   vmAuditReport,
   vmDestroy,
@@ -110,6 +114,7 @@ function deps(over: Over = {}): VmLifecycleDeps & { stops: boolean[]; started: n
       return helperRounds.length > 1 ? helperRounds.shift() as number[] : (helperRounds[0] ?? []);
     },
     residentBytes: () => 3 * 1024 * 1024,
+    rootDiskWrites: () => [],
     verbose: async (_c: RuntimeContext, name: string, on: boolean) => {
       log.push(`verbose:${on}:${name.length > 0}`);
       return true;
@@ -120,6 +125,12 @@ function deps(over: Over = {}): VmLifecycleDeps & { stops: boolean[]; started: n
     sleep: async () => {},
     randomHex: () => "0123456789abcdef",
     signals: new EventEmitter() as unknown as VmLifecycleDeps["signals"],
+    prepared: [] as Array<{ useApprovedPolicy?: boolean }>,
+    prepareControls: async (_context: RuntimeContext, _io: RuntimeIO, options: { useApprovedPolicy?: boolean }) => {
+      log.push("prepare");
+      self.prepared.push(options);
+      return { generation: { controlGeneration: GEN }, mechanism: "test" };
+    },
     ...over,
   };
   return self as never;
@@ -148,6 +159,11 @@ function seed(hash = HASH): void {
   fs.writeFileSync(path.join(overlay, "pkg", "index.js"), "module.exports = 1;\n");
   fs.symlinkSync(path.join(root, "host-secret"), path.join(overlay, "to-host"));
   fs.symlinkSync(path.join(root, "host-dir"), path.join(overlay, "pkg", "dir-link"));
+  // L1: what launches moved out of the claude-json share; a folder the guest left there is only removed here.
+  const aside = path.join(p.stateDir, CLAUDE_JSON_ASIDE_DIR);
+  fs.mkdirSync(path.join(aside, "1-aa", "sub"), { recursive: true, mode: 0o700 });
+  fs.symlinkSync(path.join(root, "host-dir"), path.join(aside, "1-aa", "sub", "dir-link"));
+  fs.symlinkSync(path.join(root, "host-secret"), path.join(aside, "2-bb"));
 }
 
 function present(): Record<string, boolean> {
@@ -157,10 +173,11 @@ function present(): Record<string, boolean> {
     oauth: fs.existsSync(path.join(p.stateDir, OAUTH_DISK_FILE)),
     overlays: fs.existsSync(path.join(p.stateDir, VM_VOLUMES_FOLDER)),
     session: fs.existsSync(path.join(p.vmDir, "s-1-abcdef")),
+    aside: fs.existsSync(path.join(p.stateDir, CLAUDE_JSON_ASIDE_DIR)),
   };
 }
-const ALL = { disk: true, oauth: true, overlays: true, session: true };
-const NONE = { disk: false, oauth: false, overlays: false, session: false };
+const ALL = { disk: true, oauth: true, overlays: true, session: true, aside: true };
+const NONE = { disk: false, oauth: false, overlays: false, session: false, aside: false };
 
 beforeEach(() => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), "rf-vm-lifecycle-"));
@@ -280,10 +297,50 @@ describe("destroy: teardown", () => {
     seed();
     const d = deps({ running: fakeDaemon(), helpers: [[1234]] });
     expect(await vmDestroy(context(), d, {})).toBe(1);
-    expect(present()).toEqual({ ...NONE, overlays: true });
+    expect(present()).toEqual({ ...NONE, overlays: true, aside: true });
     expect(errors.join("\n")).toMatch(/kept the dependency overlay folders: 1 process\(es\).*run runfree destroy again/);
     expect(await vmDestroy(context(), deps({}), {})).toBe(0);
     expect(present().overlays).toBe(false);
+    expect(present().aside).toBe(false);
+  });
+
+  it("a claude-json-refused that is a link (host tampering) goes as the link itself; its target is untouched (L1)", async () => {
+    const p = paths();
+    fs.mkdirSync(p.vmDir, { recursive: true, mode: 0o700 });
+    fs.chmodSync(p.vmDir, 0o700);
+    fs.symlinkSync(path.join(root, "host-dir"), path.join(p.stateDir, CLAUDE_JSON_ASIDE_DIR));
+    expect(await vmDestroy(context(), deps({ running: fakeDaemon() }), {})).toBe(0);
+    expect(fs.existsSync(path.join(p.stateDir, CLAUDE_JSON_ASIDE_DIR))).toBe(false);
+    expect(fs.readdirSync(path.join(root, "host-dir"))).toEqual(["keep"]);
+  });
+
+  it("a broken or partial project proxy CA is cleared, only its two names; a valid pair is kept (L2)", async () => {
+    seed();
+    const ca = projectCaPaths(paths().stateDir);
+    fs.mkdirSync(path.dirname(ca.cert), { recursive: true, mode: 0o700 });
+    fs.mkdirSync(path.dirname(ca.key), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(ca.cert, "not a cert", { mode: 0o644 });
+    fs.symlinkSync(path.join(root, "host-secret"), ca.key);
+    fs.writeFileSync(path.join(path.dirname(ca.key), "other"), "kept");
+    expect(await vmDestroy(context(), deps({ running: fakeDaemon() }), {})).toBe(0);
+    expect([fs.existsSync(ca.cert), fs.lstatSync(ca.key, { throwIfNoEntry: false })]).toEqual([false, undefined]);
+    expect(fs.readdirSync(path.dirname(ca.key))).toEqual(["other"]);
+    expect(out.join("\n")).toMatch(/cleared the broken project proxy CA/);
+
+    const valid = await generateProjectCa();
+    fs.writeFileSync(ca.key, valid.key, { mode: 0o600 });
+    fs.writeFileSync(ca.cert, valid.cert, { mode: 0o644 });
+    expect(await vmDestroy(context(), deps({}), {})).toBe(0);
+    expect(fs.readFileSync(ca.cert, "utf8")).toBe(valid.cert);
+  });
+
+  it("a CA folder that is a link is not followed: nothing behind it goes; exit 1 says what to remove (L2)", async () => {
+    seed();
+    const ca = projectCaPaths(paths().stateDir);
+    fs.mkdirSync(path.dirname(path.dirname(ca.key)), { recursive: true, mode: 0o700 });
+    fs.symlinkSync(path.join(root, "host-dir"), path.dirname(ca.key));
+    expect(await vmDestroy(context(), deps({ running: fakeDaemon() }), {})).toBe(1);
+    expect(errors.join("\n")).toMatch(/kept the project proxy CA: .*private is a link or not a folder; remove it yourself/);
   });
 
   it("helpers that end within the wait are waited for", async () => {
@@ -362,7 +419,33 @@ describe("up and rebuild", () => {
       return converged();
     });
     expect(await vmUp(context(), io, d, setPolicy)).toBe(0);
-    expect(log).toEqual(["lock", "start", "setPolicy", "unlock"]);
+    expect(log).toEqual(["prepare", "lock", "start", "setPolicy", "unlock"]);
+  });
+
+  it("up: today's control review runs first; a refusal prints its approval commands, returns its status, and starts nothing", async () => {
+    const refusal = Object.assign(new Error([
+      "desired controls require exact approval before startup:",
+      `runfree control approve network-project --subject-digest sha256:${"a".repeat(64)}`,
+      "runfree policy use-approved",
+    ].join("\n")), { status: 3 });
+    const d = deps({ prepareControls: async () => {
+      log.push("prepare");
+      throw refusal;
+    } });
+    const setPolicy = vi.fn(converged);
+    expect(await vmUp(context(), io, d, setPolicy)).toBe(3);
+    expect(errors.join("\n")).toContain(`runfree control approve network-project --subject-digest sha256:${"a".repeat(64)}`);
+    expect(log).toEqual(["prepare"]);
+    expect(d.started).toBe(0);
+    expect(setPolicy).not.toHaveBeenCalled();
+  });
+
+  it("up --use-approved-policy reaches the control review; --verbose prints its progress", async () => {
+    const d = deps({}) as ReturnType<typeof deps> & { prepared: Array<{ useApprovedPolicy?: boolean }> };
+    expect(await vmUp(context(), io, d, converged, { useApprovedPolicy: true, verbose: true })).toBe(0);
+    expect(d.prepared).toEqual([{ useApprovedPolicy: true }]);
+    expect(errors.join("\n")).toMatch(/preparing approved effective controls/);
+    expect(errors.join("\n")).toMatch(new RegExp(`verbose: selected ${GEN} via test`));
   });
 
   it("up: an unapproved policy starts no proxy VM and exits 1 with the reason", async () => {
@@ -390,7 +473,7 @@ describe("up and rebuild", () => {
     const d = deps({ running: fakeDaemon({ sessions: 1 }) });
     expect(await vmRebuild(context(), io, { assumeYes: true }, d, converged)).toBe(0);
     expect(d.stops).toEqual([true]);
-    expect(present()).toEqual({ disk: false, oauth: true, overlays: true, session: true });
+    expect(present()).toEqual({ disk: false, oauth: true, overlays: true, session: true, aside: true });
     expect(log.indexOf("stop:true")).toBeLessThan(log.indexOf("start"));
   });
 
@@ -533,6 +616,18 @@ describe("status, resources, recover", () => {
     expect(text).toMatch(/runfree-x-node-modules: not measured \(it holds a special file "pipe"/);
   });
 
+  it("resources: each live agent VM's root-disk writes (its snapshot layer on host disk, VM-AG-1), or plainly not measured", async () => {
+    const d = deps({ running: fakeDaemon(), helpers: [[11, 12, 13]], rootDiskWrites: (vmDir, daemonPid) => {
+      expect(vmDir).toBe(paths().vmDir);
+      expect(daemonPid).toBe(4242);
+      return [{ session: "s-1-0a1b2c", bytes: 300 * 1024 * 1024 }, { session: "s-2-0d0e0f", bytes: undefined }];
+    } });
+    fs.mkdirSync(paths().vmDir, { recursive: true, mode: 0o700 });
+    expect(await vmResources(context(), d)).toBe(0);
+    const text = out.join("\n");
+    expect(text).toMatch(/agent VM root-disk writes \(snapshot layers in each session folder's scratch\/, on host disk; freed when the VM ends\):\n  s-1-0a1b2c: 300\.0 MiB\n  s-2-0d0e0f: not measured/);
+  });
+
   it("recover: nothing to rebind on this backend; reports the proxy VM", async () => {
     expect(await vmRecover(context(), deps({ running: fakeDaemon() }))).toBe(0);
     expect(out[0]).toBe("nothing to recover: the VM backend has no proxy replacement to resume or rebind");
@@ -632,5 +727,90 @@ describe("audit report and the session-end summary, from the event log", () => {
     await vmPrintSessionDenialSummary(context(), { sinceIso: "x", quiet: true }, deps({ running: fakeDaemon() }));
     expect(out).toEqual([]);
     expect(log).toEqual(["connect"]);
+  });
+});
+
+describe("agentRootDiskWrites (VM-AG-1, M1)", () => {
+  const VM = "/s/vm";
+  const DAEMON = 100;
+  const RF = "/lib/rfconfine";
+  type F = { link: string; blocks: number; nlink: number; file?: boolean; dev?: number };
+  type P = { children?: number[]; argv?: string[]; fds?: Record<string, F>; badFd?: boolean; fdCount?: number };
+  const SCRATCH_DEV = 7;
+  const proc = (table: Record<number, P>) => ({
+    children: (pid: number) => table[pid]?.children ?? [],
+    cmdline: (pid: number) => table[pid]?.argv,
+    fds: (pid: number) => {
+      const p = table[pid];
+      if (p === undefined || p.badFd) throw new Error("EACCES");
+      if (p.fdCount !== undefined) return Array.from({ length: p.fdCount }, (_, i) => String(i));
+      return Object.keys(p.fds ?? {});
+    },
+    readlink: (file: string) => {
+      const [, pid, , fd] = file.split("/").slice(1);
+      const f = table[Number(pid)]?.fds?.[fd as string];
+      if (f === undefined) throw new Error("ENOENT");
+      return f.link;
+    },
+    stat: (file: string) => {
+      const [, pid, , fd] = file.split("/").slice(1);
+      const f = table[Number(pid)]?.fds?.[fd as string];
+      if (f === undefined) throw new Error("ENOENT");
+      return { blocks: f.blocks, nlink: f.nlink, isFile: f.file ?? true, dev: f.dev ?? SCRATCH_DEV };
+    },
+    folderDev: (dir: string) => (dir.startsWith(`${VM}/s-`) ? SCRATCH_DEV : undefined),
+  });
+  const waiter = (session: string, child: number, extra: string[] = []) => ({
+    argv: [RF, "run", String(DAEMON), "--scratch", `${VM}/${session}/scratch`, ...extra, "--", "/usr/bin/qemu-system-x86_64"],
+    children: [child],
+  });
+  const LAYER = (blocks: number): F => ({ link: "/scratch/vl.Ab12Cd (deleted)", blocks, nlink: 0 });
+
+  it("finds each session QEMU through the daemon's own children (rfconfine waiters with --scratch), never by the helper's cmdline", () => {
+    const table: Record<number, P> = {
+      [DAEMON]: { children: [10, 20, 30] },
+      10: waiter("s-1-0a1b2c", 11),
+      11: { argv: ["/usr/bin/qemu-system-x86_64"], fds: { 3: { link: "/dev/kvm", blocks: 0, nlink: 1, file: false }, 9: LAYER(614400) } },
+      // The proxy VM's waiter: no --scratch, not counted.
+      20: { argv: [RF, "run", String(DAEMON), "--sock", `${VM}/proxy`, "--", "/usr/bin/qemu-system-x86_64"], children: [21] },
+      21: { argv: ["/usr/bin/qemu-system-x86_64"], fds: { 9: LAYER(8) } },
+      // A process outside the daemon's tree claiming a session in its own cmdline: never looked at.
+      99: { argv: ["/usr/bin/qemu-system-x86_64", `path=${VM}/s-9-000000/ctl`], fds: { 9: LAYER(1) } },
+      30: waiter("s-2-0d0e0f", 31),
+      31: { argv: ["/usr/bin/qemu-system-x86_64"], badFd: true },
+    };
+    expect(agentRootDiskWrites(VM, DAEMON, proc(table))).toEqual([
+      { session: "s-1-0a1b2c", bytes: 614400 * 512 },
+      { session: "s-2-0d0e0f", bytes: undefined },
+    ]);
+  });
+
+  it("a name the helper chose is not trusted: a live file named like a deleted layer, a file on another device, a non-file, or two layers are not measured", () => {
+    const cases: Record<string, F[]> = {
+      "live file named '(deleted)'": [{ link: "/scratch/vl.Ab12Cd (deleted)", blocks: 9, nlink: 1 }],
+      "another device": [{ link: "/scratch/vl.Ab12Cd (deleted)", blocks: 9, nlink: 0, dev: 99 }],
+      "not a regular file": [{ link: "/scratch/vl.Ab12Cd (deleted)", blocks: 9, nlink: 0, file: false }],
+      "two layers": [LAYER(5), LAYER(6)],
+      "no layer": [],
+    };
+    for (const [what, files] of Object.entries(cases)) {
+      const fds = Object.fromEntries(files.map((f, i) => [String(9 + i), f]));
+      const table: Record<number, P> = { [DAEMON]: { children: [10] }, 10: waiter("s-1-0a1b2c", 11), 11: { argv: ["/usr/bin/qemu-system-x86_64"], fds } };
+      expect(agentRootDiskWrites(VM, DAEMON, proc(table)), what).toEqual([{ session: "s-1-0a1b2c", bytes: undefined }]);
+    }
+  });
+
+  it("the fd walk has an entry budget: a helper with more fds than that is not measured", () => {
+    const table: Record<number, P> = { [DAEMON]: { children: [10] }, 10: waiter("s-1-0a1b2c", 11), 11: { argv: ["/usr/bin/qemu-system-x86_64"], fdCount: 100_000 } };
+    expect(agentRootDiskWrites(VM, DAEMON, proc(table))).toEqual([{ session: "s-1-0a1b2c", bytes: undefined }]);
+  });
+
+  it("a waiter whose --scratch is not a session folder of this vm/ is skipped", () => {
+    const table: Record<number, P> = {
+      [DAEMON]: { children: [10, 20] },
+      10: waiter("proxy", 11),
+      20: { argv: [RF, "run", "1", "--scratch", "/elsewhere/s-1-0a1b2c/scratch", "--", "/q"], children: [21] },
+    };
+    expect(agentRootDiskWrites(VM, DAEMON, proc(table))).toEqual([]);
   });
 });

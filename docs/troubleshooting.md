@@ -387,8 +387,9 @@ cases start it fresh:
 
 - Runfree found something other than a plain file in its place (a link, a hard
   link, a special file, or an oversized file). The launch prints "moved ...
-  aside ... and started a fresh one". The old entry is kept in the project's
-  `claude-json-refused` state folder and is never read again.
+  aside ... and started a fresh one". The old entry goes to the project's
+  `claude-json-refused` state folder and is never read again. The next launch
+  deletes it; a folder stays there until `runfree destroy`.
 - A session was running while you upgraded from a version that kept the file
   directly in the project's state folder. The first launch after the upgrade
   moves the file; changes the older session makes after that are not kept.

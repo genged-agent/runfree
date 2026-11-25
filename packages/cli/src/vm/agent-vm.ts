@@ -67,7 +67,7 @@ import { confinedHelperPid } from "./helper-pid.ts";
 import { assertVmHostSupported, CURRENT_VM_HOST, type VmHost } from "./host-support.ts";
 import { VM_PARTS_MANIFEST } from "./parts-manifest.generated.ts";
 import { DEFAULT_QEMU_START_DEPS, MUX_PORT_DEVICE_IDS, muxSocketPath, qmpSocketPath, startQemu, virtioSerialTransportArgs } from "./qemu.ts";
-import { FILE_SHARES_FOLDER, SESSION_CONSOLE_FILE, type SessionFolder, SessionFolders } from "./session-folder.ts";
+import { FILE_SHARES_FOLDER, SESSION_CONSOLE_FILE, SESSION_SCRATCH_FOLDER, type SessionFolder, SessionFolders } from "./session-folder.ts";
 import { sessionVmFolderName, VIRTIOFSD_FOLDER, VIRTIOFSD_SOCKET } from "./sockets.ts";
 import { virtiofsdArgv } from "./virtiofs.ts";
 import type { ProjectdChildren } from "./projectd/children.ts";
@@ -448,7 +448,7 @@ export class AgentVmLauncher {
       const planned = path.join(d.paths.vmDir, sessionVmFolderName(launch.slot, "000000"));
       const plannedSide: ConfineSide = { kind: "session", sessionDir: planned };
       virtiofsdProfile({ side: plannedSide, folders: projectdVmFolders(d.paths), assetDir, socketDir: path.join(planned, VIRTIOFSD_FOLDER), shares: shares.map((sh) => ({ name: sh.name, hostPath: shareHostPath(sh, planned, volumes), readOnly: sh.readOnly })) });
-      qemuProfile({ side: plannedSide, folders: projectdVmFolders(d.paths), accel, bootFiles: [kernel, initrd], roDisks: [disk], socketDirs: [], serverSocketDir: planned });
+      qemuProfile({ side: plannedSide, folders: projectdVmFolders(d.paths), accel, bootFiles: [kernel, initrd], roDisks: [disk], socketDirs: [], serverSocketDir: planned, scratchDir: path.join(planned, SESSION_SCRATCH_FOLDER) });
       virtioSerialTransportArgs(planned);
     }
 
@@ -520,6 +520,8 @@ export class AgentVmLauncher {
           shares: [{ tag: AGENT_SHARE_TAG, socketPath: fsSocket }],
           kernelArgs: [],
           transport: { dir: folder.path },
+          // VM-AG-1 (M1): the snapshot layer on host disk, in this session's folder, not in a RAM tmpfs.
+          scratchDir: path.join(folder.path, SESSION_SCRATCH_FOLDER),
         },
         {
           ...DEFAULT_QEMU_START_DEPS,

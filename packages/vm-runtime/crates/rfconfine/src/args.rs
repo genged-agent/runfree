@@ -5,7 +5,7 @@ use std::ffi::{CString, OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
-pub const USAGE: &str = "usage: rfconfine run PARENT_PID [--inner-id UID:GID] [--net host [--connect-tcp PORT]...] [--ro PATH | --rw PATH | --sock DIR | --dev PATH | --share-ro NAME DIR | --share-rw NAME DIR]... -- /ABS/CMD [ARG]...\n       rfconfine lock LOCKFILE -- /ABS/CMD [ARG]...";
+pub const USAGE: &str = "usage: rfconfine run PARENT_PID [--inner-id UID:GID] [--net host [--connect-tcp PORT]...] [--scratch DIR] [--ro PATH | --rw PATH | --sock DIR | --dev PATH | --share-ro NAME DIR | --share-rw NAME DIR]... -- /ABS/CMD [ARG]...\n       rfconfine lock LOCKFILE -- /ABS/CMD [ARG]...";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -51,6 +51,12 @@ pub struct Confine {
     pub net: Net,
     pub paths: Vec<(Kind, PathBuf)>,
     pub shares: Vec<Share>,
+    /// `--scratch DIR`: a host folder bound read-write (nosuid, nodev) at
+    /// `/scratch` in place of the capped tmpfs (the agent QEMU's snapshot
+    /// layer, spec VM-AG-1). At most one; never with `--net host`. It may sit
+    /// strictly inside a `--sock` folder (the session folder) and overlaps
+    /// nothing else.
+    pub scratch: Option<PathBuf>,
     pub cmd: Vec<CString>,
 }
 
@@ -94,6 +100,7 @@ fn parse_run(a: &[OsString]) -> Result<Confine, String> {
     let mut net_host = false;
     let mut ports: Vec<u16> = vec![];
     let mut inner_id: Option<(u32, u32)> = None;
+    let mut scratch: Option<PathBuf> = None;
     loop {
         let (flag, rest) = a.split_first().ok_or("missing -- before the command")?;
         let (kind, share) = match flag.as_bytes() {
@@ -119,6 +126,15 @@ fn parse_run(a: &[OsString]) -> Result<Confine, String> {
                     return Err("duplicate --inner-id".into());
                 }
                 inner_id = Some(id_pair(v)?);
+                a = rest;
+                continue;
+            }
+            b"--scratch" => {
+                let (v, rest) = rest.split_first().ok_or("--scratch needs a path")?;
+                if scratch.is_some() {
+                    return Err("duplicate --scratch".into());
+                }
+                scratch = Some(listed_path(v)?);
                 a = rest;
                 continue;
             }
@@ -177,6 +193,23 @@ fn parse_run(a: &[OsString]) -> Result<Confine, String> {
     if !ports.is_empty() && !net_host {
         return Err("--connect-tcp needs --net host".into());
     }
+    if let Some(sc) = &scratch {
+        if net_host {
+            return Err("--scratch is refused with --net host (the dialer keeps its tmpfs)".into());
+        }
+        // The bind lands at `/scratch`, never inside another bind, so a socket
+        // folder strictly above it is fine; any other overlap is refused.
+        let listed = paths
+            .iter()
+            .map(|(k, q)| (Some(*k), q))
+            .chain(shares.iter().map(|s| (None, &s.path)));
+        for (kind, q) in listed {
+            let under_sock = kind == Some(Kind::Sock) && sc.starts_with(q) && sc != q;
+            if overlaps(q, sc) && !under_sock {
+                return Err(format!("listed paths overlap: {} and --scratch {}", q.display(), sc.display()));
+            }
+        }
+    }
     let net = if net_host { Net::Host { connect_tcp: ports } } else { Net::None };
     Ok(Confine {
         parent,
@@ -184,6 +217,7 @@ fn parse_run(a: &[OsString]) -> Result<Confine, String> {
         net,
         paths,
         shares,
+        scratch,
         cmd: command(a)?,
     })
 }
@@ -301,6 +335,7 @@ mod tests {
                     (Kind::Sock, "/tmp/k".into())
                 ],
                 shares: vec![],
+                scratch: None,
                 cmd: vec![CString::new("/bin/q").unwrap(), CString::new("-x").unwrap()],
             })
         );
@@ -512,6 +547,76 @@ mod tests {
         refused(&["run", "1", "--share-ro", "ws"], "needs a path");
         refused(&["run", "1", "--share-ro"], "needs a name and a path");
         refused(&["run", "1", "--share", "ws", "/a", "--", "/x"], "unknown option");
+    }
+
+    #[test]
+    fn scratch_is_one_folder_bound_at_slash_scratch() {
+        let Mode::Run(c) = p(&["run", "1", "--sock", "/v/s", "--scratch", "/v/s/scratch", "--", "/x"]).unwrap() else {
+            panic!()
+        };
+        assert_eq!(c.scratch, Some(PathBuf::from("/v/s/scratch")));
+        assert_eq!(c.paths, vec![(Kind::Sock, "/v/s".into())]);
+        // Order does not matter, and no parent is needed.
+        assert!(p(&["run", "1", "--scratch", "/v/s/scratch", "--sock", "/v/s", "--", "/x"]).is_ok());
+        assert!(p(&["run", "1", "--scratch", "/d", "--", "/x"]).is_ok());
+        let Mode::Run(c) = p(&["run", "1", "--", "/x"]).unwrap() else {
+            panic!()
+        };
+        assert_eq!(c.scratch, None);
+    }
+
+    #[test]
+    fn scratch_is_refused_for_the_dialer_twice_or_overlapping() {
+        // The dialer (the only `--net host` helper) keeps its tmpfs.
+        refused(
+            &["run", "1", "--net", "host", "--scratch", "/d", "--", "/x"],
+            "--scratch is refused with --net host",
+        );
+        refused(
+            &["run", "1", "--scratch", "/d", "--net", "host", "--", "/x"],
+            "--scratch is refused with --net host",
+        );
+        refused(
+            &["run", "1", "--scratch", "/a", "--scratch", "/b", "--", "/x"],
+            "duplicate --scratch",
+        );
+        refused(&["run", "1", "--scratch"], "--scratch needs a path");
+        refused(&["run", "1", "--scratch", "/scratch", "--", "/x"], "reserved");
+        refused(&["run", "1", "--scratch", "a", "--", "/x"], "absolute and normalized");
+        // Only a strict parent that is a socket folder may hold it.
+        refused(&["run", "1", "--sock", "/v/s", "--scratch", "/v/s", "--", "/x"], "overlap");
+        for kind in ["--ro", "--rw", "--dev"] {
+            refused(&["run", "1", kind, "/v/s", "--scratch", "/v/s/scratch", "--", "/x"], "overlap");
+            refused(&["run", "1", "--scratch", "/v/s/scratch", kind, "/v/s", "--", "/x"], "overlap");
+            refused(
+                &["run", "1", kind, "/v/s/scratch/a", "--scratch", "/v/s/scratch", "--", "/x"],
+                "overlap",
+            );
+        }
+        refused(
+            &["run", "1", "--sock", "/v/s/scratch/a", "--scratch", "/v/s/scratch", "--", "/x"],
+            "overlap",
+        );
+        refused(
+            &["run", "1", "--share-rw", "w", "/v/s", "--scratch", "/v/s/scratch", "--", "/x"],
+            "overlap",
+        );
+        refused(
+            &[
+                "run",
+                "1",
+                "--scratch",
+                "/v/s/scratch",
+                "--share-ro",
+                "w",
+                "/v/s/scratch",
+                "--",
+                "/x",
+            ],
+            "overlap",
+        );
+        // A shared prefix that is not a parent is fine.
+        assert!(p(&["run", "1", "--rw", "/v/s", "--scratch", "/v/sx", "--", "/x"]).is_ok());
     }
 
     #[test]

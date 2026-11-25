@@ -226,7 +226,8 @@ export async function connectSocket(socketPath: string): Promise<net.Socket | un
     });
     socket.once("error", (error: NodeJS.ErrnoException) => {
       if (error.code === "ENOENT" || error.code === "ECONNREFUSED") resolve(undefined);
-      else reject(new CliError(`cannot reach the project daemon at ${socketPath}: ${error.message}`));
+      // The code is kept: a reset while a stopping daemon closes its listener is not a failure (waitForSocketGone).
+      else reject(Object.assign(new CliError(`cannot reach the project daemon at ${socketPath}: ${error.message}`), { code: error.code }));
     });
   });
 }
@@ -392,10 +393,23 @@ export async function ensureProjectd(o: EnsureOptions, deps: StartDeps = DEFAULT
   }
 }
 
-async function waitForSocketGone(paths: ProjectdPaths, deps: Pick<StartDeps, "sleep">, deadlineMs = 15_000): Promise<void> {
+/** Test seam for the stop wait's connects (a reset cannot be timed from a real listener). */
+type StopConnectDeps = Readonly<{ connectSocket?: (socketPath: string) => Promise<net.Socket | undefined> }>;
+
+async function waitForSocketGone(paths: ProjectdPaths, deps: Pick<StartDeps, "sleep"> & StopConnectDeps, deadlineMs = 15_000): Promise<void> {
   const until = Date.now() + deadlineMs;
+  const connect = deps.connectSocket ?? connectSocket;
   for (;;) {
-    const socket = await connectSocket(paths.socket);
+    let socket: net.Socket | undefined;
+    try {
+      socket = await connect(paths.socket);
+    } catch (error) {
+      // A connect reset while the daemon closes its listener: still stopping.
+      if (!closedBeforeReply(error)) throw error;
+      if (Date.now() >= until) throw new CliError(`the project daemon did not stop within ${deadlineMs / 1000} s`);
+      await deps.sleep(25);
+      continue;
+    }
     if (socket === undefined) return;
     socket.destroy();
     if (Date.now() >= until) throw new CliError(`the project daemon did not stop within ${deadlineMs / 1000} s`);
@@ -403,7 +417,7 @@ async function waitForSocketGone(paths: ProjectdPaths, deps: Pick<StartDeps, "sl
   }
 }
 
-async function stopOverConnection(connection: ProjectdConnection, paths: ProjectdPaths, force: boolean, deps: Pick<StartDeps, "sleep">): Promise<void> {
+async function stopOverConnection(connection: ProjectdConnection, paths: ProjectdPaths, force: boolean, deps: Pick<StartDeps, "sleep"> & StopConnectDeps): Promise<void> {
   const reply = await connection.request({ op: "stop", force }, PROJECTD_HELLO_TIMEOUT_MS).catch((error: unknown) => {
     connection.close();
     throw error instanceof ProjectdTimeout ? new ProjectdHungError(paths.socket) : error;
@@ -431,7 +445,7 @@ export type StopResult =
 export async function stopProjectd(
   paths: ProjectdPaths,
   o: Readonly<{ build: string; force: boolean; helloTimeoutMs?: number }>,
-  deps: Pick<StartDeps, "sleep"> & Readonly<{ forceStop?: (files: ProjectdPaths) => Promise<ForceStopResult> }> = DEFAULT_START_DEPS,
+  deps: Pick<StartDeps, "sleep"> & StopConnectDeps & Readonly<{ forceStop?: (files: ProjectdPaths) => Promise<ForceStopResult> }> = DEFAULT_START_DEPS,
   forceStopDeps?: ForceStopDeps,
 ): Promise<StopResult> {
   let connection: ProjectdConnection | undefined;

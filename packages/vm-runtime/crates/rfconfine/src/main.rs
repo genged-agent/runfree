@@ -10,7 +10,10 @@
 //!     `--connect-tcp` ports. Everything else below is unchanged.
 //!  4. a new root holding only the listed paths and the shares (each its
 //!     own bind under `/share/NAME`), each opened once without following
-//!     symbolic links; that fd is both the bind source and the Landlock rule
+//!     symbolic links; that fd is both the bind source and the Landlock rule.
+//!     `/scratch` (TMPDIR) is a 256 MiB tmpfs, or with `--scratch DIR` (the
+//!     agent QEMU only, never `--net host`) that host folder, so QEMU's
+//!     snapshot layer lands on host disk, not in RAM (spec VM-AG-1)
 //!  5. Landlock and no_new_privs; seccomp
 //!  6. setsid; a fixed environment (nothing from the host)
 //!
@@ -141,7 +144,8 @@ fn confine_self(c: &Confine, pipe_rd: libc::c_int) -> Res<()> {
     root::make_private()?;
     let listed = root::open_listed(&c.paths)?;
     let shared = root::open_shares(&c.shares)?;
-    root::build(&c.paths, &listed, &c.shares, &shared)?;
+    let scratch_dir = c.scratch.as_deref().map(root::open_scratch).transpose()?;
+    root::build(&c.paths, &listed, &c.shares, &shared, scratch_dir.as_ref())?;
     let scratch = root::open_own("/scratch")?;
     let proc_fd = root::open_own("/proc")?;
     let share_root = root::open_own(args::SHARE_ROOT)?;
@@ -162,6 +166,7 @@ fn confine_self(c: &Confine, pipe_rd: libc::c_int) -> Res<()> {
     landlock::restrict(&rules, connect_tcp)?;
     drop(listed);
     drop(shared);
+    drop(scratch_dir);
     seccomp::install(c.net != Net::None)?;
     ck(unsafe { libc::setsid() } as _, "setsid")?;
     // Only stdin, stdout and stderr cross into the helper: an fd the caller

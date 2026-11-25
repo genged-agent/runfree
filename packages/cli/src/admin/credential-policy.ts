@@ -51,6 +51,7 @@ import {
   seedTokenResolutionLedger,
   syncTokens,
   syncTokensSettlingSignals,
+  withLaunchControlLockWait,
   TokenSyncDeferredError,
   type TokenSyncResult,
   withAdminCallTimeout,
@@ -843,7 +844,9 @@ export async function credentialSyncIntent(input: CredentialSyncInput): Promise<
     });
     return;
   }
-  const result = await syncTokensSettlingSignals({ exitOnFailure: true, verbose: input.verbose, mode: "source-truth" });
+  const result = await withLaunchControlLockWait(() => (
+    syncTokensSettlingSignals({ exitOnFailure: true, verbose: input.verbose, mode: "source-truth" })
+  ));
   currentAdminState().tokenResolutionReceipts = result.receipts;
   if (result.failed.length === 0 && result.stale.length === 0) {
     console.log(result.runtimeState === "ready"

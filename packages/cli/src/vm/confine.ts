@@ -72,6 +72,13 @@ export type ConfineProfile = Readonly<{
   dev: readonly string[];
   /** Folders bound under `/share` (virtiofsd only). */
   shares: readonly ConfineShare[];
+  /**
+   * rfconfine `--scratch DIR` (a session's QEMU only): the session folder's
+   * `scratch/`, bound at `/scratch` (TMPDIR) in place of the 256 MiB tmpfs,
+   * so the `snapshot=on` layer lands on host disk, not in RAM (VM-AG-1, M1).
+   * Every other helper keeps the tmpfs.
+   */
+  scratch?: string;
 }>;
 
 /** The session user, `1000:1000`, as Docker runs it (`--user`). */
@@ -126,7 +133,7 @@ export function isSameOrInside(outer: string, inner: string): boolean {
   return inner === outer || inner.startsWith(`${outer}/`);
 }
 
-/** Every host path the helper sees, shares included. */
+/** Every host path the helper sees, shares included (not the scratch folder). */
 function listed(profile: ConfineProfile): string[] {
   return [...profile.ro, ...profile.rw, ...(profile.sock ?? []), ...profile.dev, ...profile.shares.map((s) => s.hostPath)];
 }
@@ -163,6 +170,18 @@ export function assertProfileShape(profile: ConfineProfile): void {
       if (isSameOrInside(a, b) || isSameOrInside(b, a)) refuse(`listed paths overlap: ${a} and ${b}`);
     }
   }
+  const scratch = profile.scratch;
+  if (scratch !== undefined) {
+    if (profile.helper !== "qemu" || net !== "none") refuse(`only the agent QEMU takes a scratch folder, not ${profile.helper ?? "an unnamed helper"}`);
+    if (!isNormalizedAbsolute(scratch)) refuse(`listed path must be absolute and normalized: ${JSON.stringify(scratch)}`);
+    if (RFCONFINE_RESERVED.has(scratch.split("/")[1] ?? "")) refuse(`listed path is reserved inside the sandbox: ${scratch}`);
+    // rfconfine binds it at `/scratch`, never inside another bind: only a socket folder strictly above it may hold it.
+    const sock = profile.sock ?? [];
+    for (const p of paths) {
+      const underSock = sock.includes(p) && p !== scratch && isSameOrInside(p, scratch);
+      if ((isSameOrInside(p, scratch) || isSameOrInside(scratch, p)) && !underSock) refuse(`listed paths overlap: ${p} and the scratch folder ${scratch}`);
+    }
+  }
 }
 
 /** The authority-socket rule (S1, VM-CF-2) for one helper's profile. */
@@ -181,7 +200,8 @@ export function assertAuthoritySocketRule(profile: ConfineProfile, side: Confine
   if (side.kind !== "proxy" && (isSameOrInside(folders.proxyDir, own) || isSameOrInside(own, folders.proxyDir))) {
     refuse(`a ${side.kind} folder must not be inside or above the proxy folder: ${own}`);
   }
-  for (const p of listed(profile)) {
+  if (profile.scratch !== undefined && side.kind !== "session") refuse("only a session's QEMU takes a scratch folder");
+  for (const p of [...listed(profile), ...(profile.scratch === undefined ? [] : [profile.scratch])]) {
     if (!isNormalizedAbsolute(p)) refuse(`listed path must be absolute and normalized: ${JSON.stringify(p)}`);
     for (const authority of [folders.stateDir, folders.vmDir, folders.proxyDir]) {
       if (!isSameOrInside(p, authority)) continue;
@@ -208,10 +228,11 @@ export function checkedProfile(profile: ConfineProfile, side: ConfineSide, folde
     sock: Object.freeze([...(profile.sock ?? [])]),
     dev: Object.freeze([...profile.dev]),
     shares: Object.freeze(profile.shares.map((s) => Object.freeze({ name: s.name, hostPath: s.hostPath, readOnly: s.readOnly }))),
+    ...(profile.scratch === undefined ? {} : { scratch: profile.scratch }),
   });
 }
 
-/** `rfconfine run PARENT_PID [--inner-id UID:GID] [--net host [--connect-tcp PORT]...] [--ro|--rw|--sock|--dev PATH | --share-ro|--share-rw NAME DIR]... -- /ABS/CMD [ARG]...` */
+/** `rfconfine run PARENT_PID [--scratch DIR] [--inner-id UID:GID] [--net host [--connect-tcp PORT]...] [--ro|--rw|--sock|--dev PATH | --share-ro|--share-rw NAME DIR]... -- /ABS/CMD [ARG]...` */
 export function confineArgv(o: Readonly<{ rfconfine: string; parentPid: number; profile: ConfineProfile; command: readonly string[] }>): string[] {
   if (!isNormalizedAbsolute(o.rfconfine)) refuse(`rfconfine path must be absolute and normalized: ${JSON.stringify(o.rfconfine)}`);
   if (!Number.isSafeInteger(o.parentPid) || o.parentPid <= 0) refuse(`bad parent pid ${o.parentPid}`);
@@ -223,6 +244,7 @@ export function confineArgv(o: Readonly<{ rfconfine: string; parentPid: number; 
     o.rfconfine,
     "run",
     String(o.parentPid),
+    ...(o.profile.scratch === undefined ? [] : ["--scratch", o.profile.scratch]),
     ...(o.profile.innerId === undefined ? [] : ["--inner-id", `${o.profile.innerId.uid}:${o.profile.innerId.gid}`]),
     ...(o.profile.net === "host" ? ["--net", "host", ...DIALER_CONNECT_TCP.flatMap((p) => ["--connect-tcp", String(p)])] : []),
     ...o.profile.ro.flatMap((p) => ["--ro", p]),
@@ -244,7 +266,9 @@ export function qemuDevices(accel: VmAccelerator): string[] {
  * of backend sockets read-only (connect needs no write). Writable: `rwDisks`,
  * the converter's output disk only. The transport folder, where QEMU creates
  * the chardev sockets it serves (VM-CF-3), is a socket folder (`sock`): QEMU
- * may make and remove sockets there and nothing else (review R1).
+ * may make and remove sockets there and nothing else (review R1). The agent
+ * QEMU alone takes `scratchDir` (`<session>/scratch`, inside that socket
+ * folder): its `snapshot=on` layer then lives on host disk (VM-AG-1, M1).
  */
 export function qemuProfile(
   o: Readonly<{
@@ -259,6 +283,8 @@ export function qemuProfile(
     socketDirs: readonly string[];
     /** The transport folder QEMU serves its chardev sockets in. */
     serverSocketDir?: string;
+    /** The agent VM's session folder `scratch/`: rfconfine `--scratch` (VM-AG-1). */
+    scratchDir?: string;
   }>,
 ): ConfineProfile {
   const serverDirs = o.serverSocketDir === undefined ? [] : [o.serverSocketDir];
@@ -270,6 +296,7 @@ export function qemuProfile(
       sock: serverDirs,
       dev: qemuDevices(o.accel),
       shares: [],
+      ...(o.scratchDir === undefined ? {} : { scratch: o.scratchDir }),
     },
     o.side,
     o.folders,

@@ -1,5 +1,6 @@
 //! The new root: a read-only tmpfs that holds only the listed paths, the
-//! shares under `/share/NAME` (D31), a private `/scratch`, and a `/proc` of
+//! shares under `/share/NAME` (D31), a private `/scratch` (a capped tmpfs, or
+//! the `--scratch` host folder), and a `/proc` of
 //! the new PID namespace. Runs in the new mount
 //! namespace, as PID 1 of the new PID namespace.
 use crate::args::{Kind, Share, SHARE_ROOT};
@@ -90,6 +91,20 @@ pub fn open_listed(paths: &[(Kind, PathBuf)]) -> Res<Vec<Listed>> {
         .collect()
 }
 
+/// Opens the `--scratch` folder like `open_listed`: a directory, no symbolic
+/// link anywhere in its path; bound read-write (nosuid, nodev).
+pub fn open_scratch(p: &Path) -> Res<Listed> {
+    let fd = open_no_symlinks(p, libc::O_PATH, 0)?;
+    if file_type(&fstat(&fd)?) != libc::S_IFDIR {
+        return Err(format!("--scratch {} is not a directory", p.display()));
+    }
+    Ok(Listed {
+        kind: Kind::Rw,
+        fd,
+        is_dir: true,
+    })
+}
+
 /// Opens every share folder like `open_listed`; a share is a directory only
 /// (a single file is shared through a Runfree-owned folder holding just it).
 pub fn open_shares(shares: &[Share]) -> Res<Vec<Listed>> {
@@ -165,7 +180,7 @@ fn bind(l: &Listed, dst: &Path) -> Res<()> {
 
 /// Builds the new root from `listed` (opened by `open_listed`) and pivots
 /// into it. Afterwards no part of the host tree is reachable by path.
-pub fn build(paths: &[(Kind, PathBuf)], listed: &[Listed], shares: &[Share], share_fds: &[Listed]) -> Res<()> {
+pub fn build(paths: &[(Kind, PathBuf)], listed: &[Listed], shares: &[Share], share_fds: &[Listed], scratch_fd: Option<&Listed>) -> Res<()> {
     let root = Path::new(NEWROOT);
     let links: Vec<(&str, PathBuf)> = USR_MERGE
         .iter()
@@ -202,16 +217,21 @@ pub fn build(paths: &[(Kind, PathBuf)], listed: &[Listed], shares: &[Share], sha
     for (l, target) in links {
         let _ = std::os::unix::fs::symlink(target, root.join(l));
     }
-    // Private scratch space; capped, so a helper filling it cannot fill host RAM.
+    // Private scratch space: the `--scratch` host folder (the agent QEMU's
+    // snapshot layer, on host disk), else a capped tmpfs, so a helper filling
+    // it cannot fill host RAM.
     let scratch = root.join("scratch");
     fs::create_dir(&scratch).map_err(|e| format!("mkdir /scratch: {e}"))?;
-    mount(
-        "tmpfs",
-        &scratch,
-        Some("tmpfs"),
-        libc::MS_NOSUID | libc::MS_NODEV,
-        Some("mode=700,size=256m"),
-    )?;
+    match scratch_fd {
+        Some(l) => bind(l, &scratch)?,
+        None => mount(
+            "tmpfs",
+            &scratch,
+            Some("tmpfs"),
+            libc::MS_NOSUID | libc::MS_NODEV,
+            Some("mode=700,size=256m"),
+        )?,
+    }
     let proc_dir = root.join("proc");
     fs::create_dir(&proc_dir).map_err(|e| format!("mkdir /proc: {e}"))?;
     mount(

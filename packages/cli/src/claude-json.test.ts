@@ -214,6 +214,52 @@ describe("agent-side swaps (VM share): refused before any read or write; reclaim
   });
 });
 
+describe("moved-aside entries (L1): reclaimed on the next launch, never followed; folders left for destroy", () => {
+  const asideDir = () => path.join(stateDir, CLAUDE_JSON_ASIDE_DIR);
+  const dir = () => path.dirname(file);
+
+  test("the next launch unlinks moved-aside files and links (never their targets) and empty folders; a non-empty folder stays for runfree destroy", () => {
+    ensure();
+    fs.symlinkSync(outside, path.join(dir(), "evil"));
+    fs.writeFileSync(path.join(dir(), "note"), "x");
+    childProcess.execFileSync("mkfifo", [path.join(dir(), "pipe")]);
+    fs.mkdirSync(path.join(dir(), "empty"));
+    fs.mkdirSync(path.join(dir(), "tree"));
+    fs.symlinkSync(outside, path.join(dir(), "tree", "inner-link"));
+    ensure();
+    expect(aside()).toHaveLength(5);
+    logs.length = 0;
+
+    ensure();
+    // Only the non-empty folder is left; nothing it holds was followed or removed.
+    const left = aside();
+    expect(left).toHaveLength(1);
+    expect(fs.readdirSync(path.join(asideDir(), left[0] as string))).toEqual(["inner-link"]);
+    expectOutsideUntouched();
+    expect(logs.join("\n")).toMatch(/removed 4 moved-aside entries/);
+    expect(logs.join("\n")).toMatch(/kept 1 moved-aside folder\(s\) .*`runfree destroy` removes them/);
+  });
+
+  test("each launch reclaims at most a budget of entries; the next one goes on", () => {
+    fs.mkdirSync(asideDir(), { mode: 0o700 });
+    for (let i = 0; i < 600; i += 1) fs.writeFileSync(path.join(asideDir(), `f${i}`), "x");
+    ensure();
+    expect(aside().length).toBe(600 - 512);
+    ensure();
+    expect(aside()).toEqual([]);
+  });
+
+  test("an aside folder that is a link (host tampering) is not walked: nothing behind it is touched, the launch goes on", () => {
+    const target = path.join(tmp, "elsewhere");
+    fs.mkdirSync(target);
+    fs.writeFileSync(path.join(target, "keep"), "k");
+    fs.symlinkSync(target, asideDir());
+    ensure();
+    expect(fs.readdirSync(target)).toEqual(["keep"]);
+    expect(logs.join("\n")).toMatch(/not a folder; left for `runfree destroy`/);
+  });
+});
+
 describe("updateClaudeJson: in place through one descriptor", () => {
   test("strips agent-added mcpServers in place (same inode) and leaves a file without them as it is", () => {
     ensure();

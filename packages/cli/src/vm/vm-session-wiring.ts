@@ -25,8 +25,10 @@ export function launchDepsFor(o: Readonly<{
     start: o.start,
     connect: o.connect,
     setPolicy: o.setPolicy,
-    // The source-truth admin sync (each push bound to the observed proxy boot, CRED-3).
-    syncTokens: (context: RuntimeContext, io: RuntimeIO, verbose: boolean) => io.admin({ kind: "token-sync", verbose }, context),
+    // The source-truth admin sync (each push bound to the observed proxy boot,
+    // CRED-3). It runs before the launch takes the lifecycle lock, so, as a
+    // Docker launch does, it waits out a control lock another launch holds.
+    syncTokens: (context: RuntimeContext, io: RuntimeIO, verbose: boolean) => io.admin({ kind: "token-sync", verbose, controlLockWait: true }, context),
     registeredHostPorts: registeredHostServicePorts,
     selectedGeneration: (context: RuntimeContext) => readActiveControlSelection(context.project)?.controlGeneration,
     readCa: o.readCa,

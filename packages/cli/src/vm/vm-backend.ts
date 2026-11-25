@@ -81,6 +81,7 @@ import { assertVmHostSupported } from "./host-support.ts";
 import { VM_PARTS_MANIFEST } from "./parts-manifest.generated.ts";
 import { connectProjectd, ensureProjectd, type ProjectdConnection, ProjectdHungError, type ProjectdReply, stopProjectd } from "./projectd/client.ts";
 import {
+  agentRootDiskWrites,
   projectVmHelperPids,
   randomTrashHex,
   residentBytes,
@@ -202,8 +203,10 @@ const DEFAULT_LIFECYCLE_DEPS: VmLifecycleDeps = Object.freeze({
   // Linux reads /proc; any other host cannot prove the helpers gone yet (phase M).
   helperPids: (vmDir) => (process.platform === "linux" ? projectVmHelperPids(vmDir) : undefined),
   residentBytes,
+  rootDiskWrites: (vmDir, daemonPid) => (process.platform === "linux" ? agentRootDiskWrites(vmDir, daemonPid) : []),
   verbose: (context, name, on) => vmSetVerboseMarker(context, name, on),
-  credentials: () => adminVmCredentialDeps(),
+  credentials: (context) => adminVmCredentialDeps(context),
+  prepareControls: async (context, io, options) => (await import("../control/workflow.ts")).prepareEffectiveControlsForLaunch(context, io, options),
   sleep: (ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)),
   randomHex: randomTrashHex,
   signals: process,
@@ -682,7 +685,7 @@ export function createVmRuntimeBackend(deps: VmBackendDeps = DEFAULT_VM_BACKEND_
     },
     resources: (context) => vmResources(context, deps.lifecycle),
     recover: (context) => vmRecover(context, deps.lifecycle),
-    up: (context, io) => vmUp(context, io, deps.lifecycle, setPolicy),
+    up: (context, io, options) => vmUp(context, io, deps.lifecycle, setPolicy, options),
     stop: (context, _io, options) => vmStop(context, deps.lifecycle, options),
     rebuild: (context, io, options) => vmRebuild(context, io, options, deps.lifecycle, setPolicy, {
       build: () => deps.rebuildImage(context, io),

@@ -218,7 +218,9 @@ describe("launch (D30, D31, VM-AG-5a, VM-AG-6, VM-AG-10)", () => {
     expect(fs.lstatSync(path.join(s.stateDir, VM_VOLUMES_FOLDER, "runfree-0123456789ab_deps")).mode & 0o777).toBe(0o700);
 
     // QEMU: 2 GiB, 2 vCPUs, the disk snapshot=on, one share tag, its sockets in the session folder only.
-    expect(qemuArgv.slice(0, 3)).toEqual([`${s.assetsRoot}/rfconfine`, "run", "77"]);
+    // VM-AG-1 (M1): QEMU's snapshot layer in the session folder's scratch/, never virtiofsd's.
+    expect(qemuArgv.slice(0, 5)).toEqual([`${s.assetsRoot}/rfconfine`, "run", "77", "--scratch", `${folder}/scratch`]);
+    expect(fsArgv).not.toContain("--scratch");
     expect(qemuArgv).toContain(`--sock`);
     expect(qemuArgv[qemuArgv.indexOf("--sock") + 1]).toBe(folder);
     const q = qemuArgv.slice(qemuArgv.indexOf("--") + 1);

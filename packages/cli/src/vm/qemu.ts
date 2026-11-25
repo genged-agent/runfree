@@ -244,6 +244,8 @@ export type QemuStart = Readonly<{
   consolePath: string;
   /** Folders of the sockets QEMU connects to (virtiofsd shares); the transport folder is separate. */
   socketDirs: readonly string[];
+  /** The agent VM's `<session>/scratch` (rfconfine `--scratch`, VM-AG-1); every other QEMU keeps the tmpfs. */
+  scratchDir?: string;
 }> &
   Omit<QemuArgs, "kernel" | "initrd">;
 
@@ -266,6 +268,7 @@ export function startQemu(o: QemuStart, deps: QemuStartDeps = DEFAULT_QEMU_START
     rwDisks: o.disks.filter((d) => d.mode === "rw").map((d) => d.path),
     socketDirs: o.socketDirs,
     serverSocketDir: o.transport.dir,
+    ...(o.scratchDir === undefined ? {} : { scratchDir: o.scratchDir }),
   });
   const argv = confineArgv({ rfconfine, parentPid: deps.parentPid, profile, command: qemuArgv({ ...o, kernel, initrd }) });
   let child: QemuChild | undefined;

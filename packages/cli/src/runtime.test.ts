@@ -200,7 +200,7 @@ import { hostBootId, hostProcessStart } from "./runtime/host-identity.ts";
 import { createSessionLaunchTarget } from "./runtime/session-launch.ts";
 import { createRuntimeDocker, hostServiceRelayMode } from "./runtime/docker.ts";
 import { createHeadlessRuntimeIO } from "./terminal-mode.ts";
-import { buildTokenAutoRefreshSpawnPlan, containerMissingNetwork, resolveRunfreeSelfInvocation } from "./runtime.ts";
+import { buildTokenAutoRefreshSpawnPlan, containerMissingNetwork, resolveRunfreeSelfInvocation, runtimeAdminWaitsForControlLock } from "./runtime.ts";
 import {
   destroyRuntime,
   formatSessionFileStatusLine,
@@ -1599,8 +1599,9 @@ function createRuntimeIO(overrides: {
   run?: (command: string, args: string[]) => number;
   startTokenAutoRefresh?: RuntimeIO["startTokenAutoRefresh"];
   takeTokenResolutionReceipts?: RuntimeIO["takeTokenResolutionReceipts"];
-} = {}): RuntimeIO & { calls: RuntimeIoCall[] } {
+} = {}): RuntimeIO & { calls: RuntimeIoCall[]; adminIntents: RuntimeAdminIntent[] } {
   const calls: RuntimeIoCall[] = [];
+  const adminIntents: RuntimeAdminIntent[] = [];
   let observedProject = "runfree-test";
   let observedContainerProjectRoot = "/workspace";
   let observedComposeEnv: NodeJS.ProcessEnv = {};
@@ -2401,7 +2402,9 @@ function createRuntimeIO(overrides: {
     : result;
   return {
     calls,
+    adminIntents,
     async admin(intent, context) {
+      adminIntents.push(intent);
       const args = runtimeIntentToArgs(intent);
       calls.push({ method: "admin", args });
       if (intent.kind === "ensure-agent-service") {
@@ -6680,6 +6683,39 @@ describe("runtime command flow", () => {
       const warmUp = await startRuntime(context, io, false, {});
       expect(warmUp.status).toBe(0);
       expect(tokenSyncCalls(io.calls.slice(upStart))).toEqual([["token", "sync"]]);
+    });
+
+    // Only a session launch and `runfree up` wait out a control lock another
+    // launch holds; every other start (a policy or admin command's runtime
+    // restart, `runfree recover`) keeps failing fast.
+    const sourceTruthWaits = (intents: readonly RuntimeAdminIntent[]): Array<boolean> => intents
+      .flatMap((intent) => intent.kind === "token-sync" && intent.mode === undefined ? [intent.controlLockWait === true] : []);
+
+    test("a launch and an up start ask their source-truth sync to wait out a busy control lock", async () => {
+      const context = launchContext();
+      const io = createRuntimeIO();
+      expect((await startRuntime(context, io, false, { launch: true })).status).toBe(0);
+      expect(sourceTruthWaits(io.adminIntents)).toEqual([true]);
+      io.adminIntents.length = 0;
+      expect((await startRuntime(context, io, false, { controlLockWait: true })).status).toBe(0);
+      expect(sourceTruthWaits(io.adminIntents)).toEqual([true]);
+    });
+
+    test("a start for a policy, admin, or recovery command keeps its sync failing fast on a busy control lock", async () => {
+      const context = launchContext();
+      const io = createRuntimeIO();
+      for (const options of [{}, { keepSelectedPolicyGeneration: true }, { useApprovedPolicy: true, recoveryRetry: true }]) {
+        io.adminIntents.length = 0;
+        expect((await startRuntime(context, io, false, options)).status).toBe(0);
+        expect(sourceTruthWaits(io.adminIntents)).toEqual([false]);
+      }
+    });
+
+    test("the in-process runtime admin waits for the control lock only for a sync that asked", () => {
+      expect(runtimeAdminWaitsForControlLock({ kind: "token-sync", verbose: false, controlLockWait: true })).toBe(true);
+      expect(runtimeAdminWaitsForControlLock({ kind: "token-sync", verbose: false })).toBe(false);
+      expect(runtimeAdminWaitsForControlLock({ kind: "token-sync", verbose: false, mode: "startup-convergence" })).toBe(false);
+      expect(runtimeAdminWaitsForControlLock({ kind: "prepare-token-sources" })).toBe(false);
     });
 
     test("the watcher spawned after a receipt-gated launch re-reads sources before its first wait", () => {

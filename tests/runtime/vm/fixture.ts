@@ -21,7 +21,7 @@
 //     `addSession`, D30);
 //   - the agent image: a small ext4 made with `mkfs.ext4 -d` (the converter
 //     is WP2.2), holding a hostile `/init` and `/sbin/init` (SEC-7) and the
-//     static test tools (`probe`, `guest_mux_open`);
+//     static test tools (`probe`, `guest_mux_open`, `guest_bridge_kill`);
 //   - stand-in listeners on `projectd.sock`, the proxy folder sockets and a
 //     second session's `ctl`, so the S1 negatives have a live target;
 //   - an install prefix copied from `dist/vm-parts` (`make vm-parts`), so a
@@ -96,6 +96,7 @@ const CRATES_TARGET = path.join(REPO_ROOT, "packages/vm-runtime/crates/target/de
 /** Static test tools (`cargo build --examples`), not parts. */
 export const PROBE = path.join(CRATES_TARGET, "probe");
 export const GUEST_MUX_OPEN = path.join(CRATES_TARGET, "guest_mux_open");
+export const GUEST_BRIDGE_KILL = path.join(CRATES_TARGET, "guest_bridge_kill");
 
 const BOOT_DEADLINE_MS = 60_000;
 const STEP_DEADLINE_MS = 20_000;
@@ -256,7 +257,7 @@ export type ImageOptions = Readonly<{ hostileInit?: boolean }>;
  * `/init` and `/sbin/init` (they print the marker if anything ever runs
  * them), and the static test tools under `/rftest`. Booted `snapshot=on`.
  */
-export function makeAgentImage(file: string, work: string): void {
+export function makeAgentImage(file: string, work: string, size = "64M"): void {
   const tree = path.join(work, "image-tree");
   fs.rmSync(tree, { recursive: true, force: true });
   for (const d of ["run", "proc", "sys", "dev", "tmp", "sbin", "rftest", "mnt", "home/agent"]) fs.mkdirSync(path.join(tree, d), { recursive: true });
@@ -272,13 +273,13 @@ export function makeAgentImage(file: string, work: string): void {
   fs.writeFileSync(path.join(tree, "rftest/agent"), STAND_IN_AGENT, { mode: 0o755 });
   fs.mkdirSync(path.join(tree, "bin"));
   for (const applet of ["sh", "readlink", "tr", "cat", "sed", "head", "sleep"]) fs.symlinkSync(GUEST_BUSYBOX, path.join(tree, "bin", applet));
-  for (const tool of [PROBE, GUEST_MUX_OPEN]) {
+  for (const tool of [PROBE, GUEST_MUX_OPEN, GUEST_BRIDGE_KILL]) {
     if (!fs.existsSync(tool)) throw new Error(`${tool} is missing: run \`cargo build --locked --examples\` in packages/vm-runtime/crates (make test-runtime-vm does)`);
     fs.copyFileSync(tool, path.join(tree, "rftest", path.basename(tool)));
     fs.chmodSync(path.join(tree, "rftest", path.basename(tool)), 0o755);
   }
   fs.rmSync(file, { force: true });
-  const r = childProcess.spawnSync("mkfs.ext4", ["-q", "-F", "-E", "root_owner=0:0", "-d", tree, file, "64M"], { encoding: "utf8" });
+  const r = childProcess.spawnSync("mkfs.ext4", ["-q", "-F", "-E", "root_owner=0:0", "-d", tree, file, size], { encoding: "utf8" });
   if (r.status !== 0) throw new Error(`mkfs.ext4 failed: ${r.stderr}`);
   fs.rmSync(tree, { recursive: true, force: true });
 }

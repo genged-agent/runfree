@@ -93,13 +93,16 @@ export async function startConcurrentHeldLaunches(
   fs.writeFileSync(holdMarker, "");
   const before = new Set(sessionContainers(fixture));
   const runs = Array.from({ length: count }, () => startRunfree(fixture, ["claude"], extraEnv));
-  const exited = runs.map(() => false);
+  const exited: Array<string | undefined> = runs.map(() => undefined);
   runs.forEach((run, index) => {
-    void run.completion.then(() => { exited[index] = true; }, () => { exited[index] = true; });
+    void run.completion.then(
+      (result) => { exited[index] = `status ${String(result.status)}: ${describeOutput(result.output, 4000)}`; },
+      (error: unknown) => { exited[index] = `spawn error: ${String(error)}`; },
+    );
   });
   const containers = await waitFor(() => {
-    const ended = exited.findIndex(Boolean);
-    if (ended !== -1) throw new Error(`concurrent held launch ${ended} ended before its session was held`);
+    const ended = exited.findIndex((detail) => detail !== undefined);
+    if (ended !== -1) throw new Error(`concurrent held launch ${ended} ended before its session was held (${exited[ended] ?? ""})`);
     const held = sessionContainers(fixture).filter((id) => !before.has(id) && heldAcknowledged(fixture, id));
     return held.length >= count ? held : undefined;
   }, HELD_PEER_START_TIMEOUT_MS, `${count} concurrent held launches`);

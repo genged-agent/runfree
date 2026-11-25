@@ -97,6 +97,23 @@ describe("claude.json shared through its own folder (VM-AG-5a)", () => {
     expect(Date.now() - started).toBeLessThan(2000);
     ensure();
     expect(fs.lstatSync(file).isFile()).toBe(true);
-    expect(fs.readdirSync(path.join(stateDir, CLAUDE_JSON_ASIDE_DIR)).length).toBeGreaterThanOrEqual(3);
+    // L1: this launch removed what earlier ones moved aside (a link, two hard-link names), then moved the FIFO aside.
+    const left = fs.readdirSync(path.join(stateDir, CLAUDE_JSON_ASIDE_DIR));
+    expect(left).toHaveLength(1);
+    expect(fs.lstatSync(path.join(stateDir, CLAUDE_JSON_ASIDE_DIR, left[0] as string)).isFIFO()).toBe(true);
+    expectOutsideUntouched();
+  });
+
+  test("guest root leaves a folder with a link to a host file: moved aside, never walked by a launch; the next launch keeps it for destroy (L1)", async () => {
+    await guest(`mkdir /mnt/cj/d && ln -s ${outside} /mnt/cj/d/evil`);
+    ensure();
+    expect(fs.readdirSync(path.dirname(file))).toEqual(["claude.json"]);
+    logs.length = 0;
+    ensure();
+    const left = fs.readdirSync(path.join(stateDir, CLAUDE_JSON_ASIDE_DIR));
+    expect(left).toHaveLength(1);
+    expect(fs.readdirSync(path.join(stateDir, CLAUDE_JSON_ASIDE_DIR, left[0] as string))).toEqual(["evil"]);
+    expect(logs.join("\n")).toMatch(/`runfree destroy` removes them/);
+    expectOutsideUntouched();
   });
 });

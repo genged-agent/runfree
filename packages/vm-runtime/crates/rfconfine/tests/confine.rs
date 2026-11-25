@@ -3,7 +3,7 @@
 //! that the command never ran.
 mod common;
 use common::*;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{symlink, FileTypeExt};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -334,4 +334,111 @@ fn a_socket_folder_must_be_a_folder() {
     let f = d.join("f");
     std::fs::write(&f, "x").unwrap();
     assert_refused(&run_probe(&["--sock", &s(&f)], &["env"]), "is not a directory");
+}
+
+const ENOSPC: &str = "errno 28";
+
+#[test]
+fn the_default_scratch_is_a_capped_tmpfs() {
+    // Every helper but the agent QEMU keeps it (spec VM-AG-1, M1).
+    let o = run_probe(&[], &["fill", "/scratch/big", "300"]);
+    assert_eq!(stdout(&o).trim(), format!("fill={ENOSPC}"), "{}", stderr(&o));
+}
+
+#[test]
+fn a_scratch_folder_replaces_the_tmpfs_and_is_not_capped() {
+    let d = tmp("scratch");
+    let sc = d.join("scratch");
+    std::fs::create_dir(&sc).unwrap();
+    // Under a socket folder, as the agent QEMU's session folder holds it.
+    let o = run_probe(&["--sock", &s(&d), "--scratch", &s(&sc)], &["fill", "/scratch/big", "300"]);
+    assert_eq!(stdout(&o).trim(), "fill=ok", "{}", stderr(&o));
+    assert_eq!(std::fs::metadata(sc.join("big")).unwrap().len(), 300 << 20);
+    std::fs::remove_file(sc.join("big")).unwrap();
+    // The socket folder above it still takes sockets only.
+    let out = stdout(&run_probe(&["--sock", &s(&d), "--scratch", &s(&sc)], &["mknodes", &s(&d)]));
+    assert!(out.contains(&format!("symlink={EACCES}")), "{out}");
+    assert!(out.contains("sock=ok"), "{out}");
+    // TMPDIR still names it.
+    let out = stdout(&run_probe(&["--scratch", &s(&sc)], &["env"]));
+    assert!(out.contains("env=TMPDIR=/scratch"), "{out}");
+}
+
+#[test]
+fn scratch_is_refused_for_the_dialer_twice_or_when_not_a_real_folder() {
+    let d = tmp("scratch-refused");
+    let o = run_probe(&["--net", "host", "--scratch", &s(&d)], &["env"]);
+    assert_refused(&o, "--scratch is refused with --net host");
+    let o = run_probe(&["--scratch", &s(&d), "--scratch", &s(&d)], &["env"]);
+    assert_refused(&o, "duplicate --scratch");
+    let f = d.join("f");
+    std::fs::write(&f, "x").unwrap();
+    assert_refused(&run_probe(&["--scratch", &s(&f)], &["env"]), "is not a directory");
+    let l = d.join("link");
+    symlink(&d, &l).unwrap();
+    let o = run_probe(&["--scratch", &s(&l)], &["env"]);
+    assert_eq!(o.status.code(), Some(EXIT_REFUSED), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "");
+}
+
+#[test]
+fn nothing_made_in_scratch_can_be_moved_or_linked_into_the_socket_folder_above_it() {
+    // Review of M1: QEMU may make any name in /scratch (its Rw grant), and the
+    // session folder above it is a socket folder projectd connects into by
+    // name (`ctl`). Neither view of scratch/ (the /scratch bind, or the folder
+    // seen under the --sock bind) may move or link a name into it.
+    let d = tmp("scratch-into-sock");
+    let sc = d.join("scratch");
+    std::fs::create_dir(&sc).unwrap();
+    let ctl = d.join("ctl");
+    let _listener = std::os::unix::net::UnixListener::bind(&ctl).unwrap();
+    let listed = ["--sock", &s(&d), "--scratch", &s(&sc)];
+    let out = stdout(&run_probe(&listed, &["mknodes", "/scratch"]));
+    for made in ["symlink=ok", "reg=ok", "fifo=ok", "sock=ok"] {
+        assert!(out.contains(made), "{made}: {out}");
+    }
+    let via_sock = |n: &str| s(&sc.join(n));
+    for (op, from, to) in [
+        ("rename", "/scratch/l".to_string(), s(&ctl)),
+        ("rename", "/scratch/l".to_string(), s(&d.join("new"))),
+        ("rename", "/scratch/p".to_string(), s(&d.join("new"))),
+        ("link", "/scratch/f".to_string(), s(&d.join("new"))),
+        ("rename", via_sock("l"), s(&ctl)),
+        ("rename", via_sock("l"), s(&d.join("new"))),
+        ("rename", via_sock("p"), s(&d.join("new"))),
+        ("link", via_sock("f"), s(&d.join("new"))),
+    ] {
+        let o = run_probe(&listed, &[op, &from, &to]);
+        let line = stdout(&o);
+        assert!(
+            line.starts_with(&format!("{op}=errno ")),
+            "{op} {from} -> {to}: {line} {}",
+            stderr(&o)
+        );
+    }
+    assert!(
+        std::fs::symlink_metadata(&ctl).unwrap().file_type().is_socket(),
+        "ctl is still the socket"
+    );
+    assert!(!d.join("new").exists());
+}
+
+#[test]
+fn the_scratch_folder_cannot_be_removed_or_renamed_through_the_socket_folder_grant() {
+    let d = tmp("scratch-keep");
+    let sc = d.join("scratch");
+    std::fs::create_dir(&sc).unwrap();
+    let listed = ["--sock", &s(&d), "--scratch", &s(&sc)];
+    for (op, args) in [
+        ("rmdir", vec![s(&sc)]),
+        ("rename", vec![s(&sc), s(&d.join("moved"))]),
+        ("unlink", vec![s(&sc)]),
+    ] {
+        let mut a = vec![op];
+        a.extend(args.iter().map(String::as_str));
+        let line = stdout(&run_probe(&listed, &a));
+        assert!(line.starts_with(&format!("{op}=errno ")), "{op}: {line}");
+    }
+    assert!(std::fs::symlink_metadata(&sc).unwrap().is_dir());
+    assert!(!d.join("moved").exists());
 }

@@ -110,7 +110,7 @@ import {
   credentialSyncIntent,
   credentialClearSourceIntent,
 } from "../packages/cli/src/admin/options.ts";
-import { tryAcquireControlLock } from "../packages/cli/src/control/lock.ts";
+import { controlLockPath, tryAcquireControlLock } from "../packages/cli/src/control/lock.ts";
 import {
   admitPreparedRuntimeTokenSources,
   clearPreparedRuntimeTokenSources,
@@ -229,7 +229,11 @@ function writeFixtureRepo(policy: unknown): void {
 async function runAdmin(
   action: () => void | Promise<void>,
   extraEnv: NodeJS.ProcessEnv = {},
-  stateOverrides: Readonly<{ policyAccess?: "effective-read-only"; validatedRuntime?: ReturnType<typeof tokenSyncValidatedRuntime> }> = {},
+  stateOverrides: Readonly<{
+    policyAccess?: "effective-read-only";
+    validatedRuntime?: ReturnType<typeof tokenSyncValidatedRuntime>;
+    controlLockWait?: boolean;
+  }> = {},
 ): Promise<AdminRunResult> {
   fs.mkdirSync(home, { recursive: true });
   const env = {
@@ -4894,6 +4898,149 @@ describe("convergent proxy token store", () => {
       const free = await runAdmin(() => credentialSyncIntent(watchInput), watchEnv, stateOverrides);
       expect(free.status, free.stderr).toBe(0);
       expect(readJsonLines(opLogPath)).toHaveLength(readsBefore + 1);
+      expect(readTokenStatus().github).toMatchObject({ ok: true, state: "ok" });
+    });
+
+    /**
+     * Another process holding the project control lock the way a concurrent
+     * launch's credential step does: a live owner, then a release (or, with
+     * `release: false`, a death that leaves the lock directory behind).
+     */
+    async function holdControlLockInChild(holdMs: number, options: { release?: boolean } = {}): Promise<{ exited: Promise<void>; kill: () => void }> {
+      const lockPath = controlLockPath(adminProjectInfoForTokenSync());
+      fs.mkdirSync(path.dirname(lockPath), { recursive: true, mode: 0o700 });
+      const script = [
+        "const fs = require('node:fs');",
+        "const [lockPath, holdMs, release] = process.argv.slice(1);",
+        "fs.mkdirSync(lockPath, { mode: 0o700 });",
+        "fs.writeFileSync(lockPath + '/owner.json', JSON.stringify({ schemaVersion: 1, pid: process.pid, nonce: 'held-by-test', createdAt: new Date().toISOString() }));",
+        "setTimeout(() => { if (release === '1') fs.rmSync(lockPath, { recursive: true, force: true }); process.exit(0); }, Number(holdMs));",
+      ].join("\n");
+      const child = childProcess.spawn(process.execPath, ["-e", script, lockPath, String(holdMs), options.release === false ? "0" : "1"], { stdio: "ignore" });
+      const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+      const deadline = Date.now() + 10_000;
+      while (!fs.existsSync(path.join(lockPath, "owner.json"))) {
+        if (Date.now() > deadline) throw new Error("the test control lock holder never took the lock");
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      return { exited, kill: () => { child.kill("SIGKILL"); } };
+    }
+
+    test("a launch's credential sync waits for a control lock another launch holds, then syncs", async () => {
+      // Two launches started together contend for the control lock in their
+      // credential syncs: one launch's deferred source-truth sync meets the
+      // other's sync under the lock. Contention is not a refusal for a launch:
+      // it waits, as its control preparation does.
+      writeGithubOnePasswordFixture();
+      const fakeDocker = installTokenSyncDockerFake();
+      const hostOpBin = makeHostOpBin();
+      const opLogPath = path.join(tmpBase, `launch-wait-op-${Math.random().toString(16).slice(2)}.jsonl`);
+      installFakeOp(hostOpBin, { logPath: opLogPath, output: "ghp_secret\n" });
+      selectEffectiveControlsFromProjectPolicy();
+      const ackEnv = await convergeSelectedGeneration();
+      const holder = await holdControlLockInChild(800);
+      const startedAt = Date.now();
+      const launch = await runAdmin(async () => {
+        prepareRuntimeTokenSources();
+        await credentialSyncIntent(syncInput);
+      }, { ...opEnv(fakeDocker, hostOpBin), ...ackEnv }, {
+        policyAccess: "effective-read-only",
+        validatedRuntime: tokenSyncValidatedRuntime(),
+        controlLockWait: true,
+      });
+      await holder.exited;
+      expect(launch.status, launch.stderr).toBe(0);
+      expect(launch.stderr).not.toContain("credential resolution cannot start");
+      expect(Date.now() - startedAt).toBeGreaterThanOrEqual(500);
+      expect(readJsonLines(opLogPath)).toHaveLength(1);
+      expect(readTokenStatus().github).toMatchObject({ ok: true, state: "ok" });
+    });
+
+    test("a launch's wait for the control lock leaves the event loop free, so a stop signal is handled at once", async () => {
+      // The host ends a launch from its signal handlers, which run on the event
+      // loop: a wait that blocked the thread would hold Ctrl-C and SIGTERM until
+      // the lock came free or the wait bound passed.
+      writeGithubOnePasswordFixture();
+      const fakeDocker = installTokenSyncDockerFake();
+      const hostOpBin = makeHostOpBin();
+      installFakeOp(hostOpBin, { output: "ghp_secret\n" });
+      selectEffectiveControlsFromProjectPolicy();
+      const ackEnv = await convergeSelectedGeneration();
+      const holder = await holdControlLockInChild(1_500);
+      const startedAt = performance.now();
+      let handledAfterMs: number | undefined;
+      const handler = setTimeout(() => { handledAfterMs = performance.now() - startedAt; }, 100);
+      const launch = await runAdmin(() => credentialSyncIntent(syncInput), { ...opEnv(fakeDocker, hostOpBin), ...ackEnv }, {
+        policyAccess: "effective-read-only",
+        validatedRuntime: tokenSyncValidatedRuntime(),
+        controlLockWait: true,
+      });
+      const syncedAfterMs = performance.now() - startedAt;
+      clearTimeout(handler);
+      await holder.exited;
+      expect(launch.status, launch.stderr).toBe(0);
+      expect(syncedAfterMs).toBeGreaterThanOrEqual(1_000);
+      expect(handledAfterMs).toBeDefined();
+      expect(handledAfterMs as number).toBeLessThan(syncedAfterMs - 500);
+    });
+
+    test("a sync that did not ask to wait (an admin or policy command's) still refuses at once on a busy control lock", async () => {
+      writeGithubOnePasswordFixture();
+      const fakeDocker = installTokenSyncDockerFake();
+      const hostOpBin = makeHostOpBin();
+      const opLogPath = path.join(tmpBase, `admin-fast-op-${Math.random().toString(16).slice(2)}.jsonl`);
+      installFakeOp(hostOpBin, { logPath: opLogPath, output: "ghp_secret\n" });
+      selectEffectiveControlsFromProjectPolicy();
+      const ackEnv = await convergeSelectedGeneration();
+      const holder = await holdControlLockInChild(5_000);
+      try {
+        const startedAt = performance.now();
+        const admin = await runAdmin(() => credentialSyncIntent(syncInput), { ...opEnv(fakeDocker, hostOpBin), ...ackEnv }, {
+          policyAccess: "effective-read-only",
+          validatedRuntime: tokenSyncValidatedRuntime(),
+        });
+        expect(performance.now() - startedAt).toBeLessThan(2_000);
+        expect(admin.status).not.toBe(0);
+        expect(admin.stderr).toContain("credential resolution cannot start while another control operation is in progress");
+        expect(readJsonLines(opLogPath)).toHaveLength(0);
+      } finally {
+        holder.kill();
+        await holder.exited;
+      }
+    });
+
+    test("a launch's wait for the control lock is bounded: it refuses before any source read or token write, and a dead holder's lock is reclaimed", async () => {
+      writeGithubOnePasswordFixture();
+      const fakeDocker = installTokenSyncDockerFake();
+      const hostOpBin = makeHostOpBin();
+      const opLogPath = path.join(tmpBase, `launch-wait-bound-op-${Math.random().toString(16).slice(2)}.jsonl`);
+      installFakeOp(hostOpBin, { logPath: opLogPath, output: "ghp_secret\n" });
+      selectEffectiveControlsFromProjectPolicy();
+      const ackEnv = await convergeSelectedGeneration();
+      const env = { ...opEnv(fakeDocker, hostOpBin), ...ackEnv, RUNFREE_TEST_CONTROL_LOCK_WAIT_MS: "300" };
+      const overrides = { policyAccess: "effective-read-only" as const, validatedRuntime: tokenSyncValidatedRuntime(), controlLockWait: true };
+      const writesBefore = tokenWrites(fakeDocker.dockerLog);
+      // A holder that outlives the wait, then dies without releasing.
+      const holder = await holdControlLockInChild(60_000, { release: false });
+      try {
+        const sync = await runAdmin(() => credentialSyncIntent(syncInput), env, overrides);
+        expect(sync.status).not.toBe(0);
+        expect(sync.stderr).toContain("credential resolution cannot start while another control operation is in progress");
+        expect(readJsonLines(opLogPath)).toHaveLength(0);
+        expect(tokenWrites(fakeDocker.dockerLog)).toBe(writesBefore);
+        expect(tokenRemovalCount(fakeDocker.dockerLog)).toBe(0);
+      } finally {
+        holder.kill();
+        await holder.exited;
+      }
+      // The dead holder left its lock directory; the next launch reclaims it.
+      expect(fs.existsSync(controlLockPath(adminProjectInfoForTokenSync()))).toBe(true);
+      const reclaimed = await runAdmin(async () => {
+        prepareRuntimeTokenSources();
+        await credentialSyncIntent(syncInput);
+      }, env, overrides);
+      expect(reclaimed.status, reclaimed.stderr).toBe(0);
+      expect(readJsonLines(opLogPath)).toHaveLength(1);
       expect(readTokenStatus().github).toMatchObject({ ok: true, state: "ok" });
     });
 

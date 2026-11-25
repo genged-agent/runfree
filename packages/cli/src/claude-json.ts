@@ -3,7 +3,8 @@
 //
 //   <state>/claude-json/          0700, Runfree-owned, holds only the file
 //     claude.json                 0600, the agent's read-write ~/.claude.json
-//   <state>/claude-json-refused/  entries Runfree moved aside (never read again)
+//   <state>/claude-json-refused/  entries Runfree moved aside (never read again;
+//                                 removed on the next launch or by destroy)
 //
 // Docker binds the file; the VM shares the folder and the guest binds the
 // file into place, so the agent's writes persist on both backends. In the VM,
@@ -17,6 +18,16 @@
 // Reclaim: `ensureClaudeJson` runs before every launch. A refused file and
 // any other name in the folder are moved aside by `rename` (which never
 // follows a link), and a fresh `{}` takes the file's place.
+//
+// The moved-aside entries (Phase 7.1 L1): the next launch removes them,
+// before it moves new ones, at most a budget per launch (entries and time).
+// Each is one name in `claude-json-refused/`, a host-only folder: `lstat`,
+// then `unlink` of a non-folder (a link goes as itself, never followed) or
+// `rmdir` of an empty folder. A non-empty folder is never walked here: a
+// live VM session's virtiofsd may still hold a handle inside it (it was in
+// the share) and could swap a subfolder for a link mid-walk (FILE-3). It is
+// left for `runfree destroy`, which removes the whole folder by budgeted
+// walk once no VM helper of the project lives (vm-lifecycle.ts).
 //
 // Migration from `<state>/claude.json` (before this folder existed), in this
 // order, each step safe to repeat after a crash:
@@ -43,6 +54,8 @@ export const CLAUDE_JSON_MAX_BYTES = 16 * 1024 * 1024;
 const FILE_MODE = 0o600;
 /** Names moved aside per launch; the rest go on the next one. */
 const ASIDE_BUDGET = 256;
+/** Moved-aside entries one launch removes, and its time limit (LIFE-12); the rest go on the next one. */
+const ASIDE_RECLAIM_BUDGET = Object.freeze({ maxEntries: 512, maxMs: 2_000 });
 const EMPTY = "{}\n";
 
 export function claudeJsonPath(stateDir: string): string {
@@ -152,6 +165,57 @@ function moveAside(stateDir: string, dir: string, name: string): string {
   return to;
 }
 
+/**
+ * Removes what earlier launches moved aside (L1): non-folders and empty
+ * folders, one name at a time, never following a link and never walking
+ * into a folder. Never throws: whatever is left goes on the next launch, or
+ * with `runfree destroy`.
+ */
+export function reclaimClaudeJsonAside(stateDir: string, log: (line: string) => void, budget = ASIDE_RECLAIM_BUDGET, now: () => number = Date.now): void {
+  const aside = path.join(stateDir, CLAUDE_JSON_ASIDE_DIR);
+  let st: fs.Stats | undefined;
+  try {
+    st = fs.lstatSync(aside, { throwIfNoEntry: false });
+  } catch (error) {
+    log(`could not read ${aside}: ${(error as Error).message}`);
+    return;
+  }
+  if (st === undefined) return;
+  if (!st.isDirectory()) {
+    log(`${aside} is not a folder; left for \`runfree destroy\``);
+    return;
+  }
+  const end = now() + budget.maxMs;
+  let removed = 0;
+  let keptFolders = 0;
+  let listing: fs.Dir;
+  try {
+    listing = fs.opendirSync(aside);
+  } catch (error) {
+    log(`could not list ${aside}: ${(error as Error).message}`);
+    return;
+  }
+  try {
+    for (let seen = 0, e = listing.readSync(); e !== null && seen < budget.maxEntries && now() <= end; seen += 1, e = listing.readSync()) {
+      const entry = path.join(aside, e.name);
+      try {
+        const est = fs.lstatSync(entry, { throwIfNoEntry: false });
+        if (est === undefined) continue;
+        if (!est.isDirectory()) fs.unlinkSync(entry);
+        else fs.rmdirSync(entry);
+        removed += 1;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "ENOTEMPTY" || code === "EEXIST") keptFolders += 1;
+      }
+    }
+  } finally {
+    listing.closeSync();
+  }
+  if (removed > 0) log(`removed ${removed} moved-aside entries from ${aside}`);
+  if (keptFolders > 0) log(`kept ${keptFolders} moved-aside folder(s) in ${aside}: \`runfree destroy\` removes them`);
+}
+
 /** Creates the file with `{}` (never through a link, never over an existing name). */
 function createEmpty(filePath: string): void {
   let fd: number;
@@ -213,6 +277,7 @@ export function ensureClaudeJson(stateDir: string, log: (line: string) => void):
   const dir = path.dirname(filePath);
   ensureSafeProjectDir(stateDir, dir, 0o700);
   fs.chmodSync(dir, 0o700);
+  reclaimClaudeJsonAside(stateDir, log);
   migrateLegacy(stateDir, filePath, log);
 
   let opened: ReturnType<typeof openChecked>;

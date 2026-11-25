@@ -951,6 +951,15 @@ export function resolveRuntimeAdminEnvironment(
   return { env, activeEffective };
 }
 
+/**
+ * Whether this in-process admin call waits out a busy control lock: only the
+ * source-truth sync a session launch or `runfree up` asked to wait. Every other
+ * intent, and every other start's sync, keeps failing fast.
+ */
+export function runtimeAdminWaitsForControlLock(intent: RuntimeAdminIntent): boolean {
+  return intent.kind === "token-sync" && intent.mode === undefined && intent.controlLockWait === true;
+}
+
 function createNodeRuntimeIO(): RuntimeIO {
   let tokenResolutionReceipts: TokenResolutionReceipt[] = [];
   return {
@@ -976,6 +985,7 @@ function createNodeRuntimeIO(): RuntimeIO {
         env,
         runtimeContext: context,
         validatedRuntime: context.validatedRuntime,
+        controlLockWait: runtimeAdminWaitsForControlLock(intent),
       });
       // The in-process runtime admin only issues a fixed set of internal intents.
       // Dispatch them to the typed enforcement within the admin state, preserving

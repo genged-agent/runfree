@@ -367,10 +367,13 @@ vm-parts-clean:
 # VMs from the parts `make vm-parts` builds (and compiles in), with the
 # rfconfine probe and the hostile-guest tool from the crates' examples. KVM
 # only: TCG is out of the first VM release (D27), so there is no TCG target.
+# The CLI-level tests (tests/runtime/vm/cli-*.vm.test.ts, plan WP6.6) run
+# dist/runfree, built here after vm-parts so it carries those parts' manifest.
 # Like vm-parts, it leaves the regenerated parts manifest in place;
 # `make vm-parts-clean` puts back the committed one.
 test-runtime-vm: vm-parts
 	cd $(VM_CRATES) && $(CARGO) build --locked --examples
+	pnpm run build:bin
 	pnpm exec vitest run --project runtime-vm
 
 test-watch:

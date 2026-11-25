@@ -46,6 +46,26 @@ fn main() {
                 Err(e) => println!("write=errno {}", e.raw_os_error().unwrap_or(0)),
             }
         }
+        "fill" => {
+            // fill PATH MIB: write MIB MiB of real (non-sparse) data, synced.
+            let mib: usize = arg(2).parse().expect("MIB");
+            let chunk = vec![0x5a_u8; 1 << 20];
+            let r = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(arg(1))
+                .and_then(|mut f| {
+                    for _ in 0..mib {
+                        f.write_all(&chunk)?;
+                    }
+                    f.sync_all()
+                });
+            match r {
+                Ok(()) => println!("fill=ok"),
+                Err(e) => println!("fill=errno {}", e.raw_os_error().unwrap_or(0)),
+            }
+        }
         "net" => {
             for (name, fam) in [
                 ("inet", libc::AF_INET),
@@ -244,6 +264,8 @@ fn main() {
             );
             println!("unlink_sock={}", res(std::fs::remove_file(d.join("s")).map_or_else(neg, |_| 0)));
         }
+        "rmdir" => println!("rmdir={}", res(std::fs::remove_dir(arg(1)).map_or_else(neg, |_| 0))),
+        "unlink" => println!("unlink={}", res(std::fs::remove_file(arg(1)).map_or_else(neg, |_| 0))),
         "rename" => println!("rename={}", res(std::fs::rename(arg(1), arg(2)).map_or_else(neg, |_| 0))),
         "link" => println!("link={}", res(std::fs::hard_link(arg(1), arg(2)).map_or_else(neg, |_| 0))),
         "remount" => {
