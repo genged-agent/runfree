@@ -224,7 +224,7 @@ export class CliProject {
   readonly paths: ProjectdPaths;
   readonly #sessions = new Set<ChildProcess>();
 
-  private constructor(root: string, bin: string) {
+  private constructor(root: string, bin: string, backend: "vm" | "docker") {
     this.root = root;
     this.bin = bin;
     this.projectRoot = path.join(root, "p");
@@ -244,7 +244,7 @@ export class CliProject {
       XDG_DATA_HOME: path.join(root, "x/data"),
       XDG_STATE_HOME: path.join(root, "x/state"),
       XDG_CACHE_HOME: path.join(root, "x/cache"),
-      RUNFREE_BACKEND: "vm",
+      RUNFREE_BACKEND: backend,
     };
     this.hash = projectHash(this.projectRoot);
     this.paths = projectdPaths(this.hash, this.env);
@@ -254,12 +254,17 @@ export class CliProject {
    * A fresh project with the stand-in image and the agent-claude service,
    * its startup controls and build input approved through the CLI's own
    * refusals. No daemon, no CA and no converted disk exist yet.
+   *
+   * The measurement benches (plan WP7.3) use the other shape: `standIn:
+   * false` keeps the image's real agents, `services` names the services to
+   * enable instead of `agent-claude`, and `backend: "docker"` runs the same
+   * commands on today's Docker backend (spec O3).
    */
-  static create(o: Readonly<{ binary?: string }> = {}): CliProject {
+  static create(o: Readonly<{ binary?: string; backend?: "vm" | "docker"; standIn?: boolean; services?: readonly string[] }> = {}): CliProject {
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), VM_FIXTURE_PREFIX)));
-    const project = new CliProject(root, installCli(path.join(root, "prefix"), o.binary ?? builtCli()));
+    const project = new CliProject(root, installCli(path.join(root, "prefix"), o.binary ?? builtCli()), o.backend ?? "vm");
     try {
-      project.#provision();
+      project.#provision(o.standIn !== false, o.services ?? ["agent-claude"]);
     } catch (error) {
       project.dispose();
       throw error;
@@ -267,16 +272,18 @@ export class CliProject {
     return project;
   }
 
-  #provision(): void {
+  #provision(standIn: boolean, services: readonly string[]): void {
     fs.writeFileSync(path.join(this.projectRoot, "package.json"), `${JSON.stringify({ name: "runfree-vm-cli-live", private: true })}\n`);
     fs.writeFileSync(path.join(this.projectRoot, ".gitignore"), `${STAND_IN_DIR}/\n`);
     git(this.projectRoot, ["init", "-q", "-b", "main"]);
     git(this.projectRoot, ["add", "package.json", ".gitignore"]);
     git(this.projectRoot, ["commit", "-q", "-m", "initial"]);
-    for (const args of [["init"], ["image", "init"], ["service", "enable", "agent-claude", "--no-reload"]]) this.ok(args);
+    for (const args of [["init"], ["image", "init"], ...services.map((s) => ["service", "enable", s, "--no-reload"])]) this.ok(args);
     const image = path.join(this.projectRoot, ".runfree/image");
-    fs.writeFileSync(path.join(image, STAND_IN_FILE), STAND_IN, { mode: 0o755 });
-    fs.appendFileSync(path.join(image, "Dockerfile"), STAND_IN_DOCKERFILE);
+    if (standIn) {
+      fs.writeFileSync(path.join(image, STAND_IN_FILE), STAND_IN, { mode: 0o755 });
+      fs.appendFileSync(path.join(image, "Dockerfile"), STAND_IN_DOCKERFILE);
+    }
 
     // `up` runs the startup review first and refuses with the exact approval
     // commands, before any daemon starts (nothing exists in the VM folder).

@@ -42,7 +42,16 @@ const liveRuntimeTests = ["tests/runtime/**/*.live.test.ts"];
 // command line names it, so `pnpm test` never runs it.
 const VM_RUNTIME_PROJECT = "runtime-vm";
 const vmRuntimeTests = ["tests/runtime/vm/**/*.vm.test.ts"];
-const vmRuntimeSelected = process.argv.slice(2).some((arg, index, args) => arg === `--project=${VM_RUNTIME_PROJECT}` || (arg === "--project" && args[index + 1] === VM_RUNTIME_PROJECT));
+const projectSelected = (name: string): boolean => process.argv.slice(2).some((arg, index, args) => arg === `--project=${name}` || (arg === "--project" && args[index + 1] === name));
+const vmRuntimeSelected = projectSelected(VM_RUNTIME_PROJECT);
+
+// The VM measurement benches (`make bench-vm`, VM runtime plan WP7.3): they
+// record numbers (spec O2, O3), not pass/fail proofs, take minutes each and
+// boot real guests, so they are their own opt-in project, never part of
+// `pnpm test` or `make test-runtime-vm`.
+const BENCH_VM_PROJECT = "bench-vm";
+const benchVmTests = ["tests/runtime/vm/bench/**/*.bench.test.ts"];
+const benchVmSelected = projectSelected(BENCH_VM_PROJECT);
 
 // Every project runs on the pinned Git, never the host's
 // (tests/support/pinned-git.ts). Declared per project like the bundle setups;
@@ -100,6 +109,7 @@ const {
 const commonExclude = [
   ...liveRuntimeTests,
   ...vmRuntimeTests,
+  ...benchVmTests,
   ...cliE2eTests,
   "projects/**",
   // Maintainer-only and gitignored; it has its own local/scripts/vitest.config.ts.
@@ -181,6 +191,24 @@ const vmRuntimeProject: TestProjectConfiguration = {
     testTimeout: 5 * 60_000,
     hookTimeout: 5 * 60_000,
     sequence: { groupOrder: 6 },
+  },
+};
+
+const benchVmProject: TestProjectConfiguration = {
+  extends: true,
+  test: {
+    name: BENCH_VM_PROJECT,
+    include: benchVmTests,
+    exclude: commonExclude.filter((pattern) => !benchVmTests.includes(pattern)),
+    // One file at a time, one test at a time: a measurement beside another
+    // measures the contention, not the system.
+    pool: "forks",
+    maxWorkers: 1,
+    fileParallelism: false,
+    isolate: true,
+    testTimeout: 30 * 60_000,
+    hookTimeout: 30 * 60_000,
+    sequence: { groupOrder: 7 },
   },
 };
 
@@ -270,6 +298,7 @@ export default defineConfig({
       },
       ...(liveRuntimeEnabled ? [liveRuntimeProject] : []),
       ...(vmRuntimeSelected ? [vmRuntimeProject] : []),
+      ...(benchVmSelected ? [benchVmProject] : []),
       ...(cliE2eEnabled ? [cliE2eProject] : []),
       ...(cliE2eLiveEnabled ? [cliE2eLiveProject] : []),
     ],

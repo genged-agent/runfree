@@ -1,6 +1,6 @@
 SHELL := /bin/bash
 
-.PHONY: help test test-all test-release test-static test-unit test-agent test-proxy test-security test-property-soak test-mutation test-templates test-cli-e2e test-cli-e2e-live test-runtime test-runtime-core test-runtime-extended test-runtime-smoke test-runtime-live test-runtime-live-topology test-runtime-live-managed-launch test-runtime-live-egress test-runtime-live-connect-guard test-runtime-live-request-shape test-runtime-live-audit test-runtime-live-allowlist test-runtime-live-policy-mutation test-runtime-live-mcp-enable test-runtime-live-helper-reclaim test-runtime-live-host-service test-live-session-admission-docker-desktop test-live-session-admission-negative-docker-desktop test-live-session-admission-attached-docker-desktop test-live-session-renewal-docker-desktop test-live-session-independence-docker-desktop test-live-session-admission-crash-docker-desktop test-live-session-admission-drift-docker-desktop test-live-session-entry-gate-docker-desktop reclaim-runtime-sandbox reclaim-runtime-sandbox-apply test-watch test-vm-crates test-runtime-vm vm-parts vm-parts-reproducible vm-parts-clean test-git test-git-build git-bins-add git-bins-pin
+.PHONY: help test test-all test-release test-static test-unit test-agent test-proxy test-security test-property-soak test-mutation test-templates test-cli-e2e test-cli-e2e-live test-runtime test-runtime-core test-runtime-extended test-runtime-smoke test-runtime-live test-runtime-live-topology test-runtime-live-managed-launch test-runtime-live-egress test-runtime-live-connect-guard test-runtime-live-request-shape test-runtime-live-audit test-runtime-live-allowlist test-runtime-live-policy-mutation test-runtime-live-mcp-enable test-runtime-live-helper-reclaim test-runtime-live-host-service test-live-session-admission-docker-desktop test-live-session-admission-negative-docker-desktop test-live-session-admission-attached-docker-desktop test-live-session-renewal-docker-desktop test-live-session-independence-docker-desktop test-live-session-admission-crash-docker-desktop test-live-session-admission-drift-docker-desktop test-live-session-entry-gate-docker-desktop reclaim-runtime-sandbox reclaim-runtime-sandbox-apply test-watch test-vm-crates test-runtime-vm bench-vm vm-parts vm-parts-reproducible vm-parts-clean test-git test-git-build git-bins-add git-bins-pin
 
 help:
 	@printf '%s\n' \
@@ -42,6 +42,7 @@ help:
 		'  make vm-parts-reproducible  vm-parts twice (second --no-cache); fails unless every part is byte-identical' \
 		'  make vm-parts-clean       Put back the committed (empty) parts manifest and remove dist/vm-parts' \
 		'  make test-runtime-vm      VM live suite (tests/runtime/vm): runs vm-parts, then boots real agent VMs; needs KVM (no TCG yet)' \
+		'  make bench-vm             VM measurements (tests/runtime/vm/bench): the numbers behind the VM runtime limits (by hand; needs KVM and Docker; BENCH_FILE=<file>, BENCH_IDLE_EXIT=1)' \
 		'  make test-git             Git-dependent tests on every pinned Git (GIT=<version> one lane, GIT_TEST=<file> one file)' \
 		'  make test-git-build GIT=<version>  Build one pinned Git from source into the cache (needs cc and libcurl dev files)' \
 		'  make git-bins-add GIT=<version> [REPLACE=<version>]  Lock a new pinned Git from its signed kernel.org tarball' \
@@ -375,6 +376,20 @@ test-runtime-vm: vm-parts
 	cd $(VM_CRATES) && $(CARGO) build --locked --examples
 	pnpm run build:bin
 	pnpm exec vitest run --project runtime-vm
+
+# The VM measurement benches (VM runtime plan WP7.3; spec D18, O2, O3): the
+# numbers behind the proposed limits (proxy VM memory for large bodies,
+# boot-to-ready, dialer and host-service caps, mux throughput, agent VM
+# memory with the real agents, today's Docker memory, start time, idle exit).
+# Same prerequisites as test-runtime-vm, plus Docker for the agent image and
+# the Docker-backend comparison. Results: stdout and
+# local/bench/vm-measurements.jsonl. By hand, on a quiet host; never a gate.
+# BENCH_FILE=<file> runs one bench; BENCH_IDLE_EXIT=1 also waits out the
+# 10-minute idle exit (VM-PD-5).
+bench-vm: vm-parts
+	cd $(VM_CRATES) && $(CARGO) build --locked --examples
+	pnpm run build:bin
+	pnpm exec vitest run --project bench-vm $(BENCH_FILE)
 
 test-watch:
 	pnpm run test:watch
