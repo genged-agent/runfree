@@ -4871,9 +4871,10 @@ describe("convergent proxy token store", () => {
       expect({ markerReads, startedAtReads, composeLookups }).toEqual({ markerReads: 2, startedAtReads: 3, composeLookups: 0 });
     });
 
-    test("an effective-policy watcher reads no source while another control operation holds the control lock, and reads it once the lock is free", async () => {
+    test("an effective-policy watcher reads no source while another control operation holds the control lock past its wait, and reads it once the lock is free", async () => {
       // The watcher reads sources before its lock; the same precheck the
-      // locked pass runs still comes first.
+      // locked pass runs still comes first. It waits for a busy lock, as a
+      // launch does; past that bounded wait the pass refuses.
       writeGithubOnePasswordFixture();
       const fakeDocker = installTokenSyncDockerFake();
       const hostOpBin = makeHostOpBin();
@@ -4888,7 +4889,7 @@ describe("convergent proxy token store", () => {
       const held = tryAcquireControlLock(adminProjectInfoForTokenSync());
       expect(held).toBeDefined();
       try {
-        const busy = await runAdmin(() => credentialSyncIntent(watchInput), watchEnv, stateOverrides);
+        const busy = await runAdmin(() => credentialSyncIntent(watchInput), { ...watchEnv, RUNFREE_TEST_CONTROL_LOCK_WAIT_MS: "300" }, stateOverrides);
         expect(busy.stderr).toContain("credential resolution cannot start while another control operation is in progress");
         expect(readJsonLines(opLogPath)).toHaveLength(readsBefore);
         expect(tokenRemovalCount(fakeDocker.dockerLog)).toBe(0);
@@ -4925,6 +4926,36 @@ describe("convergent proxy token store", () => {
       }
       return { exited, kill: () => { child.kill("SIGKILL"); } };
     }
+
+    test("an effective-policy watcher waits for a control lock another operation releases, then reads its source once", async () => {
+      // Peer sessions' watchers share persisted receipts, so they fall due
+      // together and meet on the control lock. Contention costs the waiting
+      // watcher the holder's turn, never a failed pass and a minute's retry.
+      writeGithubOnePasswordFixture();
+      const fakeDocker = installTokenSyncDockerFake();
+      const hostOpBin = makeHostOpBin();
+      const opLogPath = path.join(tmpBase, `watch-wait-op-${Math.random().toString(16).slice(2)}.jsonl`);
+      installFakeOp(hostOpBin, { logPath: opLogPath, output: "ghp_secret\n" });
+      await populate(fakeDocker, hostOpBin);
+      const ackEnv = await convergeSelectedGeneration();
+      const watchInput = { ...syncInput, watch: true, initialSourceTruth: true };
+      const watchEnv = { ...opEnv(fakeDocker, hostOpBin), ...ackEnv, RUNFREE_TEST_TOKEN_SYNC_WATCH_ITERATIONS: "1", RUNFREE_TEST_TOKEN_SYNC_WATCH_SLEEP_MS: "1" };
+      const readsBefore = readJsonLines(opLogPath).length;
+      const holder = await holdControlLockInChild(800);
+      const startedAt = Date.now();
+      const watched = await runAdmin(() => credentialSyncIntent(watchInput), watchEnv, {
+        policyAccess: "effective-read-only",
+        validatedRuntime: tokenSyncValidatedRuntime(),
+      });
+      await holder.exited;
+      expect(watched.status, watched.stderr).toBe(0);
+      expect(watched.stderr).not.toContain("credential resolution cannot start");
+      expect(watched.stderr).not.toContain("credential sync watch iteration failed");
+      expect(Date.now() - startedAt).toBeGreaterThanOrEqual(500);
+      expect(readJsonLines(opLogPath)).toHaveLength(readsBefore + 1);
+      expect(tokenRemovalCount(fakeDocker.dockerLog)).toBe(0);
+      expect(readTokenStatus().github).toMatchObject({ ok: true, state: "ok" });
+    });
 
     test("a launch's credential sync waits for a control lock another launch holds, then syncs", async () => {
       // Two launches started together contend for the control lock in their

@@ -394,6 +394,12 @@ describe("launch latency: sub-second launch plan Phase B", () => {
     try {
       peers = await startHeldPeers(fixture, 1);
       releaseHoldMarker(fixture);
+      // The peer's new lifecycle record changed the image-cleanup inputs, so
+      // the first launch beside it runs that pass under the lock. Its cost
+      // grows with the host's whole image store, not with anything the warm
+      // peer path does, and it can spend the startup handoff allowance on its
+      // own. This launch takes it; the judged launch below must skip it.
+      launchClaudeTimed(fixture);
       const sampler = samplePeerRequests(peers.map((peer) => peer.container), `https://${SHARED_CREDENTIAL_HOST}/`);
       let launched: Readonly<{ status: number | null; output: string }>;
       try {
@@ -409,7 +415,8 @@ describe("launch latency: sub-second launch plan Phase B", () => {
       expect(milliseconds(launched.output, "runtime-validation")).toBeUndefined();
       expect(timing(launched.output, "startup:restore-sessions")).toContain("skipped warm-peer");
       expect(milliseconds(launched.output, "startup:reconcile-sessions")).toBeGreaterThanOrEqual(0);
-      expect(timing(launched.output, "launch-handoff")).toContain("minted");
+      expect(timing(launched.output, "image-cleanup"), describeOutput(launched.output)).toContain("skipped inputs-unchanged");
+      expect(timing(launched.output, "launch-handoff"), describeOutput(launched.output)).toContain("minted");
       for (const peer of peers) {
         expect(dockerOrThrow("peer state", ["inspect", "-f", "{{.State.Running}}", peer.container])).toBe("true");
       }

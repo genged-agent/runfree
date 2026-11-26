@@ -383,18 +383,20 @@ async function lockedWatchPass(
 ): Promise<TokenSyncResult> {
   const preparation = await prepareWatchReads(reads, lifetime);
   try {
-    lifetime.assertActive();
-    return syncTokens({
-      exitOnFailure: false,
-      quiet: options.quiet,
-      verbose: options.verbose,
-      resolutionLedger: options.resolutionLedger,
-      sourceSecretCache: options.sourceSecretCache,
-      ...(options.mode ? { mode: options.mode } : {}),
-      ...(options.keepLastGoodOnAnyResolutionFailure ? { keepLastGoodOnAnyResolutionFailure: true } : {}),
-      lifetime,
-      watchPreparation: preparation,
-      ...(observedRuntime ? { observedRuntime } : {}),
+    return await withLaunchControlLockWait(() => {
+      lifetime.assertActive();
+      return syncTokens({
+        exitOnFailure: false,
+        quiet: options.quiet,
+        verbose: options.verbose,
+        resolutionLedger: options.resolutionLedger,
+        sourceSecretCache: options.sourceSecretCache,
+        ...(options.mode ? { mode: options.mode } : {}),
+        ...(options.keepLastGoodOnAnyResolutionFailure ? { keepLastGoodOnAnyResolutionFailure: true } : {}),
+        lifetime,
+        watchPreparation: preparation,
+        ...(observedRuntime ? { observedRuntime } : {}),
+      });
     });
   } catch (error) {
     // A Docker client ended by a signal: if that was the watch's own stop,
@@ -429,13 +431,14 @@ async function runWatchPass(options: WatchPassOptions, lifetime: CredentialLifet
     verbose: options.verbose,
     sourceSecretCache: options.sourceSecretCache,
   };
-  const planned = planWatchCredentialReads({ ...planInput, ...(options.mode ? { mode: options.mode } : {}), ...(snapshot ? { snapshot } : {}) });
+  const planned = await planWatchCredentialReads({ ...planInput, ...(options.mode ? { mode: options.mode } : {}), ...(snapshot ? { snapshot } : {}), lifetime });
   const sync = await lockedWatchPass(options, lifetime, planned.reads, planned.observedRuntime);
   if (sync.unprepared.length === 0) return sync;
-  const followUp = planWatchCredentialReads({
+  const followUp = await planWatchCredentialReads({
     ...planInput,
     only: new Set(sync.unprepared),
     snapshot: { runtimeState: sync.runtimeState, storeGeneration: sync.storeGeneration },
+    lifetime,
   });
   const second = await lockedWatchPass(options, lifetime, followUp.reads, undefined);
   return {
@@ -453,6 +456,12 @@ async function syncTokensWatch(options: { cacheSourceSecrets?: boolean; delayFir
   ) {
     childEnv().RUNFREE_TEST_TOKEN_SYNC_WATCH_NOW_MS = String(Date.now());
   }
+  // Peer sessions' watchers share persisted receipts, so they fall due
+  // together and meet on the control lock, as they do any launch or policy
+  // change that holds it. Each pass waits for the lock as a launch's
+  // source-truth sync does (bounded, its lifetime checked before every try)
+  // instead of failing and retrying a minute later.
+  currentAdminState().controlLockWait = true;
   const lifetimeFd = parentLifetimePipeFd();
   const lifetime = createCredentialLifetime({
     lifetimeFd,

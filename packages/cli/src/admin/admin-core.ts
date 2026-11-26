@@ -3158,7 +3158,7 @@ export type WatchCredentialReads = Readonly<{
  * listing and reports anything else as unprepared). No source is read for a
  * runtime that needs validation or cannot be observed.
  */
-export function planWatchCredentialReads(input: Readonly<{
+export async function planWatchCredentialReads(input: Readonly<{
   ledger: TokenResolutionLedger;
   mode?: TokenSyncMode;
   only?: ReadonlySet<string>;
@@ -3166,7 +3166,9 @@ export function planWatchCredentialReads(input: Readonly<{
   quiet?: boolean;
   verbose?: boolean;
   sourceSecretCache?: SourceSecretCache;
-}>): WatchCredentialReads {
+  /** The watch's lifetime: a wait for a busy control lock ends with it. */
+  lifetime?: CredentialLifetime;
+}>): Promise<WatchCredentialReads> {
   let observedRuntime: ProxyRuntime | undefined;
   let runtimeState: ProxyRuntimeState;
   let storeGeneration: string | undefined;
@@ -3242,7 +3244,10 @@ export function planWatchCredentialReads(input: Readonly<{
   if (reads.length > 0 && currentAdminState().policyAccess === "effective-read-only") {
     // The same precheck the locked pass repeats: no source is read for a
     // selection the proxy has not converged on.
-    const effective = assertEffectiveControlConvergedBeforeCredentialResolution({ onBusy: "die", phase: "preparation" });
+    const effective = await withLaunchControlLockWait(() => {
+      input.lifetime?.assertActive();
+      return assertEffectiveControlConvergedBeforeCredentialResolution({ onBusy: "die", phase: "preparation" });
+    });
     effective?.lock.release();
     observedRuntime ??= effective?.runtime;
   }
@@ -3535,15 +3540,16 @@ function assertPreparedOnlyCovers(dueTokenNames: readonly string[]): void {
 }
 
 /**
- * Runs `attempt` (a one-shot source-truth sync) again while another operation
- * holds the control lock, when this admin call asked to wait
- * (`AdminState.controlLockWait`). The wait is `waitWhileControlLockBusy`: an
- * async sleep, so the host's signal handlers still run and Ctrl-C or SIGTERM
- * ends the launch at once, on a monotonic clock, bounded by the launch lock
- * window. A busy attempt fails before it reads a source or writes anything.
- * Past the bound it refuses as an unwaited sync does.
+ * Runs `attempt` (a one-shot source-truth sync, or one step of a watcher
+ * pass) again while another operation holds the control lock, when this
+ * admin call asked to wait (`AdminState.controlLockWait`). The wait is
+ * `waitWhileControlLockBusy`: an async sleep, so the host's signal handlers
+ * still run and Ctrl-C or SIGTERM ends the launch at once, on a monotonic
+ * clock, bounded by the launch lock window. A busy attempt fails before it
+ * reads a source or writes anything. Past the bound it refuses as an
+ * unwaited sync does.
  */
-export async function withLaunchControlLockWait<T>(attempt: () => Promise<T>): Promise<T> {
+export async function withLaunchControlLockWait<T>(attempt: () => T | Promise<T>): Promise<T> {
   if (currentAdminState().controlLockWait !== true) return attempt();
   const project = currentAdminState().runtimeContext?.project ?? adminProjectInfo();
   const windowMs = fakeDockerMsOverride(childEnv().RUNFREE_TEST_CONTROL_LOCK_WAIT_MS);
