@@ -13,6 +13,11 @@
 // measured for one upload size: if the peaks match, the body is buffered
 // before the upstream connection, and the in-VM measurement (whose local
 // upstream the image's CA bundle does not trust) is valid for peak RSS.
+//
+// With the 64 MiB request body limit (D38, NET-10) the uploads split: 64 MiB
+// is at the limit and must complete (200); 65 MiB and 256 MiB declared are
+// refused before any body byte (413); 256 MiB chunked is refused once it
+// passes the limit (413). The peaks show what the limit bounds.
 
 import fs from "node:fs";
 import https from "node:https";
@@ -21,8 +26,11 @@ import path from "node:path";
 
 import { afterAll, describe, test } from "vitest";
 
+import { REQUEST_BODY_LIMIT_BYTES } from "../../../../packages/proxy/src/denial.ts";
 import { createUpstreamCertificate, openConnectTunnel, type RunningProxy, startProxy, tlsHandshakeOverTunnel } from "../../../../packages/proxy/src/server.test-harness.ts";
 import { BENCH_DEADLINE_MS, MIB, r1, record, RssSampler, rssMiB, sleep } from "./support.ts";
+
+const LIMIT_MIB = REQUEST_BODY_LIMIT_BYTES / MIB;
 
 const BENCH = "proxy-memory";
 const POLICY = { hosts: ["127.0.0.1"], tokens: {}, writeApproval: "allow" };
@@ -76,40 +84,55 @@ async function upstream(): Promise<Upstream> {
 
 type Transfer = { ms: number; bytes: number; status: string };
 
-/** One request through the proxy's CONNECT + MITM path, the body streamed in 1 MiB writes. */
-async function request(proxyPort: number, upPort: number, o: { path: string; method?: string; bodyBytes?: number }): Promise<Transfer> {
+/** One request through the proxy's CONNECT + MITM path, the body streamed in 1 MiB writes (chunked framing when `chunked`). The proxy closes the connection on a 413 mid-body, so writes stop at close. */
+async function request(proxyPort: number, upPort: number, o: { path: string; method?: string; bodyBytes?: number; chunked?: boolean }): Promise<Transfer> {
   const t0 = performance.now();
   const tunnel = await openConnectTunnel({ authority: "127.0.0.1:443", proxyPort });
   if (tunnel.head.statusCode !== 200) throw new Error(`CONNECT ${tunnel.head.statusCode}`);
   const s = await tlsHandshakeOverTunnel(tunnel.socket);
+  s.on("error", () => {});
   const bodyBytes = o.bodyBytes ?? 0;
+  const framing = o.chunked ? ["Transfer-Encoding: chunked"] : [`Content-Length: ${bodyBytes}`];
   s.write(
     [
       `${o.method ?? "GET"} https://127.0.0.1:${upPort}${o.path} HTTP/1.1`,
       `Host: 127.0.0.1:${upPort}`,
-      ...(bodyBytes > 0 ? [`Content-Length: ${bodyBytes}`, "Content-Type: application/octet-stream"] : []),
+      ...(bodyBytes > 0 ? [...framing, "Content-Type: application/octet-stream"] : []),
       "Connection: close",
       "",
       "",
     ].join("\r\n"),
   );
-  if (bodyBytes > 0) {
-    const chunk = Buffer.alloc(MIB, 121);
-    for (let sent = 0; sent < bodyBytes; sent += MIB) {
-      if (!s.write(chunk.subarray(0, Math.min(MIB, bodyBytes - sent)))) await new Promise((r) => s.once("drain", r));
-    }
-  }
   let bytes = 0;
   let head = "";
-  await new Promise<void>((resolve, reject) => {
+  const answered = new Promise<void>((resolve) => {
     s.on("data", (d: Buffer) => {
       if (head.length < 64) head += d.toString("latin1", 0, 64);
       bytes += d.length;
     });
     s.once("end", resolve);
     s.once("close", resolve);
-    s.once("error", reject);
   });
+  if (bodyBytes > 0) {
+    const chunk = Buffer.alloc(MIB, 121);
+    for (let sent = 0; sent < bodyBytes && !s.destroyed; sent += MIB) {
+      const part = chunk.subarray(0, Math.min(MIB, bodyBytes - sent));
+      const frame = o.chunked ? Buffer.concat([Buffer.from(`${part.length.toString(16)}\r\n`), part, Buffer.from("\r\n")]) : part;
+      if (!s.write(frame)) {
+        await new Promise<void>((r) => {
+          const done = (): void => {
+            s.off("drain", done);
+            s.off("close", done);
+            r();
+          };
+          s.once("drain", done);
+          s.once("close", done);
+        });
+      }
+    }
+    if (o.chunked && !s.destroyed) s.write("0\r\n\r\n");
+  }
+  await answered;
   return { ms: performance.now() - t0, bytes, status: head.split("\r\n")[0] ?? "" };
 }
 
@@ -160,54 +183,63 @@ async function freshProxy(o: { untrusted?: boolean } = {}): Promise<void> {
   await sleep(1_500);
 }
 
-describe("VM-PX-13 large bodies, proxy process on the host", () => {
+describe("VM-PX-13 large bodies, proxy process on the host, with the request body limit (D38)", () => {
   test(
-    "idle; 128 MiB and 256 MiB uploads, two concurrent 256 MiB uploads, 256 MiB download, two concurrent 256 MiB downloads; each on a fresh proxy (cold) and in one long-lived proxy (warm); trusted vs untrusted upstream",
+    "idle; 64 MiB upload at the limit, two concurrent 64 MiB uploads, 65 MiB and 256 MiB declared over the limit (413), 256 MiB chunked (413), two concurrent 256 MiB (413), 256 MiB download, two concurrent 256 MiB downloads; each on a fresh proxy (cold) and in one long-lived proxy (warm); trusted vs untrusted upstream",
     async () => {
       up = await upstream();
       await freshProxy();
       record({ bench: BENCH, item: "proxy idle RSS", value: { rssMiB: r1(rssMiB(proxyPid())) }, method: "VmRSS 1.5 s after the proxy reported listening" });
       const upPort = up.port;
-      const upload = (mib: number) => request((proxy as RunningProxy).port, upPort, { path: "/upload", method: "POST", bodyBytes: mib * MIB });
+      const upload = (mib: number, chunked = false) => request((proxy as RunningProxy).port, upPort, { path: "/upload", method: "POST", bodyBytes: mib * MIB, chunked });
       const download = (mib: number) => request((proxy as RunningProxy).port, upPort, { path: `/big?mb=${mib}` });
-      const completed = (ts: Transfer[], what: string): void => {
-        for (const t of ts) if (!t.status.startsWith("HTTP/1.1 200")) throw new Error(`${what} did not complete: ${t.status}`);
+      const expectStatus = (status: string) => (ts: Transfer[], what: string): void => {
+        for (const t of ts) if (!t.status.startsWith(`HTTP/1.1 ${status}`)) throw new Error(`${what}: expected ${status}, got: ${t.status || "(no answer)"}`);
       };
-      const scenarios: [string, () => Promise<Transfer[]>][] = [
-        ["upload 128 MiB", async () => [await upload(128)]],
-        ["upload 256 MiB", async () => [await upload(256)]],
-        ["two concurrent 256 MiB uploads", () => Promise.all([upload(256), upload(256)])],
-        ["download 256 MiB", async () => [await download(256)]],
-        ["two concurrent 256 MiB downloads", () => Promise.all([download(256), download(256)])],
-        ["one 256 MiB upload and one 256 MiB download, concurrent", () => Promise.all([upload(256), download(256)])],
+      const completed = expectStatus("200");
+      const refused = expectStatus("413");
+      const scenarios: [string, () => Promise<Transfer[]>, (ts: Transfer[], what: string) => void][] = [
+        [`upload ${LIMIT_MIB} MiB (at the limit)`, async () => [await upload(LIMIT_MIB)], completed],
+        [`two concurrent ${LIMIT_MIB} MiB uploads (at the limit)`, () => Promise.all([upload(LIMIT_MIB), upload(LIMIT_MIB)]), completed],
+        [`upload ${LIMIT_MIB + 1} MiB declared (refused)`, async () => [await upload(LIMIT_MIB + 1)], refused],
+        ["upload 256 MiB declared (refused)", async () => [await upload(256)], refused],
+        ["upload 256 MiB chunked (refused past the limit)", async () => [await upload(256, true)], refused],
+        ["two concurrent 256 MiB chunked uploads (refused past the limit)", () => Promise.all([upload(256, true), upload(256, true)]), refused],
+        ["download 256 MiB", async () => [await download(256)], completed],
+        ["two concurrent 256 MiB downloads", () => Promise.all([download(256), download(256)]), completed],
+        ["one 256 MiB chunked upload (refused) and one 256 MiB download, concurrent", () => Promise.all([upload(256, true), download(256)]), (ts, what) => {
+          refused([ts[0] as Transfer], what);
+          completed([ts[1] as Transfer], what);
+        }],
       ];
       // Cold: a fresh process per scenario, so the peak is the scenario's own,
       // not the heap another transfer left behind.
-      for (const [name, run] of scenarios) {
+      for (const [name, run, check] of scenarios) {
         await freshProxy();
         const { transfers } = await measure(`${name} (cold proxy)`, run);
-        completed(transfers, name);
+        check(transfers, name);
       }
       // Warm: the same scenarios in order on one long-lived proxy, as the
       // proxy VM's server lives: the heap a transfer leaves raises the next peak.
       await freshProxy();
-      for (const [name, run] of scenarios) {
+      for (const [name, run, check] of scenarios) {
         const { transfers } = await measure(`${name} (warm, sequential)`, run);
-        completed(transfers, name);
+        check(transfers, name);
       }
-      if ((up.received[0] ?? 0) !== 128 * MIB) throw new Error(`the upstream did not see the 128 MiB body: ${up.received.join(",")}`);
+      const atLimit = up.received.filter((n) => n === REQUEST_BODY_LIMIT_BYTES).length;
+      if (atLimit !== 6 || up.received.length !== 6) throw new Error(`the upstream saw ${up.received.length} bodies, ${atLimit} at the limit; expected exactly the six at-limit uploads: ${up.received.join(",")}`);
 
       // Untrusted upstream: the proxy VM's image bundle does not trust the
-      // in-VM bench's local upstream, so its upload ends in the proxy's
-      // upstream-failure answer. This shows how much of the peak that path
-      // reaches (the in-VM number is a lower bound by the difference).
+      // in-VM bench's local upstream, so an at-limit upload ends in the
+      // proxy's upstream-failure answer. This shows how much of the peak that
+      // path reaches (the in-VM number is a lower bound by the difference).
       await freshProxy({ untrusted: true });
-      const untrusted = await measure("upload 128 MiB (cold proxy, untrusted upstream)", async () => [await upload(128)]);
+      const untrusted = await measure(`upload ${LIMIT_MIB} MiB (cold proxy, untrusted upstream)`, async () => [await upload(LIMIT_MIB)]);
       record({
         bench: BENCH,
-        item: "untrusted-upstream share of the upload peak",
+        item: "untrusted-upstream share of the at-limit upload peak",
         value: { untrustedStatus: (untrusted.transfers[0] as Transfer).status, untrustedPeakMiB: untrusted.peakMiB },
-        method: "same 128 MiB upload against a cold proxy that does not trust the upstream; compare with the cold trusted peak above",
+        method: `same ${LIMIT_MIB} MiB upload against a cold proxy that does not trust the upstream; compare with the cold trusted peak above`,
       });
     },
     BENCH_DEADLINE_MS,

@@ -99,6 +99,9 @@ export function doctorIntent(input: DoctorInput): void {
       console.log(`  ${remedy.mcpEnable("<agent>", "<server>")}`);
       console.log(`  or remove the server and its OAuth hosts: ${remedy.mcpRevoke("<agent>", "<server>")}`);
       console.log(`inspect: ${diagnostic.command}`);
+    } else if (diagnostic.status === "request-body") {
+      console.log(`${host}: a request body over the proxy's per-request limit was refused with a 413 (${requests})`);
+      console.log("the host is allowed and no policy change raises the limit; the agent must send a smaller body (split the upload)");
     } else if (diagnostic.status === "request-shape") {
       const method = diagnostic.method ? ` method ${sanitizeForTerminal(diagnostic.method)}` : "";
       console.log(`${host} blocked by request rules (${sanitizeForTerminal(diagnostic.reason ?? "request-shape")}${method}, ${requests})`);

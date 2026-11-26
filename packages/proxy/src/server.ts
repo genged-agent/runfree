@@ -22,6 +22,7 @@ import {
 import {
   createDenialEventEmitter,
   denialReasonText,
+  REQUEST_BODY_LIMIT_BYTES,
   safePathname,
   syntheticDenialBody,
   webSocketOAuthDenialBody,
@@ -71,6 +72,7 @@ import {
   generateProxyCA,
   generateProxyLeaf,
   runMockttpAdapterSelfTest,
+  type RequestBodyRefusal,
 } from "./mockttp-adapter.js";
 import { classifyMcpRequestBody, MCP_BODY_CAP_BYTES, type McpClassification, type McpDisplayFields } from "./mcp-classify.js";
 import {
@@ -472,6 +474,8 @@ const server = await createMockttpAdapter({
   key,
   missingAdmissionResponse,
   onMissingWebSocket: isMissingAdmissionWebSocket,
+  requestBodyLimitBytes: REQUEST_BODY_LIMIT_BYTES,
+  requestBodyTooLargeResponse,
   onProxyAuthRefused: () => {
     refusedProxyAuthMetadata += 1;
     if (refusedProxyAuthMetadata <= PROXY_AUTH_METADATA_LOG_LIMIT) {
@@ -1270,6 +1274,29 @@ function missingAdmissionResponse(req: ProxyRequest) {
   });
   const response = syntheticDenialResponseFields(host, "missing-admission-record");
   return { response: { ...response, headers: { ...response.headers, connection: "close" } } };
+}
+
+// A request body over REQUEST_BODY_LIMIT_BYTES (VM-PX-13, NET-10): the adapter
+// raises this before admission and policy in `beforeRequest`, so before
+// credential injection, DNS lookup and upstream connect. The adapter stops
+// buffering the body; on HTTP/1.x it reads and drops the rest, refuses any
+// later request on that connection before admission (a request pipelined
+// after the body), and closes once the client is done (lingering close); on
+// HTTP/2 it resets the stream with NO_ERROR after the 413. The client's next
+// request on a new connection is unaffected, so the refusal wedges nothing.
+function requestBodyTooLargeResponse(req: ProxyRequest, refusal: RequestBodyRefusal) {
+  const host = requestHost(req);
+  const method = req.method ?? "<unknown>";
+  emitDenial({ reason: "request-body-too-large", host, method, path: req.url });
+  const response = syntheticDenialResponseFields(host, "request-body-too-large", {
+    method,
+    path: req.url,
+    requestBody: {
+      limitBytes: refusal.limitBytes,
+      ...(refusal.kind === "declared" ? { declaredBytes: refusal.declaredBytes } : {}),
+    },
+  }, 413);
+  return { response };
 }
 
 function admissionHostMismatchResponse(req: ProxyRequest, error: ProxyAdmissionHostMismatchError) {
@@ -2452,6 +2479,10 @@ function tunnelPayloadInspector(host: string): StreamInspector {
   };
 }
 
+// How long the guard keeps a connection whose mockttp side has ended once the
+// client goes quiet (nginx's lingering_timeout is the same idea).
+const GUARD_LINGER_IDLE_MS = 5_000;
+
 function proxyBufferedConnection(
   clientSocket: net.Socket,
   mockttpPort: number,
@@ -2460,7 +2491,13 @@ function proxyBufferedConnection(
   inspect: StreamInspector | undefined,
   onUpstreamConnected?: (localPort: number, socket: net.Socket) => void,
 ): void {
-  const upstreamSocket = net.connect({ host: "127.0.0.1", port: mockttpPort });
+  // Half-open: when mockttp ends its side (a `Connection: close` response, or
+  // the lingering close after a 413, NET-10) the guard passes that FIN on to
+  // the client and keeps forwarding the client's bytes. A full-close socket
+  // would end and destroy itself on mockttp's FIN, the next client chunk would
+  // hit a destroyed socket, and the guard would then reset the client while
+  // the 413 sat unread in its receive buffer.
+  const upstreamSocket = net.connect({ host: "127.0.0.1", port: mockttpPort, allowHalfOpen: true });
   // The internal connect is async and the guard's data listener has already
   // been removed: without an explicit pause, a client that keeps sending (a
   // large plaintext absolute-form request arriving in multiple chunks) would
@@ -2476,6 +2513,8 @@ function proxyBufferedConnection(
   // backpressure by hand: a refusal must be able to sever the connection
   // mid-stream, which a plain pipe cannot do.
   const forward = (chunk: Buffer): boolean => {
+    // mockttp has closed its side for good: nothing reads these bytes.
+    if (upstreamSocket.destroyed) return true;
     const verdict = inspect?.(chunk);
     if (verdict) {
       emitDenial({ reason: verdict.reason, host: verdict.host });
@@ -2492,6 +2531,37 @@ function proxyBufferedConnection(
   clientSocket.on("error", closeBoth);
   clientSocket.once("close", () => upstreamSocket.destroy());
   upstreamSocket.on("error", closeBoth);
+  // Lingering close, guard side: once mockttp has ended its side (after a
+  // `Connection: close` response, or a 413, NET-10) and all it sent has been
+  // written to the client, the guard keeps forwarding the client's bytes
+  // (mockttp reads and drops a refused body, and the adapter refuses any
+  // later request on the connection) but closes both sides once the
+  // client has been quiet for GUARD_LINGER_IDLE_MS. The half-open inner
+  // socket cannot see mockttp's own close while nothing is written to it,
+  // and the client may never close: a FIN does not always reach it (the VM
+  // egress chain), and a refused client may wait for one.
+  upstreamSocket.once("end", () => {
+    let idle: NodeJS.Timeout | undefined;
+    const quiet = () => {
+      clearTimeout(idle);
+      idle = setTimeout(closeBoth, GUARD_LINGER_IDLE_MS);
+      idle.unref();
+    };
+    const linger = () => {
+      if (clientSocket.destroyed) return;
+      quiet();
+      clientSocket.on("data", quiet);
+      clientSocket.once("close", () => clearTimeout(idle));
+    };
+    if (clientSocket.writableFinished) linger();
+    else clientSocket.once("finish", linger);
+  });
+  upstreamSocket.once("close", () => {
+    if (clientSocket.destroyed) return;
+    clientSocket.end();
+    if (clientSocket.writableFinished) clientSocket.destroy();
+    else clientSocket.once("finish", () => clientSocket.destroy());
+  });
   upstreamSocket.on("drain", () => clientSocket.resume());
   upstreamSocket.on("connect", () => {
     // The ephemeral port of this proxy-internal connection is chosen by the

@@ -68,6 +68,25 @@ describe("mockttp adapter boot contract", () => {
       mutate: { trustedSerial: (serial) => (serial ?? 0) + 1 },
       message: /trusted socket admission serial did not survive/,
     },
+    {
+      label: "request body truncation signal wiring (the completion backstop still refuses)",
+      mutate: { unwireBodyTruncationSignal: true },
+      message: /request body truncation signal is not wired: the refusal came from the incomplete backstop/,
+    },
+    {
+      // F2: one read both crosses the limit and completes the message, so the
+      // body is complete when the refusal is decided; the byte count catches it.
+      label: "request body truncation signal wiring, with the over-limit body complete in one write (the byte-count backstop still refuses)",
+      mutate: { unwireBodyTruncationSignal: true, completeOverLimitBody: true },
+      message: /request body truncation signal is not wired: the refusal came from the counted backstop/,
+    },
+    {
+      // F3: a mockttp that ignores maxBodySize waits for the rest of the body
+      // forever; the self-test must fail with a diagnosis, not hang startup.
+      label: "the server's body limit (mockttp ignores maxBodySize)",
+      mutate: { serverBodyLimitBytes: () => 1024 * 1024 * 1024 },
+      message: /no response to the over-limit body within 5 s/,
+    },
   ];
 
   for (const mutation of mutations) {

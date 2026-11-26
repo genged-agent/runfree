@@ -27,6 +27,22 @@ runfree logs proxy --verbose
 Before allowing a host, decide whether you want the agent to reach it. A blocked
 request is the boundary working.
 
+## An upload is refused as too large
+
+The agent gets a 413 with reason `request-body-too-large`, and `runfree
+doctor` prints:
+
+```text
+<host>: a request body over the proxy's per-request limit was refused with a 413 (1 request)
+```
+
+The proxy accepts at most 64 MiB per request body, on every backend, and
+refuses a larger one before it reaches the host: no credential was added and
+nothing was sent. The 413 body names the size the request declared. No policy
+setting raises the limit. Send a smaller body: split the upload into parts,
+or move the data another way. Nothing else is affected; the agent's next
+request on a new connection goes through.
+
 ## Policy edits had no effect
 
 Editing `.runfree/network-policy.json` changes *desired* policy. Nothing changes

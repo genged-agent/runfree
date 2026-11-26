@@ -69,6 +69,8 @@ async function passThroughCalls(upstream: ProxyUpstream | undefined): Promise<Ar
     onMissingWebSocket: () => {},
     onProxyAuthRefused: () => {},
     onSniObservation: () => {},
+    requestBodyLimitBytes: 1024,
+    requestBodyTooLargeResponse: () => ({ response: { statusCode: 413 } }),
     ...(upstream === undefined ? {} : { upstream }),
   });
   await adapter.forAnyRequest().always().thenPassThrough({ beforeRequest: () => undefined, beforeResponse: () => undefined });

@@ -12,7 +12,9 @@
 // (`free-page-reporting=on`), so the number follows the guest's use. The
 // proxy's upstream-failure answer ends each in-VM upload (the image's CA
 // bundle does not trust the local upstream); proxy-memory.bench.test.ts
-// measures how much of the peak that path reaches.
+// measures how much of the peak that path reaches. Uploads over the 64 MiB
+// request body limit (D38) end in the proxy's 413 instead, before any body
+// is buffered past the limit, so the cap is never reached.
 
 import fs from "node:fs";
 import net from "node:net";
@@ -26,6 +28,7 @@ import { confinedHelperPid } from "../../../../packages/cli/src/vm/helper-pid.ts
 import { PROXY_CONSOLE_FILE } from "../../../../packages/cli/src/vm/projectd/daemon.ts";
 import { DIALER_LIMITS } from "../../../../packages/cli/src/vm/projectd/dialer.ts";
 import { HOST_SERVICE_MAX_PER_PORT } from "../../../../packages/cli/src/vm/projectd/host-services.ts";
+import { REQUEST_BODY_LIMIT_BYTES } from "../../../../packages/proxy/src/denial.ts";
 import type { TestPolicy } from "../../../../packages/cli/src/vm/projectd/proxy-authority.test-harness.ts";
 import { cmdline, leftoverFixtureState, processesMentioning, waitFor, waitForAsync } from "../fixture.ts";
 import { addSession, connectThrough, type LiveClient, liveClient, LiveProject, LIVE_BUILD, sessionBody, TlsUpstream } from "../projectd-live.ts";
@@ -403,18 +406,24 @@ async function upload(slot: number, mib: number): Promise<Upload> {
   }
 }
 
-describe("guest RAM under large uploads against the 1 GiB cap (VM-PX-13)", () => {
+describe("guest RAM under large uploads against the 1 GiB cap, with the request body limit (VM-PX-13, D38)", () => {
   test(
-    "128 MiB, 256 MiB, two concurrent 256 MiB uploads through the relay and the proxy VM; the proxy survives or the OOM path is recorded",
+    "64 MiB at the limit, two concurrent 64 MiB, then 128 MiB, 256 MiB and two concurrent 256 MiB (all over the limit: 413) through the relay and the proxy VM; the proxy VM must survive every one",
     async () => {
       let [s1, s2] = (await freshSessions(2)) as [number, number];
       let qemu = qemuPid();
-      const scenarios: [string, (a: number, b: number) => Promise<Upload[]>][] = [
-        ["upload 128 MiB", async (a) => [await upload(a, 128)]],
-        ["upload 256 MiB", async (a) => [await upload(a, 256)]],
-        ["two concurrent 256 MiB uploads", (a, b) => Promise.all([upload(a, 256), upload(b, 256)])],
+      const limitMiB = REQUEST_BODY_LIMIT_BYTES / MIB;
+      // The upstream is untrusted by the image's CA bundle, so an at-limit
+      // upload ends in the proxy's 502 after the body; an upload over the
+      // limit must end in the proxy's own 413 before any upstream connection.
+      const scenarios: [string, (a: number, b: number) => Promise<Upload[]>, string][] = [
+        [`upload ${limitMiB} MiB (at the limit)`, async (a) => [await upload(a, limitMiB)], "HTTP/1.1 502"],
+        [`two concurrent ${limitMiB} MiB uploads (at the limit)`, (a, b) => Promise.all([upload(a, limitMiB), upload(b, limitMiB)]), "HTTP/1.1 502"],
+        ["upload 128 MiB (refused)", async (a) => [await upload(a, 128)], "HTTP/1.1 413"],
+        ["upload 256 MiB (refused)", async (a) => [await upload(a, 256)], "HTTP/1.1 413"],
+        ["two concurrent 256 MiB uploads (refused)", (a, b) => Promise.all([upload(a, 256), upload(b, 256)]), "HTTP/1.1 413"],
       ];
-      for (const [name, scenario] of scenarios) {
+      for (const [name, scenario, expectedStatus] of scenarios) {
         const run = () => scenario(s1, s2);
         const before = await proxyStatus();
         const idle = r1(rssShmemMiB(qemu));
@@ -439,14 +448,18 @@ describe("guest RAM under large uploads against the 1 GiB cap (VM-PX-13)", () =>
             oomKilled: after.boots !== before.boots || after.bootId !== before.bootId,
             oomConsoleLines: oomLines(),
           },
-          method: "agent-side POST through the slot's egress stream, relay, proxy VM (MITM, body buffered) to an untrusted local upstream (502 after the body); QEMU RssShmem sampled every 20 ms",
+          method: "agent-side POST through the slot's egress stream, relay, proxy VM (MITM; body buffered up to the 64 MiB limit, 413 past it) to an untrusted local upstream (502 after an at-limit body); QEMU RssShmem sampled every 20 ms",
         });
         if (after.bootId !== before.bootId) {
-          // The OOM kill took the proxy VM and, with it, every session (VM-PX-13 restart path): fresh VM, fresh sessions.
+          // An OOM kill took the proxy VM and, with it, every session (the VM-PX-13 restart path the limit exists to prevent).
           await waitForAsync("the fresh proxy VM to be ready", async () => (await proxyStatus()).state === "ready", 120_000);
           [s1, s2] = (await freshSessions(2)) as [number, number];
           qemu = qemuPid();
           await sleep(2_000);
+          throw new Error(`${name}: the proxy VM was restarted (boots ${before.boots} -> ${after.boots}); the request body limit did not hold the 1 GiB cap`);
+        }
+        for (const u of uploads) {
+          if (!u.status.startsWith(expectedStatus)) throw new Error(`${name}: expected ${expectedStatus}, got ${u.status}`);
         }
       }
     },

@@ -1,10 +1,13 @@
+import http2 from "node:http2";
 import net from "node:net";
+import stream from "node:stream";
 import tls from "node:tls";
 import * as mockttp from "mockttp";
 // Default imports of the CommonJS modules bind the same exports objects that
 // mockttp's own `require` calls return, so the bundle keeps one mockttp
 // instance. A runtime `createRequire` would not survive `bun build --compile`:
 // the compiled proxy binary carries no `node_modules` to resolve from.
+import bufferUtilsModule from "mockttp/dist/util/buffer-utils";
 import requestUtilsModule from "mockttp/dist/util/request-utils";
 import socketExtensionsModule from "mockttp/dist/util/socket-extensions";
 import socketMetadataModule from "mockttp/dist/util/socket-metadata";
@@ -18,6 +21,39 @@ import type { ProxyUpstream } from "./proxy-upstream.js";
 
 const tlsClientHello = tlsClientHelloModule as unknown as typeof import("read-tls-client-hello");
 const trustedAdmissionSerial = Symbol("runfree.trusted-admission-serial");
+// Set on the raw request stream, to the size it passed, when mockttp's body
+// buffer dropped the body for passing the server's `maxBodySize` (the limit).
+const requestBodyTruncated = Symbol("runfree.request-body-truncated");
+// Set on the raw request stream to mockttp's body buffer for it, so a refusal
+// can empty what the buffer holds and stop it.
+const requestBodyBuffer = Symbol("runfree.request-body-buffer");
+// Set on the completed request mockttp hands to `beforeRequest` when the body
+// is over the limit; `thenPassThrough` turns it into the 413 before admission,
+// policy, credential injection, DNS lookup and upstream connect. (mockttp's
+// rule matchers run earlier, on headers only.)
+const requestBodyRefusal = Symbol("runfree.request-body-refusal");
+// Set on the raw request stream to the body bytes it has delivered, counted
+// apart from mockttp's buffer, for the completion backstop.
+const requestBodyBytesSeen = Symbol("runfree.request-body-bytes-seen");
+// Set on an HTTP/1.x socket to its refusal state, and on every completed
+// request from that socket to the same object. Once a body on the connection
+// is refused, the connection carries no further request: mockttp's parser
+// keeps running while the proxy reads and drops the refused body, so a
+// request the client pipelines after that body would otherwise go through.
+const connectionRefusal = Symbol("runfree.connection-refusal");
+type ConnectionRefusal = { refused: boolean };
+
+/**
+ * Why a request body was refused. `declared`: the `Content-Length` header
+ * is over the limit, refused without waiting for the body (mockttp starts
+ * buffering it when the pass-through step begins; the refusal empties and
+ * stops that buffer). `streamed`: a
+ * chunked, undeclared, or under-declared body grew past the limit; mockttp
+ * dropped what it had buffered and nothing past the limit is kept.
+ */
+export type RequestBodyRefusal =
+  | { kind: "declared"; declaredBytes: number; limitBytes: number }
+  | { kind: "streamed"; limitBytes: number };
 
 type TrustedSocketMetadata = Record<PropertyKey, unknown> & {
   [trustedAdmissionSerial]?: number;
@@ -28,8 +64,19 @@ type SocketMetadataModule = {
   getSocketMetadataFromProxyAuth: (socket: unknown, proxyAuth: string | undefined) => unknown;
 };
 type RequestUtilsModule = {
+  buildBodyReader: (body: Buffer, headers: unknown) => object;
   buildInitiatedRequest: (request: unknown) => object;
   waitForCompletedRequest: (request: unknown) => Promise<object>;
+};
+// `streamToBuffer` is mockttp's one body buffer: every request body it
+// collects goes through it with the server's `maxBodySize`, and it announces
+// a dropped body on its promise's `events` before resolving it empty.
+type BufferingPromise = Promise<Buffer> & {
+  currentChunks?: unknown;
+  events?: { once?: (event: string, listener: (chunks: unknown) => void) => unknown };
+};
+type BufferUtilsModule = {
+  streamToBuffer: (input: stream.Readable, maxSize?: number) => BufferingPromise;
 };
 // The rejection step for WebSocket upgrades. Its `handle` writes the head,
 // calls `socket.end(body)`, then destroys the socket at once, which drops
@@ -44,15 +91,59 @@ type RejectWebSocketStep = {
 type WebSocketStepImplsModule = {
   RejectWebSocketStepImpl?: { prototype: { handle?: unknown } };
 };
-type RawRequest = ProxyRequest & {
+type RawRequest = ProxyRequest & stream.Readable & {
   [trustedAdmissionSerial]?: number;
+  [requestBodyBuffer]?: BufferingPromise;
+  [requestBodyRefusal]?: HeldBodyRefusal;
+  [requestBodyTruncated]?: number;
+  [requestBodyBytesSeen]?: number;
+  [connectionRefusal]?: ConnectionRefusal;
+  complete?: boolean;
+  httpVersionMajor?: number;
   socket?: Record<PropertyKey, unknown>;
+  stream?: unknown;
 };
+// How the adapter learned a body is over the limit: its declared size, the
+// body buffer's truncation signal, or one of two backstops, should the
+// truncation signal ever stop firing: a body still arriving when mockttp
+// called it complete (`incomplete`), or a body whose bytes, counted apart
+// from mockttp's buffer, are over the limit (`counted`). The startup
+// self-test is the control that proves the signal is wired; the backstops
+// only keep a broken signal from failing open.
+type RefusalSource = "declared" | "truncation" | "incomplete" | "counted";
+// A refusal with the raw request it is for, so the pass-through can stop the
+// body and close the connection. The pass-through takes `raw` once and drops
+// it, so nothing keeps the request stream after the refusal is handled; only
+// the refusal itself leaves the adapter.
+type HeldBodyRefusal = { raw: RawRequest | undefined; refusal: RequestBodyRefusal; source: RefusalSource };
+
+// After a 413 on HTTP/1.x the client may still be sending its body. Closing
+// the socket then, with body bytes unread, makes the kernel send a TCP reset,
+// and the reset discards the 413 still unread in the client's receive buffer:
+// the client reports a reset instead of the refusal (seen under load on Bun).
+// So the proxy does what nginx's lingering close does: after the 413 it ends
+// its side and keeps reading, and throwing away, the body (any request that
+// follows it on the connection is refused: `connectionRefusal`), holding nothing,
+// until the client closes, goes idle for the idle cap, sends the byte cap, or
+// the time cap passes. Only then is the socket destroyed.
+const REFUSAL_LINGER_IDLE_MS = 5_000;
+const REFUSAL_LINGER_MAX_MS = 30_000;
+const REFUSAL_LINGER_MAX_BYTES = 512 * 1024 * 1024;
+// An HTTP/2 refusal ends only its stream: once the 413 is sent the proxy
+// resets the stream with NO_ERROR (RFC 9113 section 8.1: the server asks the
+// client to stop sending without error). If the response never finishes, the
+// stream is cancelled after this long.
+const REFUSAL_H2_MAX_MS = 10_000;
+
+// Self-test only: when false, the truncation listener does nothing, as if
+// mockttp's request path had stopped using the patched body buffer.
+let truncationSignalWired = true;
 
 type AdapterContext = {
   admissions: AdmissionRegistry;
   onProxyAuthRefused: () => void;
   onSniObservation: (observation: AdmissionObservation) => void;
+  requestBodyLimitBytes: number;
 };
 
 const contextsByListeningPort = new Map<number, AdapterContext>();
@@ -62,6 +153,7 @@ let socketMetadataKey: symbol;
 export class MockttpAdapterContractError extends Error {}
 
 function loadMockttpInternals(): {
+  bufferUtils: BufferUtilsModule;
   metadata: SocketMetadataModule;
   requestUtils: RequestUtilsModule;
   socketExtensions: SocketExtensionsModule;
@@ -69,11 +161,178 @@ function loadMockttpInternals(): {
 } {
   // Typed loosely here; `installSecurityPatches` checks each shape at startup.
   return {
+    bufferUtils: bufferUtilsModule as unknown as BufferUtilsModule,
     metadata: socketMetadataModule as unknown as SocketMetadataModule,
     requestUtils: requestUtilsModule as unknown as RequestUtilsModule,
     socketExtensions: socketExtensionsModule as unknown as SocketExtensionsModule,
     webSocketSteps: webSocketStepImplsModule as unknown as WebSocketStepImplsModule,
   };
+}
+
+// The request body limit of the server a raw request arrived on, from its
+// listening port (the same lookup the ClientHello observer uses). Undefined
+// for a server this adapter does not own.
+function requestBodyLimitForOngoingRequest(request: unknown): number | undefined {
+  if (request === null || typeof request !== "object") return undefined;
+  const socket = (request as RawRequest).socket;
+  const localPort = socket?.localPort;
+  return typeof localPort === "number" ? contextsByListeningPort.get(localPort)?.requestBodyLimitBytes : undefined;
+}
+
+// The refusal state of the HTTP/1.x connection a raw request arrived on,
+// created on first use. Undefined on HTTP/2: a refusal there ends only its
+// own stream, and the session's other streams are separate requests.
+function connectionRefusalOf(raw: RawRequest): ConnectionRefusal | undefined {
+  if (raw.httpVersionMajor === 2) return undefined;
+  const socket = raw.socket;
+  if (socket === undefined) return undefined;
+  const existing = socket[connectionRefusal] as ConnectionRefusal | undefined;
+  if (existing !== undefined) return existing;
+  const created: ConnectionRefusal = { refused: false };
+  socket[connectionRefusal] = created;
+  return created;
+}
+
+// Marks the connection refused as soon as a body on it is refused, before the
+// parser can hand mockttp the next request on it.
+function markConnectionRefused(raw: RawRequest): void {
+  const state = connectionRefusalOf(raw);
+  if (state !== undefined) state.refused = true;
+}
+
+function attachConnectionRefusal(request: object, raw: RawRequest): object {
+  const state = connectionRefusalOf(raw);
+  if (state === undefined) return request;
+  // Enumerable, for the same spread as the body refusal.
+  Object.defineProperty(request, connectionRefusal, {
+    configurable: false,
+    enumerable: true,
+    value: state,
+    writable: false,
+  });
+  return request;
+}
+
+/** Whether an earlier request body on this request's HTTP/1.x connection was refused. */
+export function requestConnectionRefusedOf(request: ProxyRequest): boolean {
+  return (request as RawRequest)[connectionRefusal]?.refused === true;
+}
+
+// The declared body size, or undefined when there is no single valid
+// `Content-Length`. Node's parser has already refused conflicting values; an
+// undeclared or chunked body is bounded by the streamed check instead.
+function declaredContentLength(headers: unknown): number | undefined {
+  if (headers === null || typeof headers !== "object") return undefined;
+  const raw = (headers as Record<string, unknown>)["content-length"];
+  const value = Array.isArray(raw) ? (raw.length === 1 ? raw[0] : undefined) : raw;
+  if (typeof value !== "string" || !/^\d{1,15}$/.test(value)) return undefined;
+  return Number(value);
+}
+
+function attachRequestBodyRefusal(request: object, raw: RawRequest, refusal: RequestBodyRefusal, source: RefusalSource): object {
+  // Enumerable: mockttp spreads the completed request into the object it
+  // hands `beforeRequest`, and a spread copies only enumerable keys.
+  Object.defineProperty(request, requestBodyRefusal, {
+    configurable: false,
+    enumerable: true,
+    value: { raw, refusal, source } satisfies HeldBodyRefusal,
+    writable: false,
+  });
+  return request;
+}
+
+/** The body refusal recorded on a completed request, if its body is over the limit. */
+export function requestBodyRefusalOf(request: ProxyRequest): RequestBodyRefusal | undefined {
+  return (request as RawRequest)[requestBodyRefusal]?.refusal;
+}
+
+// Takes the raw request out of a held refusal, once: after this no adapter
+// object refers to the request stream.
+function takeRefusedRequest(held: HeldBodyRefusal): RawRequest | undefined {
+  const raw = held.raw;
+  held.raw = undefined;
+  return raw;
+}
+
+// Stops a refused body: mockttp's buffer lets go of what it holds and gets no
+// more, then HTTP/1.x lingers (reads and drops the rest of the connection's
+// bytes, and refuses any later request on it) and HTTP/2 resets the stream
+// once the 413 is out.
+function stopRefusedBody(raw: RawRequest): void {
+  markConnectionRefused(raw);
+  // mockttp's buffer listens for `data`, and once it has dropped a body its
+  // live stream copy is piped from the request; both are let go here.
+  raw.removeAllListeners("data");
+  raw.unpipe();
+  const buffered = raw[requestBodyBuffer];
+  delete raw[requestBodyBuffer];
+  if (Array.isArray(buffered?.currentChunks)) buffered.currentChunks.length = 0;
+  if (raw.httpVersionMajor === 2) {
+    stopRefusedHttp2Stream(raw);
+    return;
+  }
+  lingerAfterRefusal(raw);
+}
+
+function stopRefusedHttp2Stream(raw: RawRequest): void {
+  // Paused, the stream returns no flow-control window, so the client stops
+  // after what is already in flight.
+  raw.pause();
+  const h2stream = raw.stream;
+  if (!(h2stream instanceof stream.Duplex)) return;
+  const h2 = h2stream as stream.Duplex & { close?: (code?: number) => void; closed?: boolean };
+  if (typeof h2.close !== "function") return;
+  const close = (code: number) => {
+    clearTimeout(timer);
+    if (h2.closed !== true && !h2.destroyed) h2.close?.(code);
+  };
+  const timer = setTimeout(() => close(http2.constants.NGHTTP2_CANCEL), REFUSAL_H2_MAX_MS);
+  timer.unref();
+  // `finish`: the 413's headers and body are written and the stream ended
+  // on the proxy's side.
+  h2.once("finish", () => close(http2.constants.NGHTTP2_NO_ERROR));
+  h2.once("close", () => clearTimeout(timer));
+}
+
+function lingerAfterRefusal(raw: RawRequest): void {
+  const socket = raw.socket;
+  if (!(socket instanceof net.Socket)) return;
+  // Node's server destroys a `Connection: close` socket as soon as the
+  // response is written (`destroySoon`), which is the reset above; end it
+  // instead, so the proxy's side closes and the body is still read. (Bun's
+  // server ends the socket itself, which already leaves it readable.)
+  socket.destroySoon = () => {
+    socket.end();
+  };
+  let discarded = 0;
+  const destroy = () => socket.destroy();
+  const maxTimer = setTimeout(destroy, REFUSAL_LINGER_MAX_MS);
+  maxTimer.unref();
+  let idleTimer = setTimeout(destroy, REFUSAL_LINGER_IDLE_MS);
+  idleTimer.unref();
+  const onData = (chunk: Buffer) => {
+    discarded += chunk.length;
+    if (discarded > REFUSAL_LINGER_MAX_BYTES) {
+      destroy();
+      return;
+    }
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(destroy, REFUSAL_LINGER_IDLE_MS);
+    idleTimer.unref();
+  };
+  raw.on("data", onData);
+  socket.on("data", () => {
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(destroy, REFUSAL_LINGER_IDLE_MS);
+    idleTimer.unref();
+  });
+  raw.resume();
+  socket.resume();
+  socket.once("close", () => {
+    clearTimeout(maxTimer);
+    clearTimeout(idleTimer);
+    raw.off("data", onData);
+  });
 }
 
 function serialFromOngoingRequest(request: unknown): number | undefined {
@@ -98,7 +357,7 @@ function attachTrustedSerial(request: object, serial: number | undefined): objec
 }
 
 function installSecurityPatches(): void {
-  const { metadata, requestUtils, socketExtensions, webSocketSteps } = loadMockttpInternals();
+  const { bufferUtils, metadata, requestUtils, socketExtensions, webSocketSteps } = loadMockttpInternals();
   if (typeof metadata.getSocketMetadataFromProxyAuth !== "function") {
     throw new MockttpAdapterContractError("mockttp proxy-auth metadata parser has an unexpected shape");
   }
@@ -106,8 +365,12 @@ function installSecurityPatches(): void {
     throw new MockttpAdapterContractError("mockttp SocketMetadata key has an unexpected shape");
   }
   if (typeof requestUtils.buildInitiatedRequest !== "function"
-    || typeof requestUtils.waitForCompletedRequest !== "function") {
+    || typeof requestUtils.waitForCompletedRequest !== "function"
+    || typeof requestUtils.buildBodyReader !== "function") {
     throw new MockttpAdapterContractError("mockttp request mapping has an unexpected shape");
+  }
+  if (typeof bufferUtils.streamToBuffer !== "function") {
+    throw new MockttpAdapterContractError("mockttp body buffer has an unexpected shape");
   }
   const rejectStep = webSocketSteps.RejectWebSocketStepImpl?.prototype;
   if (rejectStep === undefined || typeof rejectStep.handle !== "function") {
@@ -159,12 +422,85 @@ function installSecurityPatches(): void {
   requestUtils.buildInitiatedRequest = (request: unknown): object => {
     return attachTrustedSerial(originalBuildInitiatedRequest(request), serialFromOngoingRequest(request));
   };
+
+  // Request body limit, part 1: mockttp collects a body with `streamToBuffer`
+  // under the server's `maxBodySize`. Past that size it drops what it has and
+  // resolves the buffer empty, so nothing over the limit is ever held. That
+  // drop is the signal; mark the stream it happened on, synchronously at the
+  // buffer's creation, so no truncation can precede the listener.
+  const originalStreamToBuffer = bufferUtils.streamToBuffer;
+  bufferUtils.streamToBuffer = (input: stream.Readable, maxSize?: number): BufferingPromise => {
+    const buffered = originalStreamToBuffer(input, maxSize);
+    if (typeof buffered.events?.once !== "function") {
+      throw new MockttpAdapterContractError("mockttp body buffer has no truncation signal");
+    }
+    // Only a request on a server this adapter owns: mockttp buffers other
+    // streams (responses) with the same function.
+    if (requestBodyLimitForOngoingRequest(input) === undefined) return buffered;
+    const raw = input as unknown as RawRequest;
+    raw[requestBodyBuffer] = buffered;
+    // The backstop's own count of the body's bytes. mockttp's buffer has
+    // already put the stream in flowing mode, so this listener loses nothing.
+    raw[requestBodyBytesSeen] = 0;
+    input.on("data", (chunk: Buffer) => {
+      raw[requestBodyBytesSeen] = (raw[requestBodyBytesSeen] ?? 0) + chunk.length;
+    });
+    buffered.events.once("truncate", (chunks: unknown) => {
+      if (!truncationSignalWired) return;
+      raw[requestBodyTruncated] = maxSize ?? Number.POSITIVE_INFINITY;
+      markConnectionRefused(raw);
+      // mockttp's live body stream (`bufferThenStream`) copies the chunks
+      // seen so far on this same event, after this listener. The body is
+      // refused, so there is nothing to copy: empty the array (it is the
+      // buffer's `currentChunks`) so no copy of the limit is ever made.
+      if (Array.isArray(chunks)) chunks.length = 0;
+    });
+    return buffered;
+  };
+
+  // Request body limit, part 2: the completed request mockttp builds for
+  // `beforeRequest` carries the refusal. A declared size over the limit is
+  // refused here, without awaiting the body; an undeclared body that grew
+  // past the limit is refused once the buffer reports the drop. The
+  // pass-through then answers 413: no credential injection, no DNS lookup,
+  // no upstream connect.
   const originalWaitForCompletedRequest = requestUtils.waitForCompletedRequest;
   requestUtils.waitForCompletedRequest = async (request: unknown): Promise<object> => {
-    return attachTrustedSerial(
-      await originalWaitForCompletedRequest(request),
-      serialFromOngoingRequest(request),
-    );
+    const serial = serialFromOngoingRequest(request);
+    const limitBytes = requestBodyLimitForOngoingRequest(request);
+    const headers = (request as RawRequest | null)?.headers;
+    const declaredBytes = declaredContentLength(headers);
+    const raw = request as RawRequest;
+    if (limitBytes !== undefined && declaredBytes !== undefined && declaredBytes > limitBytes) {
+      markConnectionRefused(raw);
+      const completed = {
+        ...originalBuildInitiatedRequest(request),
+        body: requestUtils.buildBodyReader(Buffer.alloc(0), headers ?? {}),
+        rawTrailers: [],
+        trailers: {},
+      };
+      return attachRequestBodyRefusal(attachConnectionRefusal(attachTrustedSerial(completed, serial), raw), raw, { kind: "declared", declaredBytes, limitBytes }, "declared");
+    }
+    const completed = attachTrustedSerial(await originalWaitForCompletedRequest(request), serial);
+    if (limitBytes === undefined) return completed;
+    attachConnectionRefusal(completed, raw);
+    const truncatedAt = raw[requestBodyTruncated];
+    if (truncatedAt !== undefined) {
+      return attachRequestBodyRefusal(completed, raw, { kind: "streamed", limitBytes: truncatedAt }, "truncation");
+    }
+    // Backstops, for a truncation signal that no longer fires (a dependency
+    // change); each refuses rather than passes. mockttp resolves a body early
+    // only when it dropped it for the limit, so a body still arriving here is
+    // over the limit. A body that crossed the limit and completed before this
+    // check (one socket read can do both) is caught by its counted bytes.
+    const backstop: RefusalSource | undefined = raw.complete !== true
+      ? "incomplete"
+      : (raw[requestBodyBytesSeen] ?? 0) > limitBytes ? "counted" : undefined;
+    if (backstop !== undefined) {
+      markConnectionRefused(raw);
+      return attachRequestBodyRefusal(completed, raw, { kind: "streamed", limitBytes }, backstop);
+    }
+    return completed;
   };
 
   const originalReadTlsClientHello = tlsClientHello.readTlsClientHello;
@@ -217,15 +553,41 @@ export type MockttpAdapterSelfTestMutations = {
   remotePort?: (value: number | undefined) => number | undefined;
   sealTargetExists?: (value: boolean) => boolean;
   trustedSerial?: (value: number | undefined) => number | undefined;
+  // Disconnects the body truncation signal for the run, as a mockttp whose
+  // request path no longer uses the patched body buffer would.
+  unwireBodyTruncationSignal?: true;
+  // Sends the over-limit body with its final chunk, in one write, so one read
+  // both crosses the limit and completes the message, and holds the request
+  // in a matcher until it has, so the message is complete when the
+  // pass-through decides.
+  completeOverLimitBody?: true;
+  // The `maxBodySize` handed to the self-test's mockttp, as a mockttp that
+  // ignores the limit would see it; the adapter still enforces the real one.
+  serverBodyLimitBytes?: (value: number) => number;
 };
+
+// The self-test server's body limit: small, so the over-limit body is a
+// couple of kilobytes.
+const SELF_TEST_BODY_LIMIT_BYTES = 1024;
 
 export class MockttpAdapterSelfTestError extends Error {}
 
-async function readUntil(socket: net.Socket | tls.TLSSocket, delimiter: string): Promise<Buffer> {
+// How long each self-test step waits for the loopback server to answer. A
+// dependency that stops answering (one that ignores `maxBodySize` waits for
+// the rest of the over-limit body) fails startup with a diagnosis instead of
+// hanging it.
+const SELF_TEST_READ_TIMEOUT_MS = 5_000;
+
+async function readUntil(socket: net.Socket | tls.TLSSocket, delimiter: string, step: string): Promise<Buffer> {
   const target = Buffer.from(delimiter);
   return await new Promise((resolve, reject) => {
     let buffered = Buffer.alloc(0);
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error(`no response to ${step} within ${SELF_TEST_READ_TIMEOUT_MS / 1000} s`));
+    }, SELF_TEST_READ_TIMEOUT_MS);
     const cleanup = () => {
+      clearTimeout(timer);
       socket.off("data", onData);
       socket.off("error", onError);
       socket.off("end", onEnd);
@@ -263,11 +625,38 @@ export async function runMockttpAdapterSelfTest(options: {
   installSecurityPatches();
   const hostname = "runfree-adapter-self-test.invalid";
   const registry = new AdmissionRegistry();
-  const raw = mockttp.getLocal({ https: { cert: options.cert, key: options.key } });
+  const raw = mockttp.getLocal({
+    https: { cert: options.cert, key: options.key },
+    maxBodySize: options.mutations?.serverBodyLimitBytes?.(SELF_TEST_BODY_LIMIT_BYTES) ?? SELF_TEST_BODY_LIMIT_BYTES,
+    recordTraffic: false,
+  });
   let socket: net.Socket | undefined;
   let tlsSocket: tls.TLSSocket | undefined;
   let listeningPort: number | undefined;
+  if (options.mutations?.unwireBodyTruncationSignal === true) truncationSignalWired = false;
   try {
+    // The body limit, end to end: a chunked body over the server's limit,
+    // through mockttp's own request path to a pass-through `beforeRequest`,
+    // must arrive there carrying the refusal from the truncation signal. A
+    // dependency change that routes request bodies around the patched buffer
+    // fails startup here instead of letting oversize bodies through.
+    let bodyRefusalSource: RefusalSource | undefined;
+    const bodyRule = raw.forPost("/adapter-self-test-body");
+    if (options.mutations?.completeOverLimitBody === true) {
+      bodyRule.matching(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        return true;
+      });
+    }
+    await bodyRule.thenPassThrough({
+      beforeRequest: (request: ProxyRequest) => {
+        const held = (request as RawRequest)[requestBodyRefusal];
+        bodyRefusalSource = held?.source;
+        const refusedRequest = held === undefined ? undefined : takeRefusedRequest(held);
+        if (refusedRequest !== undefined) stopRefusedBody(refusedRequest);
+        return { response: { statusCode: held === undefined ? 200 : 413, body: "" } };
+      },
+    } as never);
     await raw.forAnyRequest().thenReply(204, "");
     const observedRequest = new Promise<mockttp.CompletedRequest>((resolve) => {
       void raw.on("request", resolve);
@@ -278,6 +667,7 @@ export async function runMockttpAdapterSelfTest(options: {
       admissions: registry,
       onProxyAuthRefused: () => {},
       onSniObservation: () => {},
+      requestBodyLimitBytes: SELF_TEST_BODY_LIMIT_BYTES,
     });
 
     socket = net.connect({ host: "127.0.0.1", port: listeningPort });
@@ -298,7 +688,7 @@ export async function runMockttpAdapterSelfTest(options: {
       "",
       "",
     ].join("\r\n"));
-    const connectHead = (await readUntil(socket, "\r\n\r\n")).toString("latin1");
+    const connectHead = (await readUntil(socket, "\r\n\r\n", "the CONNECT")).toString("latin1");
     if (!/^HTTP\/1\.1 200\b/.test(connectHead)) {
       throw new Error(`self-test CONNECT was not admitted: ${connectHead.split("\r\n", 1)[0]}`);
     }
@@ -312,12 +702,29 @@ export async function runMockttpAdapterSelfTest(options: {
     tlsSocket.write([
       "GET /adapter-self-test HTTP/1.1",
       `Host: ${hostname}`,
-      "Connection: close",
       "",
       "",
     ].join("\r\n"));
-    await readUntil(tlsSocket, "\r\n\r\n");
+    await readUntil(tlsSocket, "\r\n\r\n", "the tunnelled request");
     const request = await observedRequest;
+
+    // Twice the limit, and no final chunk: the body is still arriving when
+    // the refusal is decided, so the completion backstop would also see it.
+    const bodyChunk = "x".repeat(2 * SELF_TEST_BODY_LIMIT_BYTES);
+    tlsSocket.write([
+      "POST /adapter-self-test-body HTTP/1.1",
+      `Host: ${hostname}`,
+      "Transfer-Encoding: chunked",
+      "",
+      `${bodyChunk.length.toString(16)}\r\n${bodyChunk}\r\n${options.mutations?.completeOverLimitBody === true ? "0\r\n\r\n" : ""}`,
+    ].join("\r\n"));
+    const bodyHead = (await readUntil(tlsSocket, "\r\n\r\n", "the over-limit body")).toString("latin1");
+    if (!/^HTTP\/1\.1 413\b/.test(bodyHead) || bodyRefusalSource === undefined) {
+      throw new Error(`request body limit failed: an over-limit body reached beforeRequest with no refusal (${bodyHead.split("\r\n", 1)[0]})`);
+    }
+    if (bodyRefusalSource !== "truncation") {
+      throw new Error(`request body truncation signal is not wired: the refusal came from the ${bodyRefusalSource} backstop`);
+    }
 
     const remotePort = options.mutations?.remotePort?.(request.remotePort) ?? request.remotePort;
     if (remotePort !== clientPort) {
@@ -345,6 +752,7 @@ export async function runMockttpAdapterSelfTest(options: {
   } catch (error) {
     throw new MockttpAdapterSelfTestError(`mockttp adapter self-test failed: ${String(error)}`);
   } finally {
+    truncationSignalWired = true;
     tlsSocket?.destroy();
     socket?.destroy();
     if (listeningPort !== undefined) contextsByListeningPort.delete(listeningPort);
@@ -355,6 +763,20 @@ export async function runMockttpAdapterSelfTest(options: {
 type MissingAdmissionResponse = {
   response: { statusCode: number; headers?: Record<string, string>; body?: string };
 };
+
+// The answer to a request on a connection whose earlier body was refused.
+// The proxy has usually ended its side already, so the client rarely reads it.
+function refusedConnectionResponse(): MissingAdmissionResponse {
+  return { response: {
+    statusCode: 413,
+    headers: {
+      connection: "close",
+      "content-type": "text/plain; charset=utf-8",
+      "x-runfree-blocked": "request-body-too-large",
+    },
+    body: "blocked by agent proxy policy\nan earlier request on this connection had a body over the proxy's limit; the proxy takes no more requests on it. Retry on a new connection.\n",
+  } };
+}
 
 type RequestRuleOptions = {
   beforeRequest?: (admission: AdmissionRecord, request: ProxyRequest) => unknown;
@@ -411,15 +833,33 @@ export async function createMockttpAdapter(options: {
   onMissingWebSocket: (request: ProxyRequest) => void;
   onProxyAuthRefused: () => void;
   onSniObservation: (observation: AdmissionObservation) => void;
+  // The request body limit: mockttp keeps at most this much of any body,
+  // and a request whose body is over it gets `requestBodyTooLargeResponse`
+  // before the rule's `beforeRequest`, so before credential injection, DNS
+  // lookup and upstream connect.
+  requestBodyLimitBytes: number;
+  requestBodyTooLargeResponse: (request: ProxyRequest, refusal: RequestBodyRefusal) => MissingAdmissionResponse;
   // The proxy VM's dialer (proxy-upstream.ts). Absent in the Docker runtime.
   upstream?: ProxyUpstream;
 }): Promise<MockttpAdapter> {
   installSecurityPatches();
-  const raw = mockttp.getLocal({ https: { cert: options.cert, key: options.key } });
+  if (!Number.isInteger(options.requestBodyLimitBytes) || options.requestBodyLimitBytes <= 0) {
+    throw new MockttpAdapterContractError("request body limit must be a positive byte count");
+  }
+  const raw = mockttp.getLocal({
+    https: { cert: options.cert, key: options.key },
+    maxBodySize: options.requestBodyLimitBytes,
+    // mockttp records every completed request, body included, for the
+    // server's lifetime unless told not to. The proxy never reads that record.
+    recordTraffic: false,
+  });
   const upstreamOptions = upstreamPassThroughOptions(options.upstream);
   let registeredPort: number | undefined;
 
+  // A request on a connection whose earlier body was refused has no
+  // admission: no matcher, WebSocket rule or revalidation can admit it.
   const resolveAdmission = (request: ProxyRequest): AdmissionRecord | undefined => {
+    if (requestConnectionRefusedOf(request)) return undefined;
     return options.admissions.resolveRequest(request.remotePort, requestSerial(request));
   };
 
@@ -439,6 +879,18 @@ export async function createMockttpAdapter(options: {
       async thenPassThrough(ruleOptions) {
         return await builder.thenPassThrough({
           beforeRequest: async (request: ProxyRequest) => {
+            // First, before admission: the limit guards proxy memory, which
+            // every request spends, and it decides nothing about policy.
+            const held = (request as RawRequest)[requestBodyRefusal];
+            if (held !== undefined) {
+              const refusedRequest = takeRefusedRequest(held);
+              if (refusedRequest !== undefined) stopRefusedBody(refusedRequest);
+              return options.requestBodyTooLargeResponse(request, held.refusal);
+            }
+            // A later request on a connection whose body was refused (one the
+            // client pipelined after that body) is refused too, before
+            // admission: no credential, no DNS lookup, no upstream connect.
+            if (requestConnectionRefusedOf(request)) return refusedConnectionResponse();
             const admission = resolveAdmission(request);
             if (!admission) return options.missingAdmissionResponse(request);
             return await ruleOptions.beforeRequest?.(admission, request);
@@ -507,6 +959,7 @@ export async function createMockttpAdapter(options: {
         admissions: options.admissions,
         onProxyAuthRefused: options.onProxyAuthRefused,
         onSniObservation: options.onSniObservation,
+        requestBodyLimitBytes: options.requestBodyLimitBytes,
       });
     },
     async stop() {
