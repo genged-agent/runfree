@@ -147,7 +147,11 @@ export function safePathname(url: string | undefined): string | undefined {
   if (!url) return undefined;
   let pathname: string;
   try {
-    pathname = new URL(url, "https://placeholder.invalid").pathname;
+    // A path-form target is appended to the base, never resolved against it:
+    // resolving "//a/b" reads "a" as an authority and drops it from the path.
+    pathname = (url.startsWith("/")
+      ? new URL(`https://placeholder.invalid${url}`)
+      : new URL(url, "https://placeholder.invalid")).pathname;
   } catch {
     return undefined;
   }
