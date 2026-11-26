@@ -30,6 +30,8 @@ import type { Duplex } from "node:stream";
 import { normalizeHostname, isIpLiteralHostname } from "@runfree/runtime-contracts/network-policy";
 import { isReservedRunfreeHostname } from "@runfree/runtime-contracts/host-services";
 
+import { endThenDestroy } from "./relay.ts";
+
 // ---------------------------------------------------------------- limits
 
 export type DialerLimits = Readonly<{
@@ -43,6 +45,8 @@ export type DialerLimits = Readonly<{
   maxHeadBytes: number;
   /** Most names kept in the DNS cache. */
   maxCacheEntries: number;
+  /** After the upstream closes, how long the client may go without write progress before it is destroyed. */
+  drainIdleMs: number;
 }>;
 
 export const DIALER_LIMITS: DialerLimits = Object.freeze({
@@ -52,6 +56,7 @@ export const DIALER_LIMITS: DialerLimits = Object.freeze({
   headTimeoutMs: 10_000,
   maxHeadBytes: 8_192,
   maxCacheEntries: 1_024,
+  drainIdleMs: 5_000,
 });
 
 /** VM-DL-1: DNS answers are kept at most this long. */
@@ -169,7 +174,7 @@ export type DialerOptions = Readonly<{
 type Entry = {
   host?: string;
   audited: boolean;
-  client: Duplex;
+  client: net.Socket;
   upstream?: net.Socket;
   cut: boolean;
 };
@@ -274,7 +279,7 @@ export class Dialer {
   }
 
   /** Serves one client connection (one CONNECT). Never throws. */
-  handle(client: Duplex): void {
+  handle(client: net.Socket): void {
     client.on("error", () => {});
     if (this.#closed) {
       client.destroy();
@@ -328,13 +333,22 @@ export class Dialer {
     this.#assertStillAllowed(entry);
     this.#onEvent({ kind: entry.audited ? "audit" : "allow", host, ip });
     const client = entry.client;
-    upstream.on("error", () => {});
+    let upstreamFailed = false;
+    upstream.on("error", () => {
+      upstreamFailed = true;
+    });
     client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
     if (rest.length > 0) upstream.write(rest);
     client.pipe(upstream);
     upstream.pipe(client);
     client.once("close", () => upstream.destroy());
-    upstream.once("close", () => client.destroy());
+    // A clean upstream close may leave piped bytes queued for the client:
+    // end it and let them go out. A failed upstream resets the client.
+    upstream.once("close", () => {
+      if (upstreamFailed) client.destroy();
+      // The entry stays open, and cuttable, until the client closes.
+      else endThenDestroy(client, this.#limits.drainIdleMs, (fn, ms) => this.#deps.clock.setTimeout(fn, ms));
+    });
     client.resume();
   }
 

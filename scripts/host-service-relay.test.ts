@@ -319,6 +319,123 @@ describe("startRelay", () => {
     },
   );
 
+  test("a proxy that sends N bytes and closes delivers exactly N bytes to a client that has fallen behind", async () => {
+    const total = 4096 + 9;
+    const proxySockets = new Set<net.Socket>();
+    let proxyClosed!: Promise<void>;
+    const proxyServer = net.createServer((socket) => {
+      proxySockets.add(socket);
+      socket.on("error", () => {});
+      proxyClosed = new Promise((resolve) => socket.once("close", () => resolve()));
+      socket.once("data", () => {
+        socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+        socket.end(Buffer.alloc(total, 3));
+      });
+    });
+    await new Promise<void>((resolve) => proxyServer.listen(0, "127.0.0.1", resolve));
+    const port = await unusedPort();
+    // The client reads nothing yet, and the relay's socket to it already
+    // holds a few unsent bytes, so the proxy's bytes queue behind them.
+    const realCreateServer = net.createServer;
+    let filler = 0;
+    const spy = vi.spyOn(net, "createServer").mockImplementation(((...args: Parameters<typeof net.createServer>) => {
+      const server = realCreateServer(...args);
+      server.prependListener("connection", (socket: net.Socket) => {
+        const part = Buffer.alloc(1024, 120);
+        while (socket.writableLength === 0) {
+          socket.write(part);
+          filler += part.length;
+        }
+      });
+      return server;
+    }) as typeof net.createServer);
+    const relay = await relayModule.startRelay({
+      services: [{ name: "echo", port }],
+      proxyHost: "127.0.0.1",
+      proxyPort: (proxyServer.address() as net.AddressInfo).port,
+    });
+    spy.mockRestore();
+    try {
+      const client = net.connect({ host: "127.0.0.1", port });
+      client.on("error", () => {});
+      client.pause();
+      await new Promise((resolve) => client.once("connect", resolve));
+      await vi.waitFor(() => expect(proxyClosed).toBeDefined());
+      await proxyClosed;
+      let received = 0;
+      client.on("data", (chunk: Buffer) => {
+        received += chunk.length;
+      });
+      const closed = new Promise((resolve) => client.once("close", resolve));
+      client.resume();
+      await closed;
+      expect(received - filler, "bytes of the proxy's tunnel that reached the client").toBe(total);
+    } finally {
+      await relay.close();
+      for (const socket of proxySockets) socket.destroy();
+      await new Promise<void>((resolve) => proxyServer.close(() => resolve()));
+    }
+  });
+
+  test("a client still sending when the proxy closes gets the whole tail and a clean end, not a reset", async () => {
+    const total = 256 * 1024;
+    const proxySockets = new Set<net.Socket>();
+    let proxyClosed!: Promise<void>;
+    const proxyServer = net.createServer((socket) => {
+      proxySockets.add(socket);
+      socket.on("error", () => {});
+      proxyClosed = new Promise((resolve) => socket.once("close", () => resolve()));
+      socket.once("data", () => {
+        socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+        socket.end(Buffer.alloc(total, 3));
+      });
+    });
+    await new Promise<void>((resolve) => proxyServer.listen(0, "127.0.0.1", resolve));
+    const port = await unusedPort();
+    const relay = await relayModule.startRelay({
+      services: [{ name: "echo", port }],
+      proxyHost: "127.0.0.1",
+      proxyPort: (proxyServer.address() as net.AddressInfo).port,
+    });
+    try {
+      const client = net.connect({ host: "127.0.0.1", port });
+      const errors: string[] = [];
+      client.on("error", (error: NodeJS.ErrnoException) => errors.push(error.code ?? "error"));
+      client.pause();
+      await new Promise((resolve) => client.once("connect", resolve));
+      client.write("x");
+      await vi.waitFor(() => expect(proxyClosed).toBeDefined());
+      await proxyClosed;
+      // The client keeps sending until it sees the relay's end, and reads
+      // the tail only later: a reset meanwhile would drop the unread tail.
+      const part = Buffer.alloc(16 * 1024, 9);
+      let sending = true;
+      client.once("end", () => {
+        sending = false;
+      });
+      const pump = (): void => {
+        if (!sending || client.destroyed) return;
+        client.write(part);
+        setTimeout(pump, 5);
+      };
+      pump();
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      let received = 0;
+      client.on("data", (chunk: Buffer) => {
+        received += chunk.length;
+      });
+      const closed = new Promise((resolve) => client.once("close", resolve));
+      client.resume();
+      await closed;
+      expect(received, "bytes of the proxy's tunnel that reached the client").toBe(total);
+      expect(errors).toEqual([]);
+    } finally {
+      await relay.close();
+      for (const socket of proxySockets) socket.destroy();
+      await new Promise<void>((resolve) => proxyServer.close(() => resolve()));
+    }
+  });
+
   test("destroys both sockets after the handshake deadline when the proxy accepts but never answers", async () => {
     const stalledSockets = new Set<net.Socket>();
     const stallServer = net.createServer((socket) => {

@@ -42,12 +42,15 @@ import { CliError } from "../errors.ts";
 import { remedy } from "../remedies.ts";
 import type { CapturedExec, ExecRequest } from "./exec-client.ts";
 import type { ProjectdConnection } from "./projectd/client.ts";
+import { endThenDestroy } from "./projectd/relay.ts";
 import { GUEST_BUSYBOX, GUEST_RF_DIR } from "./session-env.ts";
 
 /** The only address an ingress listener binds. */
 export const INGRESS_BIND_HOST = "127.0.0.1";
 /** How long one accepted connection waits for its ingress stream before it is closed. */
 export const INGRESS_OPEN_TIMEOUT_MS = 10_000;
+/** After the guest ends cleanly, how long the host client may go without write progress before it is destroyed. */
+export const INGRESS_DRAIN_IDLE_MS = 5_000;
 /** The agent user, as today's `AGENT_UID_GID`. */
 export const INGRESS_AGENT_UID = 1000;
 export const INGRESS_AGENT_GID = 1000;
@@ -176,7 +179,10 @@ export async function listenIngress(o: IngressListenerOptions): Promise<IngressL
         stream.on("error", () => stream.destroy());
         stream.once("close", () => {
           live.delete(stream);
-          client.destroy();
+          // A clean end may leave piped bytes queued for the client: end it
+          // and let them go out (bounded). A reset or a cut resets the client.
+          if (stream.readableEnded && stream.writableFinished) endThenDestroy(client, INGRESS_DRAIN_IDLE_MS);
+          else client.destroy();
         });
         client.once("close", () => stream.destroy());
         client.pipe(stream);

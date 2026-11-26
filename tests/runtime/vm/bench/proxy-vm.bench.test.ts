@@ -37,8 +37,8 @@ import { BENCH_DEADLINE_MS, MIB, pct, r1, record, rssMiB, rssShmemMiB, since, sl
 const BENCH = "proxy-vm";
 const PUBLIC_IP = "93.184.215.14";
 const ALLOWED = "allowed.rfvm.test";
-/** Slots this file may use before the exhaustion measurement (VM-PD-8): two upload sessions (re-added after each OOM restart), three host-service sessions, the rest for the exhaustion test. */
-const MAX_SLOTS = 12;
+/** Slots this file may use before the exhaustion measurement (VM-PD-8): two upload sessions (re-added after each OOM restart), three host-service sessions, two download sessions (re-added after each restart), the rest for the exhaustion test. */
+const MAX_SLOTS = 16;
 
 class EchoServer {
   readonly sockets = new Set<net.Socket>();
@@ -64,8 +64,51 @@ class EchoServer {
   }
 }
 
+/**
+ * A host listener that sends `mib` MiB on every connection, honouring the
+ * socket's backpressure, and counts what it handed to its sockets: the
+ * in-VM download source (see "guest RAM under large downloads" below).
+ */
+class BulkServer {
+  readonly sockets = new Set<net.Socket>();
+  sent = 0;
+  port = 0;
+  mib = 256;
+  readonly #chunk = Buffer.alloc(64 * 1024, 120);
+  readonly #server = net.createServer((s) => {
+    this.sockets.add(s);
+    s.on("error", () => {});
+    s.once("close", () => this.sockets.delete(s));
+    let left = this.mib * MIB;
+    const pump = (): void => {
+      while (left > 0 && !s.destroyed) {
+        left -= this.#chunk.length;
+        this.sent += this.#chunk.length;
+        if (!s.write(this.#chunk)) {
+          s.once("drain", pump);
+          return;
+        }
+      }
+      s.end();
+    };
+    pump();
+  });
+
+  async start(): Promise<this> {
+    await new Promise<void>((resolve) => this.#server.listen(0, "127.0.0.1", resolve));
+    this.port = (this.#server.address() as net.AddressInfo).port;
+    return this;
+  }
+
+  close(): void {
+    for (const s of this.sockets) s.destroy();
+    this.#server.close();
+  }
+}
+
 const project = new LiveProject();
 const echo = new EchoServer();
+const bulk = new BulkServer();
 let upstream: TlsUpstream;
 let c: LiveClient;
 const owners: LiveClient[] = [];
@@ -120,7 +163,7 @@ function bootMilestones(fromIso: string): Record<string, number> {
 const policy = (): TestPolicy => ({
   hosts: [ALLOWED],
   requests: { [ALLOWED]: { writeAction: "allow" } },
-  hostServices: { devdb: { target: "host-loopback", port: echo.port } },
+  hostServices: { devdb: { target: "host-loopback", port: echo.port }, bulk: { target: "host-loopback", port: bulk.port } },
 });
 
 type ProxyStatus = { state: string; bootId: string; boots: number };
@@ -157,6 +200,7 @@ const oomLines = (): string[] => consoleText().split(/\r?\n/).filter((l) => /Out
 
 beforeAll(async () => {
   await echo.start();
+  await bulk.start();
   upstream = await TlsUpstream.start(project.root);
   project.prepare(policy());
   await project.start({ policy: policy(), dns: { [ALLOWED]: PUBLIC_IP }, routes: { [PUBLIC_IP]: upstream.address }, maxSlots: MAX_SLOTS });
@@ -169,6 +213,7 @@ afterAll(async () => {
   await project.stop();
   upstream?.close();
   echo.close();
+  bulk.close();
   await waitFor("every helper to be gone", () => processesMentioning(project.root).length === 0, 60_000);
   fs.rmSync(project.root, { recursive: true, force: true });
   if (leftoverFixtureState().length > 0) throw new Error(`leftover fixture state: ${leftoverFixtureState().join(", ")}`);
@@ -462,6 +507,143 @@ describe("guest RAM under large uploads against the 1 GiB cap, with the request 
           if (!u.status.startsWith(expectedStatus)) throw new Error(`${name}: expected ${expectedStatus}, got ${u.status}`);
         }
       }
+    },
+    BENCH_DEADLINE_MS,
+  );
+});
+
+type VmDownload = { ms: number; status: string; bytes: number; stalledAheadMiB?: number; stalledGuestRamMiB?: number };
+
+/** Bytes every in-VM download client in the current scenario has read so far. */
+const vmRead = { n: 0 };
+
+/**
+ * One download as the agent makes it, on a host-service tunnel: egress
+ * stream, CONNECT bulk.runfree.internal:<port>, then the host listener's
+ * bytes back through the proxy VM. `rateMiBs`: read at most that many MiB/s
+ * (0: as fast as possible); `stallMs`: read nothing for that long after the
+ * first bytes.
+ */
+async function vmDownload(slot: number, o: { rateMiBs?: number; stallMs?: number; qemu?: number; baseline?: number } = {}): Promise<VmDownload> {
+  const t0 = performance.now();
+  const socket = await project.egress(slot);
+  try {
+    const connect = await connectThrough(socket, `bulk.runfree.internal:${bulk.port}`);
+    const status = connect.head.split("\r\n")[0] ?? "";
+    if (connect.status !== 200) return { ms: since(t0), status, bytes: 0 };
+    const rate = (o.rateMiBs ?? 0) * MIB;
+    let budget = rate > 0 ? rate / 10 : Number.POSITIVE_INFINITY;
+    let stalled = false;
+    let bytes = 0;
+    const out: VmDownload = { ms: 0, status, bytes: 0 };
+    const refill = rate > 0 ? setInterval(() => {
+      budget = Math.min(budget + rate / 10, rate / 5);
+      if (!stalled && budget > 0 && socket.isPaused()) socket.resume();
+    }, 100) : undefined;
+    await new Promise<void>((resolve) => {
+      socket.on("data", (d: Buffer) => {
+        bytes += d.length;
+        vmRead.n += d.length;
+        budget -= d.length;
+        if (o.stallMs !== undefined && out.stalledAheadMiB === undefined && !stalled) {
+          stalled = true;
+          socket.pause();
+          setTimeout(() => {
+            out.stalledAheadMiB = r1((bulk.sent - (o.baseline ?? 0) - vmRead.n) / MIB);
+            if (o.qemu !== undefined) out.stalledGuestRamMiB = r1(rssShmemMiB(o.qemu));
+            stalled = false;
+            socket.resume();
+          }, o.stallMs);
+          return;
+        }
+        if (budget <= 0) socket.pause();
+      });
+      socket.once("end", resolve);
+      socket.once("close", resolve);
+      socket.resume();
+    });
+    clearInterval(refill);
+    return Object.assign(out, { ms: since(t0), bytes });
+  } finally {
+    socket.destroy();
+  }
+}
+
+describe("guest RAM under large downloads against the 1 GiB cap: the VM transport (VM-PX-13)", () => {
+  test(
+    "256 MiB downloads on host-service tunnels through the relay and the proxy VM: one, two and four concurrent (1 GiB); one and four read at 4 MiB/s; one stalled 20 s; the proxy VM must survive every one",
+    async () => {
+      // Run alone (`-t`), the first-boot test above did not boot the proxy VM.
+      if ((((await c.call("status")).proxy as ProxyStatus | undefined)?.state ?? "") !== "ready") {
+        const first = await c.call("setPolicy", { build: LIVE_BUILD });
+        if (first.ok !== true) throw new Error(`setPolicy refused: ${JSON.stringify(first)}`);
+        await project.dialerReady();
+        await sleep(3_000);
+      }
+      let [s1, s2] = (await freshSessions(2)) as [number, number];
+      let qemu = qemuPid();
+      // Two sessions, the streams spread over both (each session's host-service cap is 32).
+      const on = (i: number): number => (i % 2 === 0 ? s1 : s2);
+      const many = (n: number, o: { rateMiBs?: number } = {}) => (): Promise<VmDownload[]> => Promise.all(Array.from({ length: n }, (_, i) => vmDownload(on(i), o)));
+      const scenarios: [string, (baseline: number) => Promise<VmDownload[]>][] = [
+        ["download 256 MiB", many(1)],
+        ["two concurrent 256 MiB downloads", many(2)],
+        ["four concurrent 256 MiB downloads (1 GiB)", many(4)],
+        ["download 256 MiB, slow reader 4 MiB/s", many(1, { rateMiBs: 4 })],
+        ["four concurrent 256 MiB downloads, slow reader 4 MiB/s", many(4, { rateMiBs: 4 })],
+        ["download 256 MiB, reader stalled 20 s after the first bytes", (baseline) => Promise.all([vmDownload(s1, { stallMs: 20_000, qemu, baseline })])],
+      ];
+      const incomplete: string[] = [];
+      for (const [name, run] of scenarios) {
+        const before = await proxyStatus();
+        const idle = r1(rssShmemMiB(qemu));
+        vmRead.n = 0;
+        const baseline = bulk.sent;
+        let peak = idle;
+        let maxAhead = 0;
+        const sampler = setInterval(() => {
+          peak = Math.max(peak, rssShmemMiB(qemu));
+          maxAhead = Math.max(maxAhead, bulk.sent - baseline - vmRead.n);
+        }, 20);
+        const downloads = await run(baseline);
+        clearInterval(sampler);
+        await sleep(5_000);
+        const after = await proxyStatus();
+        record({
+          bench: BENCH,
+          item: `${name} (host-service tunnel, in the proxy VM)`,
+          value: {
+            guestRamBeforeMiB: idle,
+            guestRamPeakMiB: r1(peak),
+            guestRamAfter5sMiB: r1(rssShmemMiB(qemu)),
+            maxSourceAheadOfClientMiB: r1(maxAhead / MIB),
+            downloads: downloads.map((d) => ({
+              s: r1(d.ms / 1000),
+              mib: r1(d.bytes / MIB),
+              status: d.status,
+              ...(d.bytes === bulk.mib * MIB ? {} : { shortBy: bulk.mib * MIB - d.bytes }),
+              ...(d.stalledAheadMiB === undefined ? {} : { stalledAheadMiB: d.stalledAheadMiB, stalledGuestRamMiB: d.stalledGuestRamMiB }),
+            })),
+            proxyBootsBefore: before.boots,
+            proxyBootsAfter: after.boots,
+            oomKilled: after.boots !== before.boots || after.bootId !== before.bootId,
+            oomConsoleLines: oomLines(),
+          },
+          method: "agent-side CONNECT bulk.runfree.internal:<port> on the slot's egress stream, relay, proxy VM (guard, host-service tunnel, bridge), host-service stream, projectd, host listener that writes 256 MiB with backpressure; ahead = listener bytes written minus client bytes read; QEMU RssShmem every 20 ms",
+        });
+        if (after.bootId !== before.bootId) {
+          await waitForAsync("the fresh proxy VM to be ready", async () => (await proxyStatus()).state === "ready", 120_000);
+          [s1, s2] = (await freshSessions(2)) as [number, number];
+          qemu = qemuPid();
+          await sleep(2_000);
+          throw new Error(`${name}: the proxy VM was restarted (boots ${before.boots} -> ${after.boots})`);
+        }
+        // A short download is recorded (shortBy above) and fails the test at the end, so the later rows still run.
+        for (const d of downloads) {
+          if (d.bytes !== bulk.mib * MIB) incomplete.push(`${name}: ${d.status} ${d.bytes} bytes`);
+        }
+      }
+      if (incomplete.length > 0) throw new Error(`incomplete downloads: ${incomplete.join("; ")}`);
     },
     BENCH_DEADLINE_MS,
   );

@@ -8,7 +8,7 @@ import net from "node:net";
 import { type Duplex, duplexPair } from "node:stream";
 
 import type { ProjectdLiveSession } from "@runfree/runtime-contracts/projectd-api";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 
 import { SESSION_MCP_CALLBACK_PORT_FILE } from "../runtime/probes.ts";
 import type { CapturedExec, ExecRequest } from "./exec-client.ts";
@@ -136,6 +136,56 @@ describe("listenIngress", () => {
     const port = (holder.address() as net.AddressInfo).port;
     await expect(listenIngress({ hostPort: port, agentPort: 80, open: echoOpener([]) })).rejects.toBeInstanceOf(IngressPortInUse);
     holder.close();
+  });
+
+  test("a guest answer that ends while the host client has fallen behind reaches the client whole", async () => {
+    const port = await freePort();
+    // The host client reads nothing yet, and the listener's socket to it
+    // already holds a few unsent bytes, so the guest's answer queues behind them.
+    const realCreateServer = net.createServer;
+    let filler = 0;
+    const spy = vi.spyOn(net, "createServer").mockImplementation(((...args: Parameters<typeof net.createServer>) => {
+      const server = realCreateServer(...args);
+      server.prependListener("connection", (socket: net.Socket) => {
+        const part = Buffer.alloc(1024, 120);
+        while (socket.writableLength === 0) {
+          socket.write(part);
+          filler += part.length;
+        }
+      });
+      return server;
+    }) as typeof net.createServer);
+    const total = 4096 + 5;
+    let guestClosed!: Promise<void>;
+    const l = await listenIngress({
+      hostPort: port,
+      agentPort: 80,
+      open: async () => {
+        const [host, guest] = duplexPair();
+        guestClosed = new Promise((resolve) => host.once("close", () => resolve()));
+        guest.resume();
+        guest.on("end", () => guest.end(Buffer.alloc(total, 7)));
+        return host;
+      },
+    });
+    spy.mockRestore();
+    try {
+      const c = net.connect({ host: "127.0.0.1", port, allowHalfOpen: true });
+      c.on("error", () => undefined);
+      c.pause();
+      await new Promise((resolve) => c.once("connect", resolve));
+      c.end("request");
+      await until(() => guestClosed !== undefined);
+      await guestClosed;
+      let received = 0;
+      c.on("data", (d: Buffer) => (received += d.length));
+      const closed = new Promise((resolve) => c.once("close", resolve));
+      c.resume();
+      await closed;
+      expect(received - filler, "bytes of the guest's answer that reached the client").toBe(total);
+    } finally {
+      await l.close();
+    }
   });
 
   test("an open projectd refuses (the session ended) closes that connection; the listener goes on", async () => {

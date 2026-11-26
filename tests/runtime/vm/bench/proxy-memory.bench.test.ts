@@ -35,7 +35,7 @@ const LIMIT_MIB = REQUEST_BODY_LIMIT_BYTES / MIB;
 const BENCH = "proxy-memory";
 const POLICY = { hosts: ["127.0.0.1"], tokens: {}, writeApproval: "allow" };
 
-type Upstream = { certPath: string; port: number; received: number[]; stop(): Promise<void> };
+type Upstream = { certPath: string; port: number; received: number[]; /** Body bytes `/big` has handed to its sockets so far (all requests). */ sent: () => number; stop(): Promise<void> };
 
 /** Local HTTPS upstream: `/upload` counts a body; `/big?mb=N` streams N MiB. */
 async function upstream(): Promise<Upstream> {
@@ -43,6 +43,7 @@ async function upstream(): Promise<Upstream> {
   const { certPath, keyPath } = createUpstreamCertificate(dir);
   const chunk = Buffer.alloc(64 * 1024, 120);
   const received: number[] = [];
+  let sent = 0;
   const server = https.createServer({ cert: fs.readFileSync(certPath), key: fs.readFileSync(keyPath) }, (req, res) => {
     const u = new URL(req.url ?? "/", "https://x");
     if (u.pathname === "/big") {
@@ -51,6 +52,7 @@ async function upstream(): Promise<Upstream> {
       const pump = (): void => {
         while (left > 0) {
           left -= chunk.length;
+          sent += chunk.length;
           if (!res.write(chunk)) {
             res.once("drain", pump);
             return;
@@ -78,6 +80,7 @@ async function upstream(): Promise<Upstream> {
     certPath,
     port: (server.address() as { port: number }).port,
     received,
+    sent: () => sent,
     stop: () => new Promise((r) => server.close(() => r(undefined))),
   };
 }
@@ -241,6 +244,130 @@ describe("VM-PX-13 large bodies, proxy process on the host, with the request bod
         value: { untrustedStatus: (untrusted.transfers[0] as Transfer).status, untrustedPeakMiB: untrusted.peakMiB },
         method: `same ${LIMIT_MIB} MiB upload against a cold proxy that does not trust the upstream; compare with the cold trusted peak above`,
       });
+    },
+    BENCH_DEADLINE_MS,
+  );
+});
+
+// ------------------------------------------------------------ downloads: backpressure and slow readers
+//
+// A download's peak tells two things apart only with a slow reader: if the
+// proxy ignored backpressure it would read the upstream at full speed and
+// hold what the client has not read yet ("ahead" below: bytes the upstream
+// handed to its sockets minus bytes the client has read, the sum of every
+// buffer on the way); if it honours backpressure, "ahead" stays at a few
+// socket windows and the upstream waits. RSS then shows whether the proxy
+// keeps what it has already forwarded.
+
+/** Bytes every client in the current scenario has read so far. */
+const readBytes = { n: 0 };
+
+type Download = Transfer & { stalledAheadMiB?: number; stalledRssMiB?: number };
+
+/**
+ * GET /big?mb=<mib> through the proxy's CONNECT + MITM path. `rateMiBs`: the
+ * client reads at most that many MiB/s (0: as fast as it can). `stallMs`: the
+ * client reads nothing for that long after the first bytes, then goes on.
+ */
+async function download(proxyPort: number, upPort: number, mib: number, o: { rateMiBs?: number; stallMs?: number; pid?: number; baseline?: number } = {}): Promise<Download> {
+  const t0 = performance.now();
+  const tunnel = await openConnectTunnel({ authority: "127.0.0.1:443", proxyPort });
+  if (tunnel.head.statusCode !== 200) throw new Error(`CONNECT ${tunnel.head.statusCode}`);
+  const s = await tlsHandshakeOverTunnel(tunnel.socket);
+  s.on("error", () => {});
+  s.write(`GET https://127.0.0.1:${upPort}/big?mb=${mib} HTTP/1.1\r\nHost: 127.0.0.1:${upPort}\r\nConnection: close\r\n\r\n`);
+  const rate = (o.rateMiBs ?? 0) * MIB;
+  let budget = rate > 0 ? rate / 10 : Number.POSITIVE_INFINITY;
+  let stalled = false;
+  let bytes = 0;
+  let head = "";
+  const out: Download = { ms: 0, bytes: 0, status: "" };
+  const refill = rate > 0 ? setInterval(() => {
+    budget = Math.min(budget + rate / 10, rate / 5);
+    if (!stalled && budget > 0 && s.isPaused()) s.resume();
+  }, 100) : undefined;
+  await new Promise<void>((resolve) => {
+    s.on("data", (d: Buffer) => {
+      if (head.length < 64) head += d.toString("latin1", 0, 64);
+      bytes += d.length;
+      readBytes.n += d.length;
+      budget -= d.length;
+      if (o.stallMs !== undefined && out.stalledAheadMiB === undefined && !stalled) {
+        stalled = true;
+        s.pause();
+        setTimeout(() => {
+          out.stalledAheadMiB = r1(((up as Upstream).sent() - (o.baseline ?? 0) - readBytes.n) / MIB);
+          if (o.pid !== undefined) out.stalledRssMiB = r1(rssMiB(o.pid));
+          stalled = false;
+          s.resume();
+        }, o.stallMs);
+        return;
+      }
+      if (budget <= 0) s.pause();
+    });
+    s.once("end", resolve);
+    s.once("close", resolve);
+  });
+  clearInterval(refill);
+  return Object.assign(out, { ms: performance.now() - t0, bytes, status: head.split("\r\n")[0] ?? "" });
+}
+
+async function measureDownloads(label: string, run: (pid: number, baseline: number) => Promise<Download[]>, method: string): Promise<void> {
+  const pid = proxyPid();
+  readBytes.n = 0;
+  const baseline = (up as Upstream).sent();
+  let maxAhead = 0;
+  const ahead = setInterval(() => {
+    maxAhead = Math.max(maxAhead, (up as Upstream).sent() - baseline - readBytes.n);
+  }, 10);
+  const sampler = new RssSampler([pid], 10);
+  const transfers = await run(pid, baseline);
+  const { peakMiB } = sampler.stop();
+  clearInterval(ahead);
+  await sleep(2_000);
+  record({
+    bench: BENCH,
+    item: label,
+    value: {
+      peakRssMiB: peakMiB[0],
+      settledRssMiB: r1(rssMiB(pid)),
+      maxUpstreamAheadOfClientMiB: r1(maxAhead / MIB),
+      transfers: transfers.map((t) => ({
+        s: r1(t.ms / 1000),
+        mib: r1(t.bytes / MIB),
+        status: t.status,
+        ...(t.stalledAheadMiB === undefined ? {} : { stalledAheadMiB: t.stalledAheadMiB, stalledRssMiB: t.stalledRssMiB }),
+      })),
+    },
+    method,
+  });
+  for (const t of transfers) {
+    if (!t.status.startsWith("HTTP/1.1 200") || t.bytes < 256 * MIB) throw new Error(`${label}: incomplete download: ${t.status} ${t.bytes}`);
+  }
+}
+
+describe("VM-PX-13 large downloads, proxy process on the host: concurrency, slow and stalled readers", () => {
+  test(
+    "four concurrent 256 MiB downloads (1 GiB); one, two and four 256 MiB downloads read at 4 MiB/s; one stalled for 20 s after the first bytes; each on a fresh proxy",
+    async () => {
+      up ??= await upstream();
+      const upPort = up.port;
+      const port = (): number => (proxy as RunningProxy).port;
+      const fastMethod = "compiled proxy binary on the host, cold; CONNECT + MITM GET of a 256 MiB body from a local trusted HTTPS upstream, read as fast as possible; VmRSS every 10 ms; ahead = upstream bytes written minus client bytes read, sampled every 10 ms";
+      const slowMethod = "as above, but the client reads at most 4 MiB/s (pause/resume every 100 ms) while the upstream writes as fast as its socket accepts";
+      const slow = (n: number) => (): Promise<Download[]> => Promise.all(Array.from({ length: n }, () => download(port(), upPort, 256, { rateMiBs: 4 })));
+      await freshProxy();
+      await measureDownloads("four concurrent 256 MiB downloads (cold proxy)", () => Promise.all(Array.from({ length: 4 }, () => download(port(), upPort, 256))), fastMethod);
+      for (const n of [1, 2, 4]) {
+        await freshProxy();
+        await measureDownloads(`${n === 1 ? "one" : n === 2 ? "two concurrent" : "four concurrent"} 256 MiB download${n === 1 ? "" : "s"}, slow reader 4 MiB/s (cold proxy)`, slow(n), slowMethod);
+      }
+      await freshProxy();
+      await measureDownloads(
+        "one 256 MiB download, reader stalled 20 s after the first bytes (cold proxy)",
+        (pid, baseline) => Promise.all([download(port(), upPort, 256, { stallMs: 20_000, pid, baseline })]),
+        "as above; the client reads the first chunk, then nothing for 20 s (stalledAheadMiB: how far the upstream got meanwhile; stalledRssMiB: proxy VmRSS at the end of the stall), then reads at full speed",
+      );
     },
     BENCH_DEADLINE_MS,
   );

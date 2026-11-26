@@ -14,6 +14,7 @@
 // opened on the proxy side. Half-close passes through both ways; a reset on
 // either side resets the other.
 
+import type net from "node:net";
 import type { Duplex } from "node:stream";
 
 import { MUX_MAX_STREAMS, MUX_SERVICES, sessionService } from "@runfree/runtime-contracts/vm-mux-frames";
@@ -46,6 +47,93 @@ export type RelaySession = Readonly<{
   /** Cuts the session (SESS-8): every relayed stream is reset, later opens are refused. */
   detach(): void;
 }>;
+
+/** A cancellable timer, as `Dialer`'s injected clock makes them. */
+export type DrainTimer = (fn: () => void, ms: number) => { cancel(): void };
+
+const realDrainTimer: DrainTimer = (fn, ms) => {
+  const timer = setTimeout(fn, ms);
+  timer.unref();
+  return { cancel: () => clearTimeout(timer) };
+};
+
+/** The longest a drained socket waits for its peer's end before it is destroyed. */
+export const DRAIN_LINGER_MAX_MS = 30_000;
+
+/**
+ * Lingering close of `socket` after the other side of its splice closed
+ * cleanly. It is ended, so the bytes still queued for it go out, and what
+ * the peer still sends is read and dropped (nothing would forward it). Once
+ * the end is written it waits for the peer's own end, then destroys it.
+ * Destroying a socket with unread bytes sends a reset, and a reset can make
+ * the peer drop the tail it has not read yet (over projectd: an EPIPE there
+ * resets the mux stream, and the guest drops what it has not read). Bounded:
+ * destroyed after `idleMs` without progress (the queued byte count not going
+ * down while draining, no byte from the peer while lingering), and
+ * `lingerMaxMs` after the end is written. A cut still destroys it at once.
+ *
+ * A `net.Socket` only: a `MuxStream` destroyed after `finish` sends a reset.
+ */
+export function endThenDestroy(
+  socket: net.Socket,
+  idleMs: number,
+  setTimer: DrainTimer = realDrainTimer,
+  lingerMaxMs: number = DRAIN_LINGER_MAX_MS,
+): void {
+  if (socket.destroyed) return;
+  let idle: { cancel(): void } | undefined;
+  let cap: { cancel(): void } | undefined;
+  const destroy = (): void => {
+    socket.destroy();
+  };
+  let lingering = false;
+  // Read and drop the peer's bytes from now on: the splice's other side is
+  // gone, and a peer blocked on a full window might never read our tail.
+  socket.unpipe();
+  socket.on("data", () => {
+    if (!lingering) return;
+    idle?.cancel();
+    idle = setTimer(destroy, idleMs);
+  });
+  // A peer that half-closes while our tail is still queued gets the tail
+  // first: `linger` sees the end once the tail is written.
+  socket.once("end", () => {
+    if (lingering) destroy();
+  });
+  socket.once("close", () => {
+    idle?.cancel();
+    cap?.cancel();
+  });
+  socket.resume();
+  const linger = (): void => {
+    if (socket.destroyed) return;
+    lingering = true;
+    idle?.cancel();
+    if (socket.readableEnded) {
+      destroy();
+      return;
+    }
+    idle = setTimer(destroy, idleMs);
+    cap = setTimer(destroy, lingerMaxMs);
+  };
+  socket.end();
+  if (socket.writableFinished) {
+    linger();
+    return;
+  }
+  let queued = socket.writableLength;
+  const check = (): void => {
+    if (socket.destroyed || lingering) return;
+    if (socket.writableLength >= queued) {
+      destroy();
+      return;
+    }
+    queued = socket.writableLength;
+    idle = setTimer(check, idleMs);
+  };
+  idle = setTimer(check, idleMs);
+  socket.once("finish", linger);
+}
 
 function cleanlyDone(stream: Duplex): boolean {
   return stream.readableEnded && stream.writableFinished;

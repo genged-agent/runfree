@@ -87,6 +87,21 @@ describe("mockttp adapter boot contract", () => {
       mutate: { serverBodyLimitBytes: () => 1024 * 1024 * 1024 },
       message: /no response to the over-limit body within 5 s/,
     },
+    {
+      // VM-PX-13: mockttp copies every response byte into a tracking stream
+      // nothing in the proxy reads, so a download held its whole body.
+      label: "the response tracking patch (mockttp keeps a copy of every response body)",
+      mutate: { keepResponseTrackingCopy: true },
+      message: /response body tracking copy is kept: mockttp's tracking stream received 4194311 bytes/,
+    },
+    {
+      // A mockttp that no longer tracks responses through `trackResponse`
+      // leaves the tracking stream empty without the patch ever running; the
+      // positive control catches it where the zero-byte check cannot.
+      label: "the response tracking hook (mockttp no longer calls trackResponse)",
+      mutate: { bypassResponseTracking: true },
+      message: /response tracking patch did not run: mockttp's trackResponse was not called for a passed-through download/,
+    },
   ];
 
   for (const mutation of mutations) {

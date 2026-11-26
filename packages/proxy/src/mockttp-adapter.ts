@@ -1,3 +1,5 @@
+import crypto from "node:crypto";
+import http from "node:http";
 import http2 from "node:http2";
 import net from "node:net";
 import stream from "node:stream";
@@ -66,7 +68,14 @@ type SocketMetadataModule = {
 type RequestUtilsModule = {
   buildBodyReader: (body: Buffer, headers: unknown) => object;
   buildInitiatedRequest: (request: unknown) => object;
+  trackResponse: (response: unknown, ...rest: unknown[]) => unknown;
   waitForCompletedRequest: (request: unknown) => Promise<object>;
+};
+// The parts of the live response mockttp tracks that the adapter restores.
+type TrackedResponse = {
+  body?: unknown;
+  end?: unknown;
+  write?: unknown;
 };
 // `streamToBuffer` is mockttp's one body buffer: every request body it
 // collects goes through it with the server's `maxBodySize`, and it announces
@@ -138,6 +147,39 @@ const REFUSAL_H2_MAX_MS = 10_000;
 // Self-test only: when false, the truncation listener does nothing, as if
 // mockttp's request path had stopped using the patched body buffer.
 let truncationSignalWired = true;
+// Self-test only: when false, mockttp's response tracking copy is kept, as
+// if the response tracking patch were not installed.
+let responseTrackingCopyDropped = true;
+// Self-test only: when true, the patch never runs mockttp's `trackResponse`,
+// as if a later mockttp no longer sent responses through it.
+let responseTrackingBypassed = false;
+// Self-test only: while set, the responses the `trackResponse` patch saw.
+// The positive control that the patch ran on the self-test's download: a
+// tracking stream that receives no bytes proves nothing on its own.
+let selfTestTrackedResponses: TrackedResponse[] | undefined;
+// The body readers the patch installed, so the self-test can tell its own
+// empty reader from any other.
+const emptyResponseBodies = new WeakSet<object>();
+
+// The response body as mockttp's completed-response helpers read it, with
+// no bytes: the adapter keeps no copy of a response body (see the
+// `trackResponse` patch). The proxy registers no `response` listener, so
+// nothing reads it; should one appear, it sees an empty body, never a held copy.
+function emptyResponseBody(): object {
+  const empty = async (): Promise<Buffer> => Buffer.alloc(0);
+  const body = {
+    asStream: () => stream.Readable.from([]),
+    asBuffer: empty,
+    asDecodedBuffer: empty,
+    asText: async () => "",
+    asJson: async () => {
+      throw new SyntaxError("the proxy keeps no response body");
+    },
+    asFormData: async () => ({}),
+  };
+  emptyResponseBodies.add(body);
+  return body;
+}
 
 type AdapterContext = {
   admissions: AdmissionRegistry;
@@ -369,6 +411,9 @@ function installSecurityPatches(): void {
     || typeof requestUtils.buildBodyReader !== "function") {
     throw new MockttpAdapterContractError("mockttp request mapping has an unexpected shape");
   }
+  if (typeof requestUtils.trackResponse !== "function") {
+    throw new MockttpAdapterContractError("mockttp response tracking has an unexpected shape");
+  }
   if (typeof bufferUtils.streamToBuffer !== "function") {
     throw new MockttpAdapterContractError("mockttp body buffer has an unexpected shape");
   }
@@ -421,6 +466,36 @@ function installSecurityPatches(): void {
   const originalBuildInitiatedRequest = requestUtils.buildInitiatedRequest;
   requestUtils.buildInitiatedRequest = (request: unknown): object => {
     return attachTrustedSerial(originalBuildInitiatedRequest(request), serialFromOngoingRequest(request));
+  };
+
+  // Response bodies are streamed, never kept (VM-PX-13). For every response,
+  // mockttp's `trackResponse` wraps `write` and `end` so each byte also goes
+  // into a tracking stream, which only its `response` and
+  // `response-body-data` events read. The proxy listens to neither, so
+  // nothing drains that stream and the whole body stayed in memory until the
+  // response ended (a 256 MiB download held 256 MiB). After mockttp's own
+  // tracking runs, the response gets its own `write` and `end` back, so no
+  // byte reaches the tracking stream, and its body reader is empty. Timing
+  // events, header, trailer and `writeHead` tracking stay as mockttp set
+  // them. The OAuth `beforeResponse` mediation is unaffected: mockttp buffers
+  // the upstream response for it with `streamToBuffer(serverRes)`, a
+  // different path, and writes the result with the restored `end`.
+  const originalTrackResponse = requestUtils.trackResponse;
+  requestUtils.trackResponse = (response: unknown, ...rest: unknown[]): unknown => {
+    if (responseTrackingBypassed) return response;
+    const live = response as TrackedResponse | null;
+    if (live !== null && typeof live === "object") selfTestTrackedResponses?.push(live);
+    const ownWrite = live?.write;
+    const ownEnd = live?.end;
+    const tracked = originalTrackResponse(response, ...rest);
+    if (!responseTrackingCopyDropped) return tracked;
+    if (tracked !== response || live === null || typeof ownWrite !== "function" || typeof ownEnd !== "function") {
+      throw new MockttpAdapterContractError("mockttp response tracking has an unexpected shape");
+    }
+    live.write = ownWrite;
+    live.end = ownEnd;
+    live.body = emptyResponseBody();
+    return tracked;
   };
 
   // Request body limit, part 1: mockttp collects a body with `streamToBuffer`
@@ -564,11 +639,24 @@ export type MockttpAdapterSelfTestMutations = {
   // The `maxBodySize` handed to the self-test's mockttp, as a mockttp that
   // ignores the limit would see it; the adapter still enforces the real one.
   serverBodyLimitBytes?: (value: number) => number;
+  // Keeps mockttp's response tracking copy for the run, as if the response
+  // tracking patch were not installed.
+  keepResponseTrackingCopy?: true;
+  // Never runs mockttp's response tracking, as a mockttp that no longer
+  // calls `trackResponse` would: no tracking bytes, and no patch either.
+  bypassResponseTracking?: true;
 };
 
 // The self-test server's body limit: small, so the over-limit body is a
 // couple of kilobytes.
 const SELF_TEST_BODY_LIMIT_BYTES = 1024;
+// The passed-through download: a few MiB, written in odd-sized chunks.
+const SELF_TEST_DOWNLOAD_BYTES = 4 * 1024 * 1024 + 7;
+const SELF_TEST_DOWNLOAD_CHUNK_BYTES = 64 * 1024 + 3;
+// How long the self-test waits after the download for mockttp's
+// `response-body-data` events, which it batches for 20 ms and then announces
+// asynchronously.
+const SELF_TEST_BODY_DATA_SETTLE_MS = 100;
 
 export class MockttpAdapterSelfTestError extends Error {}
 
@@ -612,6 +700,103 @@ async function readUntil(socket: net.Socket | tls.TLSSocket, delimiter: string, 
   });
 }
 
+// The self-test download's bytes: a counter pattern, so a lost, repeated or
+// reordered chunk changes the digest.
+function selfTestDownloadChunk(offset: number, length: number): Buffer {
+  const chunk = Buffer.alloc(length);
+  for (let i = 0; i < length; i += 1) chunk[i] = ((offset + i) * 31 + ((offset + i) >>> 8)) & 0xff;
+  return chunk;
+}
+
+// A loopback HTTP upstream that sends the self-test download.
+async function startSelfTestDownloadUpstream(): Promise<{ server: http.Server; port: number; digest: string }> {
+  const digest = crypto.createHash("sha256");
+  for (let offset = 0; offset < SELF_TEST_DOWNLOAD_BYTES; offset += SELF_TEST_DOWNLOAD_CHUNK_BYTES) {
+    digest.update(selfTestDownloadChunk(offset, Math.min(SELF_TEST_DOWNLOAD_CHUNK_BYTES, SELF_TEST_DOWNLOAD_BYTES - offset)));
+  }
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { "content-length": String(SELF_TEST_DOWNLOAD_BYTES), "content-type": "application/octet-stream" });
+    let offset = 0;
+    const pump = () => {
+      while (offset < SELF_TEST_DOWNLOAD_BYTES) {
+        const length = Math.min(SELF_TEST_DOWNLOAD_CHUNK_BYTES, SELF_TEST_DOWNLOAD_BYTES - offset);
+        const chunk = selfTestDownloadChunk(offset, length);
+        offset += length;
+        if (!res.write(chunk)) {
+          res.once("drain", pump);
+          return;
+        }
+      }
+      res.end();
+    };
+    pump();
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve());
+  });
+  return { server, port: (server.address() as net.AddressInfo).port, digest: digest.digest("hex") };
+}
+
+// Reads one whole HTTP/1.1 response with a `Content-Length` body; returns
+// its status line, body size and body digest.
+async function readWholeResponse(socket: tls.TLSSocket, step: string): Promise<{ status: string; bytes: number; digest: string }> {
+  return await new Promise((resolve, reject) => {
+    let head = Buffer.alloc(0);
+    let status = "";
+    let length = -1;
+    let bytes = 0;
+    const digest = crypto.createHash("sha256");
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error(`no whole response to ${step} within ${SELF_TEST_READ_TIMEOUT_MS / 1000} s (${bytes} body bytes)`));
+    }, SELF_TEST_READ_TIMEOUT_MS);
+    const cleanup = () => {
+      clearTimeout(timer);
+      socket.off("data", onData);
+      socket.off("error", onError);
+      socket.off("end", onEnd);
+    };
+    const onBody = (chunk: Buffer) => {
+      digest.update(chunk);
+      bytes += chunk.length;
+      if (bytes < length) return;
+      cleanup();
+      resolve({ status, bytes, digest: digest.digest("hex") });
+    };
+    const onData = (chunk: Buffer) => {
+      if (length >= 0) {
+        onBody(chunk);
+        return;
+      }
+      head = Buffer.concat([head, chunk]);
+      const end = head.indexOf("\r\n\r\n");
+      if (end === -1) return;
+      const text = head.subarray(0, end).toString("latin1");
+      status = text.split("\r\n", 1)[0] ?? "";
+      const declared = /\r\ncontent-length: *(\d+)/i.exec(text)?.[1];
+      if (declared === undefined) {
+        cleanup();
+        reject(new Error(`${step} answered without a Content-Length (${status})`));
+        return;
+      }
+      length = Number(declared);
+      onBody(head.subarray(end + 4));
+    };
+    const onError = (error: Error) => {
+      cleanup();
+      reject(error);
+    };
+    const onEnd = () => {
+      cleanup();
+      reject(new Error(`connection ended during ${step} after ${bytes} body bytes`));
+    };
+    socket.on("data", onData);
+    socket.once("error", onError);
+    socket.once("end", onEnd);
+  });
+}
+
 /**
  * Pins the dependency behaviours Runfree's boundary relies on. This runs on a
  * throwaway loopback server before the public guard is made ready; any failure
@@ -633,8 +818,28 @@ export async function runMockttpAdapterSelfTest(options: {
   let socket: net.Socket | undefined;
   let tlsSocket: tls.TLSSocket | undefined;
   let listeningPort: number | undefined;
+  let downloadUpstream: http.Server | undefined;
   if (options.mutations?.unwireBodyTruncationSignal === true) truncationSignalWired = false;
+  if (options.mutations?.keepResponseTrackingCopy === true) responseTrackingCopyDropped = false;
+  if (options.mutations?.bypassResponseTracking === true) responseTrackingBypassed = true;
   try {
+    // Response bodies, end to end: a download of a few MiB, passed through
+    // from a loopback upstream by mockttp's own response path, must arrive
+    // whole, and mockttp's response tracking stream must receive none of it.
+    // `response-body-data` is mockttp's own reader of that stream; with the
+    // tracking copy in place it reports every byte the response wrote.
+    const upstream = await startSelfTestDownloadUpstream();
+    downloadUpstream = upstream.server;
+    let trackedResponseBytes = 0;
+    // mockttp's typings omit this event from `on`; the server emits it.
+    const subscribe = raw.on as unknown as (event: string, listener: (value: { content: Buffer }) => void) => Promise<void>;
+    await subscribe.call(raw, "response-body-data", (event) => {
+      trackedResponseBytes += event.content.length;
+    });
+    await raw.forGet("/adapter-self-test-download").thenPassThrough({
+      beforeRequest: () => ({ url: `http://127.0.0.1:${upstream.port}/download` }),
+    } as never);
+
     // The body limit, end to end: a chunked body over the server's limit,
     // through mockttp's own request path to a pass-through `beforeRequest`,
     // must arrive there carrying the refusal from the truncation signal. A
@@ -708,6 +913,36 @@ export async function runMockttpAdapterSelfTest(options: {
     await readUntil(tlsSocket, "\r\n\r\n", "the tunnelled request");
     const request = await observedRequest;
 
+    const trackedDownload: TrackedResponse[] = [];
+    selfTestTrackedResponses = trackedDownload;
+    tlsSocket.write([
+      "GET /adapter-self-test-download HTTP/1.1",
+      `Host: ${hostname}`,
+      "",
+      "",
+    ].join("\r\n"));
+    const downloaded = await readWholeResponse(tlsSocket, "the passed-through download");
+    selfTestTrackedResponses = undefined;
+    if (!/^HTTP\/1\.1 200\b/.test(downloaded.status)
+      || downloaded.bytes !== SELF_TEST_DOWNLOAD_BYTES
+      || downloaded.digest !== upstream.digest) {
+      throw new Error(`a passed-through response body did not arrive whole: ${downloaded.status}, ${downloaded.bytes} of ${SELF_TEST_DOWNLOAD_BYTES} bytes${downloaded.digest === upstream.digest ? "" : ", digest differs"}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, SELF_TEST_BODY_DATA_SETTLE_MS));
+    if (trackedResponseBytes !== 0) {
+      throw new Error(`response body tracking copy is kept: mockttp's tracking stream received ${trackedResponseBytes} bytes of a passed-through response`);
+    }
+    // Positive control: the patch ran on the download, and left mockttp its
+    // empty body reader. Without it, a mockttp that stopped sending
+    // responses through `trackResponse`, or stopped emitting
+    // `response-body-data`, would pass the zero-byte check above unseen.
+    if (trackedDownload.length < 1) {
+      throw new Error("response tracking patch did not run: mockttp's trackResponse was not called for a passed-through download");
+    }
+    if (!trackedDownload.every((tracked) => typeof tracked.body === "object" && tracked.body !== null && emptyResponseBodies.has(tracked.body))) {
+      throw new Error("response tracking patch did not run: a passed-through download's body reader is not the adapter's empty reader");
+    }
+
     // Twice the limit, and no final chunk: the body is still arriving when
     // the refusal is decided, so the completion backstop would also see it.
     const bodyChunk = "x".repeat(2 * SELF_TEST_BODY_LIMIT_BYTES);
@@ -753,10 +988,15 @@ export async function runMockttpAdapterSelfTest(options: {
     throw new MockttpAdapterSelfTestError(`mockttp adapter self-test failed: ${String(error)}`);
   } finally {
     truncationSignalWired = true;
+    responseTrackingCopyDropped = true;
+    responseTrackingBypassed = false;
+    selfTestTrackedResponses = undefined;
     tlsSocket?.destroy();
     socket?.destroy();
     if (listeningPort !== undefined) contextsByListeningPort.delete(listeningPort);
     await raw.stop().catch(() => {});
+    downloadUpstream?.closeAllConnections?.();
+    downloadUpstream?.close();
   }
 }
 

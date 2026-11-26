@@ -4,6 +4,7 @@ import { Duplex } from "node:stream";
 import { describe, expect, test } from "vitest";
 
 import { checkTargetName, DIALER_AUDIT_MAX_MS, Dialer, type DialerLimits, type DnsAnswer, refusedAddressReason } from "./dialer.ts";
+import { DRAIN_LINGER_MAX_MS } from "./relay.ts";
 
 // ---------------------------------------------------------------- fakes
 
@@ -32,8 +33,22 @@ class End extends Duplex {
   }
 }
 
-function pipePair(): [End, End] {
-  const a = new End();
+/** An End whose writes wait for `release()`, as a socket to a reader that has fallen behind. */
+class HeldEnd extends End {
+  #held = true;
+  #queued: Array<[Buffer, () => void]> = [];
+  override _write(chunk: Buffer, e: BufferEncoding, cb: () => void): void {
+    if (this.#held) this.#queued.push([chunk, cb]);
+    else super._write(chunk, e, cb);
+  }
+  release(): void {
+    this.#held = false;
+    for (const [chunk, cb] of this.#queued.splice(0)) super._write(chunk, "latin1", cb);
+  }
+}
+
+function pipePair(first: End = new End()): [End, End] {
+  const a = first;
   const b = new End();
   a.peer = b;
   b.peer = a;
@@ -74,7 +89,7 @@ class FakeClock {
 /** Upstream socket stand-in: `server` is what the remote side sees. */
 type Upstream = { ip: string; port: number; socket: End; server: End };
 
-function harness(options: { limits?: Partial<DialerLimits>; own?: string[]; autoConnect?: boolean } = {}) {
+function harness(options: { limits?: Partial<DialerLimits>; own?: string[]; autoConnect?: boolean; heldClient?: boolean } = {}) {
   const clock = new FakeClock();
   const lookups: string[] = [];
   const answers = new Map<string, readonly DnsAnswer[] | Promise<readonly DnsAnswer[]>>();
@@ -94,6 +109,8 @@ function harness(options: { limits?: Partial<DialerLimits>; own?: string[]; auto
       },
       connect: (ip, port) => {
         const [socket, server] = pipePair();
+        // A TCP socket without half-open: the remote's FIN ends this side too.
+        socket.once("end", () => socket.end());
         connects.push({ ip, port, socket, server });
         if (options.autoConnect !== false) queueMicrotask(() => socket.emit("connect"));
         return socket as unknown as net.Socket;
@@ -101,8 +118,8 @@ function harness(options: { limits?: Partial<DialerLimits>; own?: string[]; auto
     },
   });
   const open = (head: string | null = null) => {
-    const [dialerEnd, client] = pipePair();
-    dialer.handle(dialerEnd);
+    const [dialerEnd, client] = pipePair(options.heldClient === true ? new HeldEnd() : new End());
+    dialer.handle(dialerEnd as unknown as net.Socket);
     if (head !== null) client.write(head);
     return { client, dialerEnd };
   };
@@ -269,6 +286,135 @@ describe("dialer: allowed connection", () => {
     client.destroy();
     await settle();
     expect(h.dialer.live).toBe(0);
+  });
+});
+
+describe("dialer: upstream close keeps the client's tail", () => {
+  test("an upstream that sends N bytes and closes delivers exactly N bytes to a client that has fallen behind", async () => {
+    const h = harness({ heldClient: true });
+    h.dialer.setAllowed(["api.example.com"]);
+    h.answers.set("api.example.com", PUBLIC);
+    const { client, dialerEnd } = h.open(CONNECT("api.example.com:443"));
+    await settle();
+    const up = h.connects[0];
+    // Under the client's high-water mark: every write is accepted and queued.
+    const body = Buffer.alloc(4096 + 7, 9);
+    up.server.end(body);
+    await settle();
+    expect(up.socket.destroyed, "the upstream connection has closed").toBe(true);
+    (dialerEnd as HeldEnd).release();
+    await settle();
+    const received = Buffer.concat(client.received);
+    expect(received.subarray(0, 39).toString("latin1")).toBe("HTTP/1.1 200 Connection Established\r\n\r\n");
+    expect(received.length - 39, "bytes of the upstream's response that reached the client").toBe(body.length);
+    // Lingering close: the end is written, and the dialer waits for the
+    // client's own end rather than resetting a peer that may still send.
+    expect(dialerEnd.destroyed).toBe(false);
+    expect(h.dialer.live).toBe(1);
+    client.end();
+    await settle();
+    expect(dialerEnd.destroyed).toBe(true);
+    expect(h.dialer.live).toBe(0);
+  });
+
+  test("after its end is written, the dialer reads and drops what the client still sends, then closes on the client's end", async () => {
+    const h = harness();
+    h.dialer.setAllowed(["api.example.com"]);
+    h.answers.set("api.example.com", PUBLIC);
+    const { client, dialerEnd } = h.open(CONNECT("api.example.com:443"));
+    await settle();
+    h.connects[0].server.end("bye");
+    await settle();
+    expect(dialerEnd.writableFinished).toBe(true);
+    // Each byte is progress: the client is not cut while it still sends.
+    for (let i = 0; i < 4; i++) {
+      client.write("more");
+      h.clock.advance(4_000);
+      await settle();
+      expect(dialerEnd.destroyed).toBe(false);
+    }
+    expect(dialerEnd.readableLength, "the client's late bytes are drained, not left unread").toBe(0);
+    client.end();
+    await settle();
+    expect(dialerEnd.destroyed).toBe(true);
+    expect(h.dialer.live).toBe(0);
+  });
+
+  test("a client that never ends is destroyed once quiet for the drain bound, or at the linger cap if it keeps sending", async () => {
+    const quiet = harness({ limits: { drainIdleMs: 5_000 } });
+    quiet.dialer.setAllowed(["api.example.com"]);
+    quiet.answers.set("api.example.com", PUBLIC);
+    const a = quiet.open(CONNECT("api.example.com:443"));
+    await settle();
+    quiet.connects[0].server.end("bye");
+    await settle();
+    quiet.clock.advance(4_999);
+    expect(a.dialerEnd.destroyed).toBe(false);
+    quiet.clock.advance(1);
+    expect(a.dialerEnd.destroyed).toBe(true);
+    await settle();
+    expect(quiet.dialer.live).toBe(0);
+
+    const chatty = harness({ limits: { drainIdleMs: 5_000 } });
+    chatty.dialer.setAllowed(["api.example.com"]);
+    chatty.answers.set("api.example.com", PUBLIC);
+    const b = chatty.open(CONNECT("api.example.com:443"));
+    await settle();
+    chatty.connects[0].server.end("bye");
+    await settle();
+    for (let elapsed = 0; elapsed < DRAIN_LINGER_MAX_MS - 1_000; elapsed += 1_000) {
+      b.client.write("x");
+      await settle();
+      chatty.clock.advance(1_000);
+    }
+    expect(b.dialerEnd.destroyed).toBe(false);
+    b.client.write("x");
+    await settle();
+    chatty.clock.advance(1_000);
+    expect(b.dialerEnd.destroyed).toBe(true);
+  });
+
+  test("a cut still destroys a client that is lingering", async () => {
+    const h = harness();
+    h.dialer.setAllowed(["api.example.com"]);
+    h.answers.set("api.example.com", PUBLIC);
+    const { dialerEnd } = h.open(CONNECT("api.example.com:443"));
+    await settle();
+    h.connects[0].server.end("bye");
+    await settle();
+    expect(dialerEnd.writableFinished).toBe(true);
+    expect(dialerEnd.destroyed).toBe(false);
+    h.dialer.setAllowed([]);
+    expect(dialerEnd.destroyed).toBe(true);
+  });
+
+  test("after the upstream closes, a client that makes no write progress is destroyed after the drain bound", async () => {
+    const h = harness({ heldClient: true, limits: { drainIdleMs: 5_000 } });
+    h.dialer.setAllowed(["api.example.com"]);
+    h.answers.set("api.example.com", PUBLIC);
+    const { dialerEnd } = h.open(CONNECT("api.example.com:443"));
+    await settle();
+    h.connects[0].server.end(Buffer.alloc(4096, 9));
+    await settle();
+    expect(dialerEnd.destroyed, "still draining").toBe(false);
+    expect(h.dialer.live).toBe(1);
+    h.clock.advance(5_000);
+    await settle();
+    expect(dialerEnd.destroyed).toBe(true);
+    expect(h.dialer.live).toBe(0);
+  });
+
+  test("a cut still destroys a client that is draining", async () => {
+    const h = harness({ heldClient: true });
+    h.dialer.setAllowed(["api.example.com"]);
+    h.answers.set("api.example.com", PUBLIC);
+    const { dialerEnd } = h.open(CONNECT("api.example.com:443"));
+    await settle();
+    h.connects[0].server.end(Buffer.alloc(4096, 9));
+    await settle();
+    expect(dialerEnd.destroyed).toBe(false);
+    h.dialer.setAllowed([]);
+    expect(dialerEnd.destroyed).toBe(true);
   });
 });
 
