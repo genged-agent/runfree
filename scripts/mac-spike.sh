@@ -215,14 +215,27 @@ converter_boot() {
       for v in strict files; do
         [ -x "${W}/bin/${v}/rf-vz" ] && note INFO M0-files "${v}: $("${W}/bin/${v}/rf-vz" probe --connect "${vmdir}/ctl" 2>&1 | grep '^connect:')"
       done
-      # A guest panic must end the VM (panic=-1, no reboot; VM-MX-10 agent case).
+      # A guest panic must end the VM (VM-MX-10 agent case). VZ has no
+      # -no-reboot: panic=-1 resets the guest and the framework boots it
+      # again. The stop is the host console watcher (console.ts GUEST_END,
+      # used by VzLauncher), which kills rf-vz on the panic line; this check
+      # proves that line reaches the console, then acts as the watcher does.
       (cd "${repo}" && pnpm exec tsx scripts/arm64-guest-boot.ts --attach "${vmdir}" --kind converter --panic) > "${vmdir}/panic.txt" 2>&1 || true
       local i=0
-      while kill -0 "${VM_PID}" 2>/dev/null && [ "${i}" -lt 15 ]; do sleep 1; i=$((i + 1)); done
-      if kill -0 "${VM_PID}" 2>/dev/null; then
-        note FAIL M0-stop "a guest panic did not end the VM within 15 s (reboot instead of stop?)"
+      while ! tr -d '\r' < "${vmdir}/console" | grep -aq 'Kernel panic - not syncing' && [ "${i}" -lt 15 ]; do sleep 1; i=$((i + 1)); done
+      if tr -d '\r' < "${vmdir}/console" | grep -aq 'Kernel panic - not syncing'; then
+        sleep 3
+        note INFO M0-stop "after a guest panic VZ $(tr -d '\r' < "${vmdir}/console" | grep -ac '^\[init\] ' | awk '{ print ($1 > 1) ? "rebooted the guest in place" : "did not boot the guest again (in 3 s)" }')"
+        kill -KILL "${VM_PID}" 2>/dev/null || true
+        i=0
+        while kill -0 "${VM_PID}" 2>/dev/null && [ "${i}" -lt 5 ]; do sleep 1; i=$((i + 1)); done
+        if kill -0 "${VM_PID}" 2>/dev/null; then
+          note FAIL M0-stop "rf-vz survived SIGKILL after the panic line"
+        else
+          note PASS M0-stop "a guest panic (sysrq c) prints the panic line the host watcher stops on, and SIGKILL then ends rf-vz"
+        fi
       else
-        note PASS M0-stop "a guest panic (sysrq c) ended the VM and rf-vz exited"
+        note FAIL M0-stop "no panic line on the console within 15 s of sysrq c"
       fi
     fi
     stop_vm "${name} converter"

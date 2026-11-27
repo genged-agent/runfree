@@ -22,8 +22,10 @@
 //   NOT present   network devices, vsock (VZVirtioSocketDevice), graphics,
 //                 keyboard, pointing, audio, USB, clipboard, Rosetta
 //
-// Lifetime: the guest stopping ends the process (exit 0; with panic=-1 a
-// guest panic is a reboot request, which the framework turns into a stop);
+// Lifetime: the guest stopping ends the process (exit 0). A guest panic or
+// reset is NOT a stop: with panic=-1 the framework boots the guest again
+// (Mac spike M0). The host console watcher (console.ts GUEST_END) kills
+// rf-vz on the panic, reset or power-off line instead;
 // a framework error exits 1; SIGTERM or SIGINT stops the VM; the death of
 // the parent (projectd) stops it too (a kqueue process watch, re-checked
 // after arming). Exit 125: refused before anything started.
