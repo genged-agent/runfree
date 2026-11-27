@@ -5,7 +5,7 @@
 // refuses unless `assertVzSpikeHost` passes (macOS Apple Silicon, a developer
 // build, RUNFREE_VZ_SPIKE=1).
 //
-//   projectd ─spawn─▶ rf-vz boot <exact argv>      (App Sandbox, no network entitlement)
+//   projectd ─spawn─▶ rf-vz boot <exact argv>      (virtualization entitlement only, O9)
 //                       ├─ Virtualization.framework VM: Linux boot loader,
 //                       │  virtio console hvc0, ports rf.ctl / rf.net,
 //                       │  virtio-blk, virtiofs, entropy, balloon; NO network device

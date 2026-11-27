@@ -276,14 +276,14 @@ run() {
     || die "the bundle does not match its SHA256SUMS"
   gunzip "${B}/blank.ext4.gz"
 
-  # Signing variants (D40): virtualization only (unsandboxed control), the
-  # shipped entitlements (sandbox + virtualization), the same plus temporary
-  # file exceptions for this run's folders, and hypervisor only.
-  plist "${W}/plain.plist" com.apple.security.virtualization
+  # Signing variants (D40): the shipped entitlements (virtualization only,
+  # no App Sandbox; spec O9), sandbox + virtualization, the same plus
+  # temporary file exceptions for this run's folders, and hypervisor only.
+  plist "${W}/strict.plist" com.apple.security.app-sandbox com.apple.security.virtualization
   plist "${W}/files.plist" com.apple.security.app-sandbox com.apple.security.virtualization "ro:${B}/parts" "rw:${W}/vms"
   plist "${W}/hv.plist" com.apple.security.hypervisor
-  sign_variant plain "${W}/plain.plist" || die "rf-vz does not build; nothing else can run"
-  sign_variant strict "${repo}/packages/vm-runtime/macos/rf-vz/rf-vz.entitlements" || true
+  sign_variant plain "${repo}/packages/vm-runtime/macos/rf-vz/rf-vz.entitlements" || die "rf-vz does not build; nothing else can run"
+  sign_variant strict "${W}/strict.plist" || true
   sign_variant files "${W}/files.plist" || true
   sign_variant hv "${W}/hv.plist" || true
   mkdir -p "${W}/vms"

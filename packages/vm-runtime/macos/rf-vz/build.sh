@@ -9,7 +9,8 @@ set -euo pipefail
 #   build.sh <out-dir> [<entitlements-plist>]
 #
 # One `swiftc` call (no Package.swift: no dependency, nothing to resolve),
-# the Info.plist embedded so App Sandbox has a bundle identifier, then
+# the Info.plist embedded (a bundle identifier for the signature and for the
+# spike's sandboxed variants), then
 # `codesign --sign -` (ad-hoc, D40: Developer ID and notarization are
 # decided before release) with the hardened runtime and the entitlements.
 

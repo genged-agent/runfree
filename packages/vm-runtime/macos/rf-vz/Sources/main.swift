@@ -1,8 +1,8 @@
 // rf-vz: Runfree's Virtualization.framework launcher for macOS on Apple
 // Silicon (VM runtime plan phase M; spec §18, D14, D21, D29, D39, D40).
 //
-// One process per VM, spawned by projectd (D30) and signed with App Sandbox
-// on and no network entitlement. It builds one VZVirtualMachineConfiguration
+// One process per VM, spawned by projectd (D30) and signed with only
+// com.apple.security.virtualization (no App Sandbox, spec O9). It builds one VZVirtualMachineConfiguration
 // from its exact argv (Args.swift) and runs it until the guest stops:
 //
 //   boot loader   VZLinuxBootLoader: the uncompressed arm64 Image, the
