@@ -367,13 +367,15 @@ describe("launch latency: sub-second launch plan Phase B", () => {
         warmProof: timing(launched.output, "validation:warm-proof").at(-1),
         handoff: timing(launched.output, "launch-handoff").at(-1),
         teardownPath: timing(launched.output, "teardown-path").at(-1),
+        imageCleanup: timing(launched.output, "image-cleanup").at(-1),
+        tokenSync: timing(launched.output, "token-sync").at(-1),
       });
     }
     const report = process.env.LAUNCH_LATENCY_REPORT;
     if (report) fs.writeFileSync(report, `${JSON.stringify({ runs, samples }, null, 2)}\n`);
     for (const sample of samples) {
-      expect(sample.warmProof).toBe("match");
-      expect(sample.handoff).toBe("minted");
+      expect(sample.warmProof, JSON.stringify(sample)).toBe("match");
+      expect(sample.handoff, JSON.stringify(sample)).toBe("minted");
     }
     const bound = process.env.LAUNCH_LATENCY_P95_MS;
     if (bound !== undefined) {
@@ -539,6 +541,7 @@ describe("launch latency: sub-second launch plan Phase B", () => {
     for (const value of [...counts, stress, runsPerCount]) expect(Number.isSafeInteger(value) && value >= 0).toBe(true);
     const samples: Array<Record<string, number | string | boolean | undefined>> = [];
     let peers: HeldPeer[] = [];
+    let failure: unknown;
     try {
       for (const count of [...counts, Math.max(stress, ...counts)]) {
         const churn = count === stress && count > 0;
@@ -557,13 +560,23 @@ describe("launch latency: sub-second launch plan Phase B", () => {
           samples.push({ peers: count, churn, run, wallMs: performance.now() - startedAt, ...warmPeerLaunchPhases(launched.output) });
         }
       }
-    } finally {
-      const report = process.env.LAUNCH_PEER_SCALING_REPORT;
-      if (report) fs.writeFileSync(report, `${JSON.stringify({ samples }, null, 2)}\n`);
-      releaseHoldMarker(fixture);
-      await endHeldPeers(peers);
-      await forceCleanSessions(fixture);
+    } catch (error) {
+      failure = error;
     }
+    // Cleanup runs on every path, as a `finally` would, but its residue check
+    // never replaces the failure that caused the residue: that error, not a
+    // residue report, says why the run stopped.
+    const report = process.env.LAUNCH_PEER_SCALING_REPORT;
+    if (report) fs.writeFileSync(report, `${JSON.stringify({ samples }, null, 2)}\n`);
+    releaseHoldMarker(fixture);
+    await endHeldPeers(peers);
+    try {
+      await forceCleanSessions(fixture);
+    } catch (cleanupError) {
+      if (failure === undefined) throw cleanupError;
+      failure = new AggregateError([failure, cleanupError], `${failure instanceof Error ? failure.message : String(failure)}; cleanup also failed`);
+    }
+    if (failure !== undefined) throw failure;
     // Path assertions only; the timings are the report's. Beside steady peers
     // every launch is warm; with none, the warm-empty path is taken.
     for (const sample of samples.filter((candidate) => !candidate.churn)) {
