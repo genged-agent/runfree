@@ -169,6 +169,9 @@ function deps(running: FakeDaemon | undefined, over: Partial<VmBackendDeps> = {}
     convertImage: async () => {
       throw new Error("test: no conversion in this test");
     },
+    removeAgentImages: async () => {
+      throw new Error("test: no image removal in this test");
+    },
     ...over,
   };
 }

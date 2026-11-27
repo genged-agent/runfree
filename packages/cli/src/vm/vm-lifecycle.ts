@@ -541,7 +541,12 @@ async function removeOverlays(paths: ProjectdPaths, deps: VmLifecycleDeps, budge
 }
 
 /** `runfree destroy [--force]` (spec §14): as stop, plus converted disks, OAuth disk, overlay folders, session folders. */
-export async function vmDestroy(context: RuntimeContext, deps: VmLifecycleDeps, options: { force?: boolean }, budget: TreeBudget = REMOVE_BUDGET): Promise<number> {
+export async function vmDestroy(
+  context: RuntimeContext,
+  deps: VmLifecycleDeps,
+  options: { force?: boolean; removeAgentImages?: () => Promise<number> },
+  budget: TreeBudget = REMOVE_BUDGET,
+): Promise<number> {
   const force = options.force === true;
   return withLifecycleLock(context, deps, "nothing was destroyed", remedy.destroy(), async () => {
     const gate = await refusalGate(context, deps, "destroy");
@@ -554,6 +559,18 @@ export async function vmDestroy(context: RuntimeContext, deps: VmLifecycleDeps, 
     const { paths } = gate;
     if (fs.existsSync(paths.vmDir)) reportStopped(await deps.stopDaemon(paths, force));
     removeImageDisks(paths);
+    // The Docker images this project's agent disks were converted from
+    // (D6): no VM reads them, and Docker never removes them on its own.
+    let imagesKept = false;
+    if (options.removeAgentImages !== undefined) {
+      try {
+        const removed = await options.removeAgentImages();
+        if (removed > 0) console.log(`removed ${removed} project agent image(s)`);
+      } catch (error) {
+        imagesKept = true;
+        runfreeLog(`kept this project's agent images: ${printable(error instanceof Error ? error.message : String(error), 300)}; make sure Docker is running, then run ${remedy.destroy()} again`);
+      }
+    }
     const oauth = removeOAuthDisk(paths.stateDir);
     if (oauth > 0) console.log("removed the MCP OAuth disk (MCP OAuth logins start over)");
     // L2: a broken or partial CA pair (the start refuses it, naming destroy); a valid pair stays.
@@ -562,7 +579,7 @@ export async function vmDestroy(context: RuntimeContext, deps: VmLifecycleDeps, 
     if (ca.kind === "left") runfreeLog(`kept the project proxy CA: ${printable(ca.reason, 300)}, then run ${remedy.destroy()} again`);
     if (fs.existsSync(paths.vmDir)) sweepSessionFolders(paths.vmDir, () => deps.randomHex());
     const overlays = await removeOverlays(paths, deps, budget);
-    if (!overlays || ca.kind === "left") return 1;
+    if (!overlays || ca.kind === "left" || imagesKept) return 1;
     console.log("destroyed this project's VM runtime");
     return 0;
   });

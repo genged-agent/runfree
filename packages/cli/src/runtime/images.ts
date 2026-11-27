@@ -350,6 +350,33 @@ function exactManagedProjectAgentImageIds(
   return ids;
 }
 
+/**
+ * `runfree destroy`'s image step: removes every managed project-agent image
+ * of exactly this project. Session containers are not Compose services, so
+ * Compose's `down --rmi local` never reaches these images. The caller holds
+ * the lifecycle lock and has already removed every container that could use
+ * them; `docker image rm` without force still refuses an image any container
+ * uses. Throws when the set cannot be proved or the removal fails, so the
+ * caller keeps its lifecycle evidence and a re-run retries.
+ */
+export function removeProjectAgentImages(
+  context: RuntimeContext,
+  docker: RuntimeDocker,
+  io: RuntimeIO,
+  projectId: string,
+): number {
+  const ids = exactManagedProjectAgentImageIds(context, io, projectId);
+  if (ids.length === 0) return 0;
+  const status = docker.removeImages(ids);
+  if (status !== 0) throw new Error(`docker image rm failed with status ${status}`);
+  return ids.length;
+}
+
+/** The same for the VM backend's destroy, which holds no `RuntimeDocker` of its own. */
+export function removeProjectAgentImagesOfContext(context: RuntimeContext, io: RuntimeIO): number {
+  return removeProjectAgentImages(context, createRuntimeDocker(context, io), io, projectHash(context.projectRoot));
+}
+
 const MATERIALIZATION_DIRECTORY_PATTERN = /^sha256-([a-f0-9]{64})$/u;
 const MATERIALIZATION_DIRECTORY_LIMIT = 1_024;
 const MATERIALIZATION_FILE_SIZE_LIMIT = 128 * 1024;

@@ -293,6 +293,34 @@ describe("destroy: teardown", () => {
     expect(out.join("\n")).toMatch(/removed 2 converted image disk file[\s\S]*MCP OAuth disk[\s\S]*dependency overlay folders \(\d+ entries\)[\s\S]*destroyed this project's VM runtime/);
   });
 
+  it("removes this project's agent images after the daemon is stopped; a failed removal exits 1 naming runfree destroy, and a re-run converges", async () => {
+    seed();
+    const d = deps({ running: fakeDaemon() });
+    expect(await vmDestroy(context(), d, {
+      removeAgentImages: async () => {
+        log.push("images");
+        return 2;
+      },
+    })).toBe(0);
+    expect(log.indexOf("images")).toBeGreaterThan(log.indexOf("stop:false"));
+    expect(out.join("\n")).toMatch(/removed 2 project agent image\(s\)/);
+
+    expect(await vmDestroy(context(), deps({ running: fakeDaemon() }), {
+      removeAgentImages: async () => {
+        throw new Error("docker image rm failed with status 1");
+      },
+    })).toBe(1);
+    expect(errors.join("\n")).toMatch(/kept this project's agent images: docker image rm failed with status 1; make sure Docker is running, then run runfree destroy again/);
+    expect(await vmDestroy(context(), deps({}), { removeAgentImages: async () => 1 })).toBe(0);
+  });
+
+  it("live sessions without --force: no agent image is removed", async () => {
+    seed();
+    const removeAgentImages = vi.fn(async () => 1);
+    await expect(vmDestroy(context(), deps({ running: fakeDaemon({ sessions: 1 }) }), { removeAgentImages })).rejects.toThrow(/nothing was destroyed/);
+    expect(removeAgentImages).not.toHaveBeenCalled();
+  });
+
   it("VM helpers still alive: overlays kept, not moved; exit 1 naming runfree destroy; reclaim: the next destroy removes them", async () => {
     seed();
     const d = deps({ running: fakeDaemon(), helpers: [[1234]] });

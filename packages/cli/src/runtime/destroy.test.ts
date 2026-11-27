@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { sessionFilePath } from "@runfree/runtime-contracts/session-file";
 
-import { sha256Digest } from "./component-state.ts";
+import { runtimeEffectiveSelectionPath, sha256Digest } from "./component-state.ts";
 import {
   controlPlaneEffectiveSelectionPathV2,
   createControlPlaneGenerationV2,
@@ -157,6 +157,13 @@ function harness(options: {
    * present/missing reply.
    */
   residueInspectResponse?: (refs: readonly string[]) => CaptureResult | undefined;
+  /**
+   * Managed project-agent images the label-filtered listing returns, each
+   * with the project id its re-inspection reports (default: this project).
+   */
+  projectImages?: ReadonlyArray<Readonly<{ id: string; projectId?: string; role?: string }>>;
+  /** `docker image rm` fails, as it does for an image a container still uses. */
+  failImageRemove?: boolean;
 } = {}): Harness {
   const stateDir = temporaryState();
   const projectInfo = sessionTestProjectInfo();
@@ -173,6 +180,7 @@ function harness(options: {
   const calls: string[][] = [];
   const composeDownCalls: string[] = [];
   const removedContainers = new Set<string>(options.vanishedResidueIds ?? []);
+  const removedImages = new Set<string>();
   let residueIds = [...(options.residueIds ?? [])];
 
   const capture = (command: string, args: string[]): CaptureResult => {
@@ -238,7 +246,28 @@ function harness(options: {
     }
     if (args[0] === "volume" && args[1] === "ls") return ok("");
     if (args[0] === "image" && args[1] === "ls") {
+      if (args.includes("label=io.runfree.managed=true")) {
+        const images = (options.projectImages ?? []).filter((image) => !removedImages.has(image.id));
+        return ok(images.map((image) => `${image.id}\n`).join(""));
+      }
       return ok(options.composeImageRemains ? "sha256:1234\n" : "");
+    }
+    if (args[0] === "image" && args[1] === "inspect") {
+      const refs = args.slice(2);
+      const elements = refs.map((id) => {
+        const image = (options.projectImages ?? []).find((candidate) => candidate.id === id);
+        return {
+          Id: id,
+          Config: {
+            Labels: {
+              "io.runfree.managed": "true",
+              "io.runfree.project-id": image?.projectId ?? SESSION_TEST_PROJECT.projectId,
+              "io.runfree.image-role": image?.role ?? "agent-project",
+            },
+          },
+        };
+      });
+      return ok(JSON.stringify(elements));
     }
     throw new Error(`unexpected docker invocation: ${args.join(" ")}`);
   };
@@ -265,6 +294,12 @@ function harness(options: {
     composeDown: vi.fn(composeDown),
     destroyProject: vi.fn(composeDown),
     activeAgentSessions: vi.fn(() => options.agentSessions ?? []),
+    removeImages: vi.fn((refs: string[]) => {
+      calls.push(["image-rm", ...refs]);
+      if (options.failImageRemove) return 1;
+      for (const ref of refs) removedImages.add(ref);
+      return 0;
+    }),
   } as unknown as RuntimeDocker;
 
   const lifecycleLock: ProjectLifecycleLock = {
@@ -408,6 +443,15 @@ describe("fenced project rebuild teardown", () => {
     expect(fs.existsSync(rebindPath)).toBe(false);
     expect(fs.existsSync(controlPlaneEffectiveSelectionPathV2(stateDir))).toBe(false);
     expect(fs.existsSync(sessionContainerRecordsRoot(stateDir))).toBe(false);
+  });
+
+  test("keeps the project's agent images: rebuild replaces them through the start-time cleanup", () => {
+    const { input, stateDir, calls } = harness({ projectImages: [{ id: `sha256:${"a".repeat(64)}` }] });
+    writeRecord(stateDir, attachedRecord());
+
+    expect(runFencedProjectRebuildTeardown(rebuildInput(input))).toBe(0);
+
+    expect(calls.filter((call) => call[0] === "image-rm")).toEqual([]);
   });
 
   test("keeps revoking lifecycle evidence when Compose teardown fails", () => {
@@ -639,6 +683,123 @@ describe("fenced project destroy", () => {
     expect(composeDownCalls).toEqual([COMPOSE_PROJECT]);
     expect(fs.existsSync(sessionContainerRecordsRoot(stateDir))).toBe(false);
     expect(fs.existsSync(transactionPath)).toBe(false);
+  });
+
+  test("removes this project's built agent images after the Compose teardown and before the records", () => {
+    // Session containers are not Compose services, so `down --rmi local`
+    // never reaches the project-agent images Runfree builds itself: without
+    // this step every destroyed project leaves its images behind.
+    const images = [{ id: `sha256:${"a".repeat(64)}` }, { id: `sha256:${"b".repeat(64)}` }];
+    const { input, stateDir, calls } = harness({ projectImages: images });
+    writeRecord(stateDir, attachedRecord());
+    let recordsWhenImagesRemoved: boolean | undefined;
+    const removeImages = vi.mocked(input.docker.removeImages);
+    const original = removeImages.getMockImplementation();
+    removeImages.mockImplementation((refs) => {
+      recordsWhenImagesRemoved = fs.existsSync(sessionContainerRecordsRoot(stateDir));
+      return original?.(refs) ?? 0;
+    });
+
+    expect(runFencedProjectDestroy(input)).toBe(0);
+
+    const effects = calls
+      .filter((call) => call[0] === "compose-down" || call[0] === "image-rm"
+        || (call[1] === "container" && call[2] === "rm"))
+      .map((call) => call[0] === "image-rm" ? call.join(" ") : (call[0] === "compose-down" ? "compose-down" : `rm ${call.at(-1)}`));
+    expect(effects).toEqual([
+      `rm ${SESSION_CONTAINER_ID}`,
+      "compose-down",
+      `image-rm ${images[0]?.id} ${images[1]?.id}`,
+    ]);
+    // Only images labelled managed, with this project's id and the
+    // project-agent role, are listed: shared runtime images are never asked for.
+    const listing = calls.find((call) => call[1] === "image" && call[2] === "ls" && call.includes("label=io.runfree.managed=true"));
+    expect(listing).toEqual(expect.arrayContaining([
+      `label=io.runfree.project-id=${SESSION_TEST_PROJECT.projectId}`,
+      "label=io.runfree.image-role=agent-project",
+    ]));
+    expect(recordsWhenImagesRemoved).toBe(true);
+    expect(fs.existsSync(sessionContainerRecordsRoot(stateDir))).toBe(false);
+  });
+
+  test("never removes an image whose re-inspection names another project, and exits 1", () => {
+    const own = { id: `sha256:${"a".repeat(64)}` };
+    const foreign = { id: `sha256:${"f".repeat(64)}`, projectId: "fedcba987654" };
+    const { input, stateDir, calls } = harness({ projectImages: [own, foreign] });
+    writeRecord(stateDir, attachedRecord());
+    const errors: string[] = [];
+    vi.spyOn(console, "error").mockImplementation((message?: unknown) => { errors.push(String(message)); });
+
+    expect(runFencedProjectDestroy(input)).toBe(1);
+
+    expect(calls.filter((call) => call[0] === "image-rm")).toEqual([]);
+    expect(errors.join("\n")).toContain("re-run `runfree destroy`");
+    // The images are found by label, not from the records, so the rest of
+    // the teardown still finishes.
+    expect(fs.existsSync(sessionContainerRecordsRoot(stateDir))).toBe(false);
+  });
+
+  test("never lists or removes images when a live session refuses destroy", () => {
+    const { input, stateDir, calls } = harness({
+      nowEpochMs: DURING_LEASE_MS,
+      projectImages: [{ id: `sha256:${"a".repeat(64)}` }],
+    });
+    writeRecord(stateDir, attachedRecord({}, { hostPid: process.pid }));
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    expect(runFencedProjectDestroy(input)).toBe(1);
+
+    expect(calls.filter((call) => call[0] === "image-rm" || (call[1] === "image" && call[2] === "inspect"))).toEqual([]);
+  });
+
+  test("keeps the images while unclaimed residue may still use them", () => {
+    const { input, calls } = harness({
+      residueIds: [RESIDUE_CONTAINER_ID],
+      residueRunning: false,
+      projectImages: [{ id: `sha256:${"a".repeat(64)}` }],
+    });
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(console, "log").mockImplementation(() => {});
+
+    expect(runFencedProjectDestroy(input)).toBe(1);
+
+    expect(calls.filter((call) => call[0] === "image-rm")).toEqual([]);
+  });
+
+  test("a failed image removal still finishes the teardown and exits 1, and a re-run removes the images", () => {
+    const images = [{ id: `sha256:${"a".repeat(64)}` }];
+    const failing = harness({ projectImages: images, failImageRemove: true });
+    writeRecord(failing.stateDir, attachedRecord());
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    expect(runFencedProjectDestroy(failing.input)).toBe(1);
+    // The re-run finds the images by label, not from the records, so the
+    // records go as on success and nothing waits on the images.
+    expect(fs.existsSync(sessionContainerRecordsRoot(failing.stateDir))).toBe(false);
+    expect(errors.mock.calls.flat().join("\n")).toMatch(/agent images/u);
+
+    vi.mocked(failing.input.docker.removeImages).mockImplementation((refs) => {
+      failing.calls.push(["image-rm", ...refs]);
+      return 0;
+    });
+    expect(runFencedProjectDestroy(failing.input)).toBe(0);
+    expect(failing.calls.filter((call) => call[0] === "image-rm").at(-1)).toEqual(["image-rm", images[0]?.id]);
+    expect(fs.existsSync(sessionContainerRecordsRoot(failing.stateDir))).toBe(false);
+  });
+
+  test("--force still clears its recovery state when the image removal fails", () => {
+    const forced = harness({ force: true, projectImages: [{ id: `sha256:${"b".repeat(64)}` }], failImageRemove: true });
+    // An unreadable selection pointer: what a forced destroy is run to clear.
+    fs.mkdirSync(path.dirname(runtimeEffectiveSelectionPath(forced.stateDir)), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(runtimeEffectiveSelectionPath(forced.stateDir), "not json", { mode: 0o600 });
+    fs.mkdirSync(sessionContainerQuarantineRoot(forced.stateDir), { recursive: true, mode: 0o700 });
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(console, "log").mockImplementation(() => {});
+
+    expect(runFencedProjectDestroy(forced.input)).toBe(1);
+
+    expect(fs.existsSync(sessionContainerQuarantineRoot(forced.stateDir))).toBe(false);
+    expect(fs.existsSync(runtimeEffectiveSelectionPath(forced.stateDir))).toBe(false);
   });
 
   test("removes an exact interrupted control-plane rebind journal", () => {

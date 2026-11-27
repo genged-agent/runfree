@@ -47,6 +47,7 @@ import {
 import { dockerClientEnvOptions, filterValues, type RuntimeDocker } from "./docker.ts";
 import { createDockerClient, type DockerClient } from "./docker-client.ts";
 import { removeHelperState } from "./ephemeral-helper-residue.ts";
+import { removeProjectAgentImages } from "./images.ts";
 import {
   enumerateSessionContainerRecordsV2,
   listIllegibleSessionContainerRegistryAsidesV2,
@@ -1078,6 +1079,26 @@ export function runFencedProjectDestroy(input: FencedProjectDestroyInput): numbe
     return composeStatus;
   }
 
+  // The project-agent images Runfree built for this project. Compose never
+  // owned them (session containers are not Compose services), so they go
+  // here, by exact project label, once nothing that could use them is left:
+  // every recorded session container and the Compose project are gone, and
+  // no unclaimed residue remains. Residue keeps them for the re-run that
+  // clears it. A failure does not stop the teardown: the re-run finds the
+  // images by label, not from the records, and `--force` must still clear
+  // the recovery state below. Destroy then exits 1.
+  let imagesKept = false;
+  if (residue.length === 0) {
+    try {
+      const removed = removeProjectAgentImages(context, docker, input.io, expectedProject.projectId);
+      if (removed > 0) console.log(`removed ${removed} project agent image(s)`);
+    } catch (error) {
+      imagesKept = true;
+      const detail = error instanceof Error ? error.message : String(error);
+      console.error(`destroy kept this project's agent images (${detail}); make sure Docker is running, then re-run \`${remedy.destroy()}\``);
+    }
+  }
+
   // Records last, only after revocation, session removal, and Compose teardown
   // all succeeded. Residue never blocks this: the records claim none of it,
   // and deleting the registry before the effects it authorizes is the one
@@ -1114,6 +1135,7 @@ export function runFencedProjectDestroy(input: FencedProjectDestroyInput): numbe
   // included, so there is nothing left to sweep.
   removeHelperState(stateDir);
 
+  if (imagesKept) return 1;
   console.log("destroyed");
   return 0;
 }

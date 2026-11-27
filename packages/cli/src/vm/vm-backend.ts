@@ -139,6 +139,8 @@ export type VmBackendDeps = Readonly<{
   rebuildImage(context: RuntimeContext, io: RuntimeIO): Promise<string>;
   /** Converts that image once the rebuild's lock is released (plan Phase 4). */
   convertImage(context: RuntimeContext, imageId: string): Promise<void>;
+  /** `runfree destroy`'s removal of this project's built agent images; returns how many went. */
+  removeAgentImages(context: RuntimeContext, io: RuntimeIO): Promise<number>;
 }>;
 
 // ── Production deps ─────────────────────────────────────────────────────────
@@ -258,6 +260,8 @@ export const DEFAULT_VM_BACKEND_DEPS: VmBackendDeps = Object.freeze({
   convertImage: async (context: RuntimeContext, imageId: string) => {
     await (await import("./vm-session-prepare.ts")).convertVmAgentImage(context, imageId);
   },
+  removeAgentImages: async (context: RuntimeContext, io: RuntimeIO) =>
+    (await import("../runtime/images.ts")).removeProjectAgentImagesOfContext(context, io),
 });
 
 // ── Live sessions for host-side consumers (plan WP6.5) ──────────────────────
@@ -697,7 +701,10 @@ export function createVmRuntimeBackend(deps: VmBackendDeps = DEFAULT_VM_BACKEND_
     forward: (options, context) => vmForward(options, context, deps.ingress),
     vnc: (options, context) => vmVnc(options, context, deps.ingress),
     proxyStatusFile: (context) => vmProxyStatusFile(context),
-    destroy: (context, _io, options) => vmDestroy(context, deps.lifecycle, options),
+    destroy: (context, io, options) => vmDestroy(context, deps.lifecycle, {
+      ...options,
+      removeAgentImages: () => deps.removeAgentImages(context, io),
+    }),
     logs: ((request: FollowLogsRequest | TailLogsRequest) => request.kind === "tail"
       ? vmReadRecentLogs(request.tail, deps.lifecycle)
       : vmFollowLogs(request.context, { verbose: request.input.verbose }, deps.lifecycle)) as RuntimeBackend["logs"],

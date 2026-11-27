@@ -21,12 +21,14 @@
 
 import fs from "node:fs";
 import net from "node:net";
+import tls from "node:tls";
 
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 
 import { DIALER_LIMITS } from "../../../packages/cli/src/vm/projectd/dialer.ts";
 import { publishTestGeneration, type TestPolicy } from "../../../packages/cli/src/vm/projectd/proxy-authority.test-harness.ts";
 import { leftoverFixtureState, processesMentioning, waitFor, waitForAsync } from "./fixture.ts";
+import { uploadBody } from "./body-upload.ts";
 import { addSession, agentRequest, connectThrough, type LiveClient, liveClient, LiveProject, LIVE_BUILD, sessionServed, TlsUpstream } from "./projectd-live.ts";
 
 /** A fake public address (in no refused block); the harness routes it to the local upstream. */
@@ -256,6 +258,41 @@ describe("request rules and write approval through the shipped proxy (spike `par
     expect(approved.headers["x-runfree-blocked"]).toBeUndefined();
     const denied = await held("deny");
     expect(denied.status).toBe(403);
+  });
+});
+
+describe("request body limit through the shipped proxy (NET-10, D38)", () => {
+  test("an upload declared over 64 MiB gets the 413 and the proxy's FIN mid-body through the relay and the mux; the client stops and the connection closes", async () => {
+    const socket = await project.egress(slot1);
+    try {
+      expect((await connectThrough(socket, `${ALLOWED}:443`)).status).toBe(200);
+      socket.resume();
+      const secure = tls.connect({ socket, servername: ALLOWED, ca: project.caPem, rejectUnauthorized: false });
+      secure.on("error", () => {});
+      await new Promise<void>((resolve, reject) => {
+        secure.once("secureConnect", resolve);
+        secure.once("error", reject);
+      });
+      const bodyBytes = 256 * 1024 * 1024;
+      // The timer is far past both linger caps (5 s idle, 30 s), so a pass
+      // proves the close came from the proxy's FIN, not from a timer.
+      const u = await uploadBody(secure, { host: ALLOWED, bodyBytes, timeoutMs: 60_000 });
+      expect(u.status).toMatch(/^HTTP\/1\.1 413\b/);
+      expect(u.endedBy).toBe("fin");
+      // The FIN arrived while the body was still being sent, and stopped it.
+      expect(u.bodySent).toBeLessThan(bodyBytes);
+      expect(u.answeredMs).toBeDefined();
+      expect(u.finMs).toBeDefined();
+      expect(u.closedMs).toBeDefined();
+      // The proxy ends its side right after the answer: the FIN is not held
+      // for the 5 s linger, and the close follows the client's own end.
+      expect((u.finMs ?? Infinity) - (u.answeredMs ?? 0)).toBeLessThan(5_000);
+      expect((u.closedMs ?? Infinity) - (u.finMs ?? 0)).toBeLessThan(5_000);
+    } finally {
+      socket.destroy();
+    }
+    // The proxy and the relay still serve the session afterwards.
+    expect((await agentRequest(project, slot1, ALLOWED)).status).toBe(502);
   });
 });
 

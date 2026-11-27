@@ -32,6 +32,7 @@ import { REQUEST_BODY_LIMIT_BYTES } from "../../../../packages/proxy/src/denial.
 import type { TestPolicy } from "../../../../packages/cli/src/vm/projectd/proxy-authority.test-harness.ts";
 import { cmdline, leftoverFixtureState, processesMentioning, waitFor, waitForAsync } from "../fixture.ts";
 import { addSession, connectThrough, type LiveClient, liveClient, LiveProject, LIVE_BUILD, sessionBody, TlsUpstream } from "../projectd-live.ts";
+import { uploadBody } from "../body-upload.ts";
 import { BENCH_DEADLINE_MS, MIB, pct, r1, record, rssMiB, rssShmemMiB, since, sleep } from "./support.ts";
 
 const BENCH = "proxy-vm";
@@ -399,9 +400,9 @@ describe("dialer at its connection cap (VM-DL-4)", () => {
   );
 });
 
-type Upload = { ms: number; status: string; bodyBytes: number };
+type Upload = { ms: number; status: string; bodyBytes: number; finMs?: number; closedMs?: number; endedBy?: string };
 
-/** One upload as the agent makes it: egress stream, CONNECT, TLS with the project CA, POST of `mib` MiB, the proxy's answer. */
+/** One upload as the agent makes it: egress stream, CONNECT, TLS with the project CA, POST of `mib` MiB, the proxy's answer (body-upload.ts). */
 async function upload(slot: number, mib: number): Promise<Upload> {
   const t0 = performance.now();
   const socket = await project.egress(slot);
@@ -415,37 +416,15 @@ async function upload(slot: number, mib: number): Promise<Upload> {
       secure.once("secureConnect", resolve);
       secure.once("error", reject);
     });
-    const bodyBytes = mib * MIB;
-    secure.write(`POST /upload HTTP/1.1\r\nHost: ${ALLOWED}\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nContent-Length: ${bodyBytes}\r\n\r\n`);
-    const chunk = Buffer.alloc(MIB, 121);
-    let head = "";
-    let answered = false;
-    secure.on("data", (d: Buffer) => {
-      if (head.length < 64) head += d.toString("latin1", 0, 64);
-      answered = true;
-    });
-    for (let sent = 0; sent < bodyBytes && !secure.destroyed; sent += MIB) {
-      if (!secure.write(chunk)) {
-        await new Promise<void>((r) => {
-          const done = (): void => {
-            secure.off("drain", done);
-            secure.off("close", done);
-            r();
-          };
-          secure.once("drain", done);
-          // The proxy VM may be OOM-killed mid-body: the socket closes and drain never comes.
-          secure.once("close", done);
-        });
-      }
-    }
-    await new Promise<void>((resolve) => {
-      if (answered && secure.destroyed) return resolve();
-      secure.once("end", resolve);
-      secure.once("close", resolve);
-      setTimeout(resolve, 120_000);
-    });
-    secure.destroy();
-    return { ms: since(t0), status: head.split("\r\n")[0] ?? "(no answer)", bodyBytes };
+    const u = await uploadBody(secure, { host: ALLOWED, bodyBytes: mib * MIB, timeoutMs: 120_000 });
+    return {
+      ms: since(t0),
+      status: u.status,
+      bodyBytes: u.bodySent,
+      endedBy: u.endedBy,
+      ...(u.finMs === undefined ? {} : { finMs: u.finMs }),
+      ...(u.closedMs === undefined ? {} : { closedMs: u.closedMs }),
+    };
   } finally {
     socket.destroy();
   }
@@ -487,7 +466,7 @@ describe("guest RAM under large uploads against the 1 GiB cap, with the request 
             guestRamBeforeMiB: idle,
             guestRamPeakMiB: r1(peak),
             guestRamAfter5sMiB: r1(rssShmemMiB(qemu)),
-            uploads: uploads.map((u) => ({ s: r1(u.ms / 1000), status: u.status })),
+            uploads: uploads.map((u) => ({ s: r1(u.ms / 1000), status: u.status, sentMiB: r1(u.bodyBytes / MIB), endedBy: u.endedBy, finS: u.finMs === undefined ? undefined : r1(u.finMs / 1000), closedS: u.closedMs === undefined ? undefined : r1(u.closedMs / 1000) })),
             proxyBootsBefore: before.boots,
             proxyBootsAfter: after.boots,
             oomKilled: after.boots !== before.boots || after.bootId !== before.bootId,
@@ -505,6 +484,7 @@ describe("guest RAM under large uploads against the 1 GiB cap, with the request 
         }
         for (const u of uploads) {
           if (!u.status.startsWith(expectedStatus)) throw new Error(`${name}: expected ${expectedStatus}, got ${u.status}`);
+          if (u.endedBy !== "fin") throw new Error(`${name}: the proxy's FIN never reached the client (${u.endedBy} after ${r1(u.ms / 1000)} s)`);
         }
       }
     },

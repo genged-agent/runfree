@@ -361,7 +361,8 @@ warns.
 Without `--force` it refuses live sessions and unclaimed containers carrying
 this project's label. It tears down in the same safe order as rebuild, and
 also removes the session containers (which Compose does not own), volumes,
-and local images.
+and local images. The project agent images Runfree built go last, by this
+project's image labels, once no container of the project is left.
 
 Teardown of utilities and networks, forced or not, removes only exact Docker
 IDs that Runfree inspected and proved it owns. Names and runtime shape
