@@ -85,9 +85,10 @@ note() {
 
 wait_init_line() {
   # wait_init_line <console log> <seconds>: prints the first [init] line, 0 if LOCKED
+  # (the hvc0 console writes CRLF line endings, so the CR is stripped)
   local log="$1" left="$2" line=""
   while [ "${left}" -gt 0 ]; do
-    line="$(grep -a -m 1 '^\[init\] ' "${log}" 2>/dev/null || true)"
+    line="$(grep -a -m 1 '^\[init\] ' "${log}" 2>/dev/null | tr -d '\r' || true)"
     [ -n "${line}" ] && break
     sleep 1
     left=$((left - 1))
