@@ -7,6 +7,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
+import { DEV_SWITCHES_ENABLED } from "../dev-switches.ts";
 import { CliError } from "../errors.ts";
 import { canOpenKvmDevice, KVM_DEVICE, VM_ACCEL_ENV } from "./accel.ts";
 import { locateVmParts } from "./assets.ts";
@@ -22,6 +23,31 @@ export function assertVmHostSupported(host: VmHost = CURRENT_VM_HOST): void {
   throw new CliError(
     `the VM backend runs on Linux x86_64 only; this host is ${host.platform} ${host.arch}. Unset RUNFREE_BACKEND or set RUNFREE_BACKEND=docker to use the Docker backend.`,
   );
+}
+
+/**
+ * The macOS spike switch (plan phase M, M0): with it set to `1`, a developer
+ * build lets the Virtualization.framework launcher (`VzLauncher`) start a VM
+ * on macOS Apple Silicon. Nothing else of the VM backend runs on macOS
+ * (`assertVmHostSupported` still refuses), and a release build refuses the
+ * switch itself, like RUNFREE_BACKEND (VM-SEL-1, D26).
+ */
+export const VZ_SPIKE_ENV = "RUNFREE_VZ_SPIKE";
+
+export function assertVzSpikeHost(
+  host: VmHost = CURRENT_VM_HOST,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  devSwitches: boolean = DEV_SWITCHES_ENABLED,
+): void {
+  if (!devSwitches) {
+    throw new CliError(`the macOS VM launcher is not part of this release build of runfree${env[VZ_SPIKE_ENV] === undefined ? "" : `; ${VZ_SPIKE_ENV} is a developer switch it does not read. Unset ${VZ_SPIKE_ENV}`}`);
+  }
+  if (host.platform !== "darwin" || host.arch !== "arm64") {
+    throw new CliError(`the macOS VM launcher runs on macOS Apple Silicon only; this host is ${host.platform} ${host.arch}`);
+  }
+  if (env[VZ_SPIKE_ENV] !== "1") {
+    throw new CliError(`the macOS VM launcher is a phase M spike: set ${VZ_SPIKE_ENV}=1 in a developer build to use it`);
+  }
 }
 
 // ── Host prerequisites for `runfree doctor` (VM-AST-1, VM-SEL-4, D27) ───────

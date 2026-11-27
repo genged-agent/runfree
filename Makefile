@@ -1,6 +1,6 @@
 SHELL := /bin/bash
 
-.PHONY: help test test-all test-release test-static test-unit test-agent test-proxy test-security test-property-soak test-mutation test-templates test-cli-e2e test-cli-e2e-live test-runtime test-runtime-core test-runtime-extended test-runtime-smoke test-runtime-live test-runtime-live-topology test-runtime-live-managed-launch test-runtime-live-egress test-runtime-live-connect-guard test-runtime-live-request-shape test-runtime-live-audit test-runtime-live-allowlist test-runtime-live-policy-mutation test-runtime-live-mcp-enable test-runtime-live-helper-reclaim test-runtime-live-host-service test-live-session-admission-docker-desktop test-live-session-admission-negative-docker-desktop test-live-session-admission-attached-docker-desktop test-live-session-renewal-docker-desktop test-live-session-independence-docker-desktop test-live-session-admission-crash-docker-desktop test-live-session-admission-drift-docker-desktop test-live-session-entry-gate-docker-desktop reclaim-runtime-sandbox reclaim-runtime-sandbox-apply test-watch test-vm-crates test-runtime-vm bench-vm vm-parts vm-parts-reproducible vm-parts-clean test-git test-git-build git-bins-add git-bins-pin
+.PHONY: help test test-all test-release test-static test-unit test-agent test-proxy test-security test-property-soak test-mutation test-templates test-cli-e2e test-cli-e2e-live test-runtime test-runtime-core test-runtime-extended test-runtime-smoke test-runtime-live test-runtime-live-topology test-runtime-live-managed-launch test-runtime-live-egress test-runtime-live-connect-guard test-runtime-live-request-shape test-runtime-live-audit test-runtime-live-allowlist test-runtime-live-policy-mutation test-runtime-live-mcp-enable test-runtime-live-helper-reclaim test-runtime-live-host-service test-live-session-admission-docker-desktop test-live-session-admission-negative-docker-desktop test-live-session-admission-attached-docker-desktop test-live-session-renewal-docker-desktop test-live-session-independence-docker-desktop test-live-session-admission-crash-docker-desktop test-live-session-admission-drift-docker-desktop test-live-session-entry-gate-docker-desktop reclaim-runtime-sandbox reclaim-runtime-sandbox-apply test-watch test-vm-crates test-runtime-vm bench-vm vm-parts vm-parts-reproducible vm-parts-clean vm-parts-darwin-arm64 vm-parts-darwin-arm64-reproducible test-vm-arm64-guest test-git test-git-build git-bins-add git-bins-pin
 
 help:
 	@printf '%s\n' \
@@ -40,7 +40,10 @@ help:
 		'  make test-vm-crates       VM runtime Rust crates: cargo fmt --check, clippy -D warnings, cargo test --locked (runs rfconfine for real)' \
 		'  make vm-parts             Build the VM parts the release ships (pinned, Docker) into dist/vm-parts and compile their manifest in' \
 		'  make vm-parts-reproducible  vm-parts twice (second --no-cache); fails unless every part is byte-identical' \
-		'  make vm-parts-clean       Put back the committed (empty) parts manifest and remove dist/vm-parts' \
+		'  make vm-parts-clean       Put back the committed (empty) parts manifest and remove dist/vm-parts and dist/vm-parts-darwin-arm64' \
+		'  make vm-parts-darwin-arm64  Build the darwin-arm64 guest parts (macOS phase M) into dist/vm-parts-darwin-arm64; no manifest module' \
+		'  make vm-parts-darwin-arm64-reproducible  vm-parts-darwin-arm64 twice (second --no-cache); fails unless byte-identical' \
+		'  make test-vm-arm64-guest  Boot the darwin-arm64 guest parts under qemu-system-aarch64 (TCG; guest-image evidence only, never macOS evidence)' \
 		'  make test-runtime-vm      VM live suite (tests/runtime/vm): runs vm-parts, then boots real agent VMs; needs KVM (no TCG yet)' \
 		'  make bench-vm             VM measurements (tests/runtime/vm/bench): the numbers behind the VM runtime limits (by hand; needs KVM and Docker; BENCH_FILE=<file>, BENCH_IDLE_EXIT=1)' \
 		'  make test-git             Git-dependent tests on every pinned Git (GIT=<version> one lane, GIT_TEST=<file> one file)' \
@@ -362,7 +365,28 @@ vm-parts-reproducible:
 
 vm-parts-clean:
 	pnpm exec tsx scripts/vm-parts-manifest.ts module-empty
-	rm -rf dist/vm-parts
+	rm -rf dist/vm-parts dist/vm-parts-darwin-arm64
+
+# The darwin-arm64 guest parts (VM runtime plan phase M, M0; spec §18, D22): the
+# Ubuntu arm64 kernel as the uncompressed Image Virtualization.framework
+# boots, and the agent and converter initramfs with aarch64 busybox and
+# vsockbridge, from `vm.darwinArm64` in the lock, on the same pinned amd64
+# builder (no emulation). Never writes the compiled-in manifest module: that
+# belongs to the binary of the running target. The Mac-built helpers (rf-vz,
+# rflock) are not made here; scripts/mac-spike.sh builds them on the Mac.
+vm-parts-darwin-arm64:
+	pnpm exec tsx scripts/build-vm-parts.ts --target darwin-arm64
+
+vm-parts-darwin-arm64-reproducible:
+	pnpm exec tsx scripts/build-vm-parts.ts --target darwin-arm64 --reproducible
+
+# Boots those parts under qemu-system-aarch64 (the official Ubuntu
+# qemu-system-arm package) with TCG and devices close to the framework's:
+# kernel lock line, the mux over the two named ports, exec in an aarch64
+# guest. Evidence for the guest image only: not macOS, framework, App Sandbox
+# or speed evidence. Opt-in; never part of a gate.
+test-vm-arm64-guest: vm-parts-darwin-arm64
+	pnpm exec tsx scripts/arm64-guest-boot.ts
 
 # The VM live suite (VM runtime spec VM-T-4; plan WP1.6): boots real agent
 # VMs from the parts `make vm-parts` builds (and compiles in), with the

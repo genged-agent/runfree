@@ -7,11 +7,25 @@ import { afterEach, describe, expect, test } from "vitest";
 
 import { parseVmPartsManifest } from "../packages/cli/src/vm/assets.ts";
 import { PROXY_VM_PATHS } from "../packages/runtime-contracts/src/vm-control.ts";
-import { builderCreateArgv, dockerBuildArgv, type Fetcher, fetchCheckedDeb, preflightVmParts, proxyBinaryBuildArgv, VM_FETCH_STAGES } from "./build-vm-parts.ts";
+import {
+  builderCreateArgv,
+  darwinArm64DockerBuildArgv,
+  dockerBuildArgv,
+  type Fetcher,
+  fetchCheckedDeb,
+  fetchCheckedRustStd,
+  preflightDarwinArm64Parts,
+  preflightVmParts,
+  proxyBinaryBuildArgv,
+  VM_FETCH_STAGES,
+} from "./build-vm-parts.ts";
 import {
   assertOfflineDockerfile,
+  checkDarwinArm64KernelConfig,
   checkKernelConfig,
   checkVmPartsFolder,
+  DARWIN_ARM64_KERNEL_OPTIONS,
+  parseDarwinArm64Inputs,
   dockerfileStages,
   kernelConfigMember,
   proxyBinaryDockerfile,
@@ -251,7 +265,7 @@ describe("parts Dockerfile (review S6)", () => {
   })();
 
   test("only the vendor stage runs with network; every other RUN has --network=none", () => {
-    expect(stages.map((s) => s.name)).toEqual(["vendor", "rust", "assemble", "parts"]);
+    expect(stages.map((s) => s.name)).toEqual(["vendor", "rust", "assemble", "parts", "rust-arm64", "assemble-darwin-arm64", "parts-darwin-arm64"]);
     const vendor = stages.find((s) => s.name === "vendor");
     expect(vendor?.runs).toEqual(["RUN cargo vendor --locked --versioned-dirs /vendor > /cargo-vendor.toml"]);
     const later = stages.filter((s) => s.name !== "vendor").flatMap((s) => s.runs);
@@ -449,5 +463,122 @@ describe("proxy VM image contents and boot path (VM-PX-1, VM-PX-3, VM-PX-11)", (
     expect(branch).toMatch(/mount -t tmpfs -o mode=0755,nosuid,nodev run \/newroot\/run/);
     expect(branch).toMatch(/exec \$B switch_root \/newroot \/app\/proxy\/runfree-proxy vm-entry$/m);
     expect(branch).not.toMatch(/ext4|rw /);
+  });
+});
+
+describe("darwin-arm64 guest parts (plan phase M, M0; spec §18, D22)", () => {
+  test("the committed lock parses: arm64 debs from the Ubuntu ports pool, rust-std of the pinned Rust release", () => {
+    const inputs = parseDarwinArm64Inputs(lock());
+    expect(inputs.kernelRelease).toMatch(/^\d+\.\d+\.\d+-\d+-generic$/);
+    for (const deb of Object.values(inputs.debs)) {
+      expect(deb.url.startsWith("https://ports.ubuntu.com/ubuntu-ports/pool/")).toBe(true);
+      expect(deb.filename).toMatch(/_arm64\.deb$/);
+    }
+    expect(inputs.rustStd.url).toContain(`rust-std-${/^rust:(\d+\.\d+\.\d+)/.exec(lock().vm.images.rust.ref)?.[1]}-aarch64-unknown-linux-musl.tar.gz`);
+    // The linux-x64 inputs do not see the section, and are unchanged by it.
+    const { darwinArm64: _d, ...vmOnly } = lock().vm;
+    expect(parseVmPartInputs({ ...lock(), vm: vmOnly })).toEqual(parseVmPartInputs(lock()));
+  });
+
+  const refusals: Array<[string, (l: ReturnType<typeof lock>) => void, RegExp]> = [
+    ["no darwinArm64 section", (l) => delete l.vm.darwinArm64, /missing vm.darwinArm64/],
+    ["the amd64 archive for arm64 debs", (l) => (l.vm.darwinArm64.ubuntuArchive.url = "https://archive.ubuntu.com/ubuntu"), /must be https:\/\/ports.ubuntu.com\/ubuntu-ports/],
+    ["an http ports archive", (l) => (l.vm.darwinArm64.ubuntuArchive.url = "http://ports.ubuntu.com/ubuntu-ports"), /must be https:\/\/ports/],
+    ["an amd64 deb in an arm64 role", (l) => (l.vm.darwinArm64.debs.busybox.filename = l.vm.darwinArm64.debs.busybox.filename.replace("_arm64", "_amd64")), /arm64 pool file of busybox-static/],
+    ["another busybox package", (l) => (l.vm.darwinArm64.debs.busybox.package = "busybox"), /must be busybox-static/],
+    ["kernel modules of another version", (l) => (l.vm.darwinArm64.debs.kernelModules.version = "6.8.0-151.152"), /arm64 pool file|must equal/],
+    ["an extra role", (l) => (l.vm.darwinArm64.debs.libc6 = l.vm.debs.libc6), /unexpected vm.darwinArm64.debs.libc6/],
+    ["a rust-std of another Rust release", (l) => (l.vm.darwinArm64.rustStd.url = l.vm.darwinArm64.rustStd.url.replace(/rust-std-[\d.]+-/, "rust-std-1.99.0-")), /Rust 1.99.0, but vm.images.rust is Rust/],
+    ["a rust-std of another target", (l) => (l.vm.darwinArm64.rustStd.url = l.vm.darwinArm64.rustStd.url.replace("aarch64-unknown-linux-musl", "aarch64-unknown-linux-gnu")), /not aarch64-unknown-linux-musl/],
+    ["a rust-std from another host", (l) => (l.vm.darwinArm64.rustStd.url = l.vm.darwinArm64.rustStd.url.replace("static.rust-lang.org", "evil.example")), /static.rust-lang.org rust-std/],
+    ["a rust-std without a hash", (l) => delete l.vm.darwinArm64.rustStd.sha256, /missing vm.darwinArm64.rustStd.sha256/],
+  ];
+  test.each(refusals)("%s is refused", (_label, change, message) => {
+    const l = lock();
+    change(l);
+    expect(() => parseDarwinArm64Inputs(l)).toThrow(message);
+  });
+
+  test("the Docker build: the pinned builder and images, the arm64 kernel release, the parts-darwin-arm64 target", () => {
+    const inputs = parseDarwinArm64Inputs(lock());
+    expect(darwinArm64DockerBuildArgv(inputs, "/ctx", "/out", false)).toEqual([
+      "buildx", "build", "--builder", builderCreateArgv(inputs.base)[3], "--platform", "linux/amd64",
+      "--build-arg", `RUNFREE_VM_RUST_IMAGE=${lock().vm.images.rust.ref}`,
+      "--build-arg", `RUNFREE_VM_UBUNTU_IMAGE=${lock().vm.images.ubuntu.ref}`,
+      "--build-arg", `RUNFREE_VM_KERNEL_RELEASE=${inputs.kernelRelease}`,
+      "--target", "parts-darwin-arm64", "--output", "type=local,dest=/out", "/ctx",
+    ]);
+  });
+
+  const all = DARWIN_ARM64_KERNEL_OPTIONS.map((o) => `${o}=y`).join("\n");
+  test.each([
+    ["no virtio console (the framework's ports and hvc0)", all.replace("CONFIG_VIRTIO_CONSOLE=y", "CONFIG_VIRTIO_CONSOLE=m"), /lacks CONFIG_VIRTIO_CONSOLE=y/],
+    ["no virtio PCI (every framework device)", all.replace("CONFIG_VIRTIO_PCI=y\n", ""), /lacks CONFIG_VIRTIO_PCI=y/],
+    ["no lockdown LSM (the lock step)", all.replace("CONFIG_SECURITY_LOCKDOWN_LSM=y", "# CONFIG_SECURITY_LOCKDOWN_LSM is not set"), /lacks CONFIG_SECURITY_LOCKDOWN_LSM=y/],
+  ])("an arm64 kernel config with %s is refused", (_label, config, message) => {
+    expect(() => checkDarwinArm64KernelConfig(config, "k")).toThrow(message);
+  });
+
+  test("preflight: a bad arm64 kernel config or a networked arm64 compile refuses before any build; reclaim: the good one passes", () => {
+    const inputs = parseDarwinArm64Inputs(lock());
+    const deb = (config: string) => fakeDeb({ [kernelConfigMember(inputs.kernelRelease)]: config });
+    expect(() => preflightDarwinArm64Parts(inputs, { vmDockerfile, kernelModulesDeb: deb("CONFIG_VIRTIO_PCI=y\n") })).toThrow(/arm64.*lacks .*Nothing was built/);
+    const online = vmDockerfile.replace(/RUN --network=none set -eu \\\n && T=aarch64-unknown-linux-musl/, "RUN set -eu \\\n && T=aarch64-unknown-linux-musl");
+    expect(online).not.toBe(vmDockerfile);
+    expect(() => preflightDarwinArm64Parts(inputs, { vmDockerfile: online, kernelModulesDeb: deb(all) })).toThrow(/stage rust-arm64 runs with network/);
+    expect(() => preflightDarwinArm64Parts(inputs, { vmDockerfile, kernelModulesDeb: deb(all) })).not.toThrow();
+  });
+
+  test("the rust-std tarball is hashed against the lock before it is written", async () => {
+    const std = { ...parseDarwinArm64Inputs(lock()).rustStd, sha256: sha("good std") };
+    const cache = tmp();
+    const serve = (body: string): Fetcher => async () => ({ ok: true, status: 200, arrayBuffer: async () => new TextEncoder().encode(body).buffer as ArrayBuffer });
+    await expect(fetchCheckedRustStd(std, cache, serve("evil std"))).rejects.toThrow(/sha256 mismatch for rust-std .* aarch64-unknown-linux-musl.*nothing was written/);
+    expect(fs.readdirSync(cache)).toEqual([]);
+    expect(fs.readFileSync(await fetchCheckedRustStd(std, cache, serve("good std")), "utf8")).toBe("good std");
+  });
+
+  const stageLines = (name: string): string[] => {
+    const stages = dockerfileStages(vmDockerfile);
+    const stage = stages.find((st) => st.name === name);
+    if (stage === undefined) throw new Error(`no stage ${name}`);
+    return stage.runs;
+  };
+
+  test("the arm64 initramfs trees are the linux-x64 recipes byte for byte: same files, same reproducible cpio rules", () => {
+    const linux = stageLines("assemble");
+    const darwin = stageLines("assemble-darwin-arm64");
+    for (const out of ["/parts/agent-initrd.cpio.gz", "/parts/converter-initrd.cpio.gz"]) {
+      const a = linux.find((r) => r.includes(`> ${out}`));
+      const b = darwin.find((r) => r.includes(`> ${out}`));
+      expect(a).toBeDefined();
+      expect(b).toBe(a);
+    }
+  });
+
+  test("the kernel is Ubuntu's arm64 vmlinuz gunzipped and checked for the arm64 Image magic; no rfconfine, virtiofsd or proxy image", () => {
+    const run = stageLines("assemble-darwin-arm64").find((r) => r.includes('"$P/Image"')) as string;
+    expect(run).toMatch(/gzip -dc "\/x\/kernelImage\/boot\/vmlinuz-\$\{RUNFREE_VM_KERNEL_RELEASE\}" > "\$P\/Image"/);
+    expect(run).toContain('test "$(dd if="$P/Image" bs=1 skip=56 count=4 2>/dev/null)" = "ARMd"');
+    const darwin = stageLines("assemble-darwin-arm64").join("\n");
+    expect(darwin).not.toMatch(/rfconfine|virtiofsd|proxy\.squashfs/);
+    expect(stageLines("rust-arm64").join("\n")).toMatch(/cargo build --release --locked --offline --target "\$\{T\}" -p vsockbridge/);
+  });
+
+  test("the linux-x64 parts stage reads no darwin-arm64 stage", () => {
+    expect(vmDockerfile).toMatch(/FROM scratch AS parts\nCOPY --from=assemble \/parts\/ \/\n/);
+    const assemble = vmDockerfile.slice(vmDockerfile.indexOf("AS assemble\n"), vmDockerfile.indexOf("FROM scratch AS parts\n"));
+    expect(assemble).not.toMatch(/arm64|aarch64/);
+  });
+
+  test("a darwin-arm64 parts folder records under its own target", () => {
+    const dir = tmp();
+    for (const [n, c] of Object.entries({ Image: "k", "agent-initrd.cpio.gz": "a", "converter-initrd.cpio.gz": "c" })) fs.writeFileSync(path.join(dir, n), c);
+    const m = recordVmPartsFolder(dir, "0.7.0", "darwin-arm64");
+    expect(m.target).toBe("darwin-arm64");
+    fs.writeFileSync(path.join(dir, "SHA256SUMS"), renderSha256Sums(m));
+    expect(checkVmPartsFolder(dir, "0.7.0", "darwin-arm64").parts).toEqual(m.parts);
+    // The same folder is not a linux-x64 parts folder.
+    expect(() => checkVmPartsFolder(dir, "0.7.0")).toThrow(/missing required part rfconfine/);
   });
 });

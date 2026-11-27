@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
 
-import { type ForceStopDeps, forceStopProjectd, holdsProjectdLock, parseProcLocks, projectdLockArgv, verifyProjectdHolder } from "./lock.ts";
+import { type ForceStopDeps, forceStopProjectd, holdsProjectdLock, parseProcLocks, projectdLockArgv, projectdLockHelperPart, verifyProjectdHolder } from "./lock.ts";
 import type { PidRecord } from "./state.ts";
 
 const LOCK = "/s/vm/projectd.lock";
@@ -53,6 +53,12 @@ describe("parseProcLocks", () => {
     expect(holdsProjectdLock(LOCK, 4243, deps)).toBe(false);
     expect(holdsProjectdLock("/other", 4242, deps)).toBe(false);
   });
+
+  test("off Linux nothing is a verified holder (macOS has no /proc/locks; fail closed until phase M, M1)", () => {
+    const { deps } = fakeProc({ procs: new Map(), locks: HELD });
+    expect(holdsProjectdLock(LOCK, 4242, { ...deps, platform: "darwin" })).toBe(false);
+    expect(holdsProjectdLock(LOCK, 4242, { ...deps, platform: "linux" })).toBe(true);
+  });
 });
 
 describe("stop --force kills only the verified holder (S9)", () => {
@@ -81,6 +87,14 @@ describe("stop --force kills only the verified holder (S9)", () => {
     const dead = fakeProc({ procs: new Map(), locks: HELD, record: { pid: 4242, startTime: "1000" } });
     expect(await forceStopProjectd(files, dead.deps)).toMatchObject({ killed: false, reason: expect.stringMatching(/not running/) });
     expect([...none.killed, ...dead.killed]).toEqual([]);
+  });
+});
+
+describe("projectdLockHelperPart (plan phase M seam: lock.ts hides flock)", () => {
+  test("rfconfine on Linux, the rflock part on macOS, a refusal elsewhere", () => {
+    expect(projectdLockHelperPart("linux")).toBe("rfconfine");
+    expect(projectdLockHelperPart("darwin")).toBe("rflock");
+    expect(() => projectdLockHelperPart("win32")).toThrow(/no lock helper for win32/);
   });
 });
 

@@ -20,6 +20,7 @@ import {
   VM_PARTS_SUMS,
   VM_PARTS_TARGET,
   type VmPartsManifest,
+  type VmPartsTarget,
 } from "../packages/cli/src/vm/assets.ts";
 
 export const VM_DEB_ROLES = [
@@ -124,14 +125,16 @@ export function debFileVersion(version: string): string {
   return version.replace(/^[0-9]+:/, "");
 }
 
-export function debPoolFilename(pkg: string, version: string): RegExp {
+export function debPoolFilename(pkg: string, version: string, arch: "amd64" | "arm64" = "amd64"): RegExp {
   const literal = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`^pool/(?:main|universe)/[a-z0-9]+/[a-z0-9][a-z0-9.+-]*/${literal(pkg)}_${literal(debFileVersion(version))}_amd64\\.deb$`);
+  return new RegExp(`^pool/(?:main|universe)/[a-z0-9]+/[a-z0-9][a-z0-9.+-]*/${literal(pkg)}_${literal(debFileVersion(version))}_${arch}\\.deb$`);
 }
 
 export function parseVmPartInputs(lock: unknown): VmPartInputs {
   if (typeof lock !== "object" || lock === null) fail("lock is not an object");
-  const vm = record((lock as Record<string, unknown>).vm, "vm", ["images", "ubuntuArchive", "debs"]);
+  const vmRaw = (lock as Record<string, unknown>).vm;
+  // `darwinArm64` is read by parseDarwinArm64Inputs; the linux-x64 build ignores it.
+  const vm = record(vmRaw === null || typeof vmRaw !== "object" ? vmRaw : withoutKey(vmRaw as Record<string, unknown>, DARWIN_ARM64_KEY), "vm", ["images", "ubuntuArchive", "debs"]);
   const images = record(vm.images, "vm.images", ["buildkit", "rust", "ubuntu"]);
   const buildkitImage = string(record(images.buildkit, "vm.images.buildkit", ["ref"]).ref, "vm.images.buildkit.ref", BUILDKIT_IMAGE, "an official moby/buildkit:v<x.y.z>@sha256:<digest> ref");
   const rustImage = string(record(images.rust, "vm.images.rust", ["ref"]).ref, "vm.images.rust.ref", RUST_IMAGE, "an official rust:<x.y.z>-alpine<a.b>@sha256:<digest> ref");
@@ -166,6 +169,132 @@ export function parseVmPartInputs(lock: unknown): VmPartInputs {
   return { buildkitImage, bunImage: bunRef, rustImage, ubuntuImage, kernelRelease: `${abi}-generic`, debs };
 }
 
+// ---------------------------------------------------------------------------
+// darwin-arm64 guest parts (plan phase M, M0; spec §18, D22).
+//
+// Built on the same amd64 builder as linux-x64: the guest kernel and busybox
+// are Ubuntu 24.04 arm64 debs from the Ubuntu ports archive (signed by the
+// same Ubuntu archive key), and `vsockbridge` is cross-compiled for
+// aarch64-unknown-linux-musl with the pinned Rust image plus that exact
+// toolchain's `rust-std` for the target, pinned by SHA-256 from the Rust
+// channel manifest. The build tools (cpio, zstd) stay the amd64 debs of the
+// linux-x64 inputs: they run on the builder, never in a guest.
+
+export const DARWIN_ARM64_KEY = "darwinArm64";
+export const VM_UBUNTU_PORTS_ARCHIVE = "https://ports.ubuntu.com/ubuntu-ports";
+export const DARWIN_ARM64_RUST_TARGET = "aarch64-unknown-linux-musl";
+export const DARWIN_ARM64_DEB_ROLES = ["kernelImage", "kernelModules", "busybox"] as const;
+export type DarwinArm64DebRole = (typeof DARWIN_ARM64_DEB_ROLES)[number];
+/** Build tools from the linux-x64 inputs the darwin-arm64 build runs on its amd64 builder. */
+export const DARWIN_ARM64_TOOL_ROLES = ["cpio", "zstd"] as const satisfies readonly VmDebRole[];
+/** The packages whose bytes ship in a darwin-arm64 part (D35 source assets from the cutover release on). */
+export const DARWIN_ARM64_SHIPPED_PACKAGE_ROLES = ["kernelImage", "busybox"] as const satisfies readonly DarwinArm64DebRole[];
+
+export type RustStd = Readonly<{ target: string; version: string; url: string; sha256: string }>;
+export type DarwinArm64Inputs = Readonly<{
+  /** The linux-x64 inputs this build shares: images, the builder and the amd64 build-tool debs. */
+  base: VmPartInputs;
+  kernelRelease: string;
+  debs: Readonly<Record<DarwinArm64DebRole, VmDeb>>;
+  rustStd: RustStd;
+}>;
+
+function withoutKey(object: Record<string, unknown>, key: string): Record<string, unknown> {
+  const { [key]: _dropped, ...rest } = object;
+  return rest;
+}
+
+/** `1.100.0` from `rust:1.100.0-alpine3.24@sha256:…`. */
+export function rustImageVersion(rustImage: string): string {
+  const version = /^rust:(\d+\.\d+\.\d+)-alpine/.exec(rustImage)?.[1];
+  if (version === undefined) fail("vm.images.rust.ref has no x.y.z Rust version");
+  return version;
+}
+
+/** The `rust-std` tarball of one exact Rust release for `target`, as the channel manifest names it. */
+export function rustStdUrl(version: string, date: string, target: string): string {
+  return `https://static.rust-lang.org/dist/${date}/rust-std-${version}-${target}.tar.gz`;
+}
+const RUST_STD_URL = /^https:\/\/static\.rust-lang\.org\/dist\/(\d{4}-\d{2}-\d{2})\/rust-std-(\d+\.\d+\.\d+)-([a-z0-9_-]+)\.tar\.gz$/;
+
+export function parseDarwinArm64Inputs(lock: unknown): DarwinArm64Inputs {
+  const base = parseVmPartInputs(lock);
+  const vm = (lock as Record<string, Record<string, unknown>>).vm as Record<string, unknown>;
+  const d = record(vm[DARWIN_ARM64_KEY], `vm.${DARWIN_ARM64_KEY}`, ["ubuntuArchive", "rustStd", "debs"]);
+  const label = `vm.${DARWIN_ARM64_KEY}`;
+  const archive = record(d.ubuntuArchive, `${label}.ubuntuArchive`, ["url", "suites", "components"]);
+  if (archive.url !== VM_UBUNTU_PORTS_ARCHIVE) fail(`${label}.ubuntuArchive.url must be ${VM_UBUNTU_PORTS_ARCHIVE}`);
+  exactList(archive.suites, `${label}.ubuntuArchive.suites`, VM_UBUNTU_SUITES);
+  exactList(archive.components, `${label}.ubuntuArchive.components`, VM_UBUNTU_COMPONENTS);
+  const std = record(d.rustStd, `${label}.rustStd`, ["target", "url", "sha256"]);
+  if (std.target !== DARWIN_ARM64_RUST_TARGET) fail(`${label}.rustStd.target must be ${DARWIN_ARM64_RUST_TARGET}`);
+  const url = string(std.url, `${label}.rustStd.url`, RUST_STD_URL, "a static.rust-lang.org rust-std .tar.gz url");
+  const [, , stdVersion, stdTarget] = RUST_STD_URL.exec(url) as unknown as [string, string, string, string];
+  const toolchain = rustImageVersion(base.rustImage);
+  // The std must be the exact release of the pinned compiler, or rustc refuses it (or worse, mixes).
+  if (stdVersion !== toolchain) fail(`${label}.rustStd.url is Rust ${stdVersion}, but vm.images.rust is Rust ${toolchain}; refresh both together`);
+  if (stdTarget !== DARWIN_ARM64_RUST_TARGET) fail(`${label}.rustStd.url is for ${stdTarget}, not ${DARWIN_ARM64_RUST_TARGET}`);
+  const rustStd: RustStd = {
+    target: DARWIN_ARM64_RUST_TARGET,
+    version: stdVersion,
+    url,
+    sha256: string(std.sha256, `${label}.rustStd.sha256`, SHA256, "a 64-character lowercase sha256"),
+  };
+  const debsRaw = record(d.debs, `${label}.debs`, DARWIN_ARM64_DEB_ROLES);
+  const debs = {} as Record<DarwinArm64DebRole, VmDeb>;
+  for (const role of DARWIN_ARM64_DEB_ROLES) {
+    const l = `${label}.debs.${role}`;
+    const e = record(debsRaw[role], l, ["package", "version", "filename", "sha256"]);
+    const pkg = string(e.package, `${l}.package`, /^[a-z0-9][a-z0-9.+-]*$/, "a package name");
+    const version = string(e.version, `${l}.version`, DEB_VERSION, "an exact package version");
+    if (role === "busybox" && pkg !== "busybox-static") fail(`${l}.package must be busybox-static`);
+    if (role === "kernelImage" && !KERNEL_IMAGE.test(pkg)) fail(`${l}.package must be linux-image-<abi>-generic`);
+    if (role === "kernelModules" && !KERNEL_MODULES.test(pkg)) fail(`${l}.package must be linux-modules-<abi>-generic`);
+    const filename = string(e.filename, `${l}.filename`, debPoolFilename(pkg, version, "arm64"), `the arm64 pool file of ${pkg} ${version}`);
+    const sha256 = string(e.sha256, `${l}.sha256`, SHA256, "a 64-character lowercase sha256");
+    debs[role] = { package: pkg, version, filename, sha256, url: `${VM_UBUNTU_PORTS_ARCHIVE}/${filename}` };
+  }
+  const abi = KERNEL_IMAGE.exec(debs.kernelImage.package)?.[1] as string;
+  if (KERNEL_MODULES.exec(debs.kernelModules.package)?.[1] !== abi) fail(`${label}.debs.kernelModules must be the same kernel ABI as ${label}.debs.kernelImage`);
+  if (debs.kernelModules.version !== debs.kernelImage.version) fail(`${label}.debs.kernelModules.version must equal ${label}.debs.kernelImage.version`);
+  if (!debs.kernelImage.version.startsWith(`${abi}.`)) fail(`${label}.debs.kernelImage.version must be ${abi}.<upload>`);
+  return { base, kernelRelease: `${abi}-generic`, debs, rustStd };
+}
+
+/**
+ * Kernel options the darwin-arm64 guest needs built in (`=y`): the
+ * framework's devices are virtio PCI (console ports, block, balloon), the
+ * console is `hvc0`, virtiofs needs FUSE (its virtiofs module ships in the
+ * initramfs, as on linux-x64), and the lock needs the lockdown LSM. A
+ * module is refused: the guest disables module loading before anything
+ * else runs (VM-AG-4). The squashfs options (D32) are checked too, so a
+ * later arm64 proxy image boots on the same kernel.
+ */
+export const DARWIN_ARM64_KERNEL_OPTIONS = [
+  "CONFIG_VIRTIO_PCI",
+  "CONFIG_VIRTIO_CONSOLE",
+  "CONFIG_HVC_DRIVER",
+  "CONFIG_VIRTIO_BLK",
+  "CONFIG_FUSE_FS",
+  "CONFIG_EXT4_FS",
+  "CONFIG_DEVTMPFS",
+  "CONFIG_BLK_DEV_INITRD",
+  "CONFIG_RD_GZIP",
+  "CONFIG_SECURITY_LOCKDOWN_LSM",
+  "CONFIG_MAGIC_SYSRQ",
+  "CONFIG_SQUASHFS",
+  "CONFIG_SQUASHFS_ZSTD",
+] as const;
+
+/** The same rule as `checkKernelConfig`, for the darwin-arm64 list. */
+export function checkDarwinArm64KernelConfig(config: string, label: string): void {
+  const set = new Set(config.split("\n").map((line) => line.trim()));
+  const missing = DARWIN_ARM64_KERNEL_OPTIONS.filter((option) => !set.has(`${option}=y`));
+  if (missing.length > 0) {
+    throw new Error(`${label}: the pinned arm64 kernel lacks ${missing.map((o) => `${o}=y`).join(", ")}; the darwin-arm64 guest cannot boot on Virtualization.framework devices. Nothing was built; pin a kernel that has them built in`);
+  }
+}
+
 export function sha256File(file: string): string {
   return createHash("sha256").update(fs.readFileSync(file)).digest("hex");
 }
@@ -175,7 +304,7 @@ export function sha256File(file: string): string {
  * special files and names outside the part-name rule; `SHA256SUMS` is the
  * listing, not a part.
  */
-export function recordVmPartsFolder(dir: string, version: string): VmPartsManifest {
+export function recordVmPartsFolder(dir: string, version: string, target: VmPartsTarget = VM_PARTS_TARGET): VmPartsManifest {
   const parts: Record<string, string> = {};
   const visit = (rel: string): void => {
     const abs = rel === "" ? dir : path.join(dir, rel);
@@ -193,7 +322,7 @@ export function recordVmPartsFolder(dir: string, version: string): VmPartsManife
     }
   };
   visit("");
-  return parseVmPartsManifest({ version, target: VM_PARTS_TARGET, parts }, `VM parts folder ${dir}`);
+  return parseVmPartsManifest({ version, target, parts }, `VM parts folder ${dir}`);
 }
 
 /** `sha256sum` format, sorted by name. */
@@ -201,7 +330,7 @@ export function renderSha256Sums(manifest: VmPartsManifest): string {
   return Object.entries(manifest.parts).map(([name, sha]) => `${sha}  ${name}\n`).join("");
 }
 
-export function parseSha256Sums(text: string, version: string, label: string): VmPartsManifest {
+export function parseSha256Sums(text: string, version: string, label: string, target: VmPartsTarget = VM_PARTS_TARGET): VmPartsManifest {
   const parts: Record<string, string> = {};
   const lines = text.split("\n");
   if (lines.pop() !== "") throw new Error(`${label}: must end with a newline`);
@@ -212,7 +341,7 @@ export function parseSha256Sums(text: string, version: string, label: string): V
     if (parts[name] !== undefined) throw new Error(`${label}: ${name} is listed twice`);
     parts[name] = sha;
   }
-  return parseVmPartsManifest({ version, target: VM_PARTS_TARGET, parts }, label);
+  return parseVmPartsManifest({ version, target, parts }, label);
 }
 
 /**
@@ -220,12 +349,12 @@ export function parseSha256Sums(text: string, version: string, label: string): V
  * the same hashes. Returns the manifest. Release staging and
  * `make vm-parts` call it before the manifest is compiled in.
  */
-export function checkVmPartsFolder(dir: string, version: string): VmPartsManifest {
+export function checkVmPartsFolder(dir: string, version: string, target: VmPartsTarget = VM_PARTS_TARGET): VmPartsManifest {
   const sumsPath = path.join(dir, VM_PARTS_SUMS);
   const sumsStat = fs.lstatSync(sumsPath, { throwIfNoEntry: false });
   if (sumsStat === undefined || !sumsStat.isFile()) throw new Error(`VM parts folder ${dir} has no ${VM_PARTS_SUMS} file`);
-  const listed = parseSha256Sums(fs.readFileSync(sumsPath, "utf8"), version, sumsPath);
-  const actual = recordVmPartsFolder(dir, version);
+  const listed = parseSha256Sums(fs.readFileSync(sumsPath, "utf8"), version, sumsPath, target);
+  const actual = recordVmPartsFolder(dir, version, target);
   const drift: string[] = [];
   for (const [name, sha] of Object.entries(listed.parts)) {
     if (actual.parts[name] === undefined) drift.push(`missing ${name}`);

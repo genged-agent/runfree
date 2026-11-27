@@ -2,7 +2,7 @@ import childProcess from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
-import { checkCargoLock, refreshVmDebs } from "./vm-input-refresh.ts";
+import { checkCargoLock, refreshDarwinArm64Inputs, refreshVmDebs } from "./vm-input-refresh.ts";
 
 const repoRoot = path.resolve(new URL("..", import.meta.url).pathname);
 const lockPath = path.join(repoRoot, "packages", "agent-runtime", "runtime-inputs.lock.json");
@@ -28,6 +28,7 @@ type RuntimeInputLock = {
   vm: {
     images: Record<string, { ref: string }>;
     debs: Parameters<typeof refreshVmDebs>[0]["vm"]["debs"];
+    darwinArm64?: Parameters<typeof refreshDarwinArm64Inputs>[0]["vm"]["darwinArm64"];
   };
 };
 
@@ -238,6 +239,8 @@ async function main(): Promise<void> {
   const checksumChanges = await updateGitHubCliChecksums(lock);
   const npmLocks = verifyNpmLockfiles(lock);
   const vmDebs = await refreshVmDebs(lock, fetch);
+  // After the image refresh: the rust-std pin follows vm.images.rust's release.
+  const darwinArm64 = await refreshDarwinArm64Inputs(lock, fetch);
   const vmCratesLock = path.join(repoRoot, "packages", "vm-runtime", "crates", "Cargo.lock");
   const vmCrates = checkCargoLock(vmCratesLock);
   fs.writeFileSync(lockPath, `${JSON.stringify(lock, null, 2)}\n`);
@@ -248,11 +251,11 @@ async function main(): Promise<void> {
   console.log("apt sources checked against regular Ubuntu archives");
   console.log(`GitHub CLI checksums checked for v${lock.releaseArtifacts.githubCli.version}`);
   console.log(`npm lockfiles checked: ${npmLocks.join(", ")}`);
-  console.log(`VM debs checked against the Ubuntu noble archive indexes`);
+  console.log(`VM debs checked against the Ubuntu noble archive indexes (amd64; arm64 from the ports archive)`);
   for (const note of vmDebs.notes) console.log(`note: ${note}`);
   console.log(`VM crate lock checked: ${path.relative(repoRoot, vmCratesLock)} (${vmCrates} crates.io packages, all with checksums)`);
   console.log("release checklist: run `cargo audit` (RustSec) on that Cargo.lock before tagging; the lock refresh does not");
-  const changes = [...imageChanges, ...aptSourceChanges, ...checksumChanges, ...vmDebs.changed];
+  const changes = [...imageChanges, ...aptSourceChanges, ...checksumChanges, ...vmDebs.changed, ...darwinArm64.changed];
   if (changes.length > 0) {
     console.log(`changed: ${changes.join(", ")}`);
   } else {

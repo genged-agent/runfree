@@ -20,8 +20,16 @@
 // `/proc/locks` lists the inode as MAJOR:MINOR:INODE of the superblock
 // device; that device id differs from `stat`'s on btrfs subvolumes and some
 // overlay setups, so only the inode is matched. The pid plus start time check
-// keeps that safe. This module is Linux only; macOS gets its own lock helper
-// (plan phase M seam: "lock.ts hides flock").
+// keeps that safe.
+//
+// macOS (plan phase M seam: "lock.ts hides flock"): `rfconfine` is Linux
+// only, so the darwin lock helper is the `rflock` part (crates/rflock), with
+// the same argv and the same contract (exit 75 when busy, a holder that dies
+// with the daemon, a close-on-exec lock fd). macOS has no `/proc/locks`, so
+// `holdsProjectdLock` answers false there: the daemon refuses to start and
+// `stop --force` never signals anything until phase M, M1 adds a macOS
+// holder check. The darwin VM backend is not reachable before then anyway
+// (host-support.ts refuses darwin).
 
 import fs from "node:fs";
 
@@ -32,9 +40,19 @@ import { DEFAULT_PROC_READER, type PidRecord, type ProcReader, procStartTime, re
 /** rfconfine lock mode: the lock is held by another instance. */
 export const PROJECTD_LOCK_BUSY_EXIT = 75;
 
-/** `rfconfine lock LOCKFILE -- /ABS/CMD [ARG]...` */
+/**
+ * The VM part that takes the lock on each host: `rfconfine` on Linux,
+ * `rflock` on macOS. Both run `<helper> lock LOCKFILE -- CMD...`.
+ */
+export function projectdLockHelperPart(platform: NodeJS.Platform): "rfconfine" | "rflock" {
+  if (platform === "linux") return "rfconfine";
+  if (platform === "darwin") return "rflock";
+  throw new CliError(`refusing to start the project daemon: no lock helper for ${platform}`);
+}
+
+/** `<rfconfine|rflock> lock LOCKFILE -- /ABS/CMD [ARG]...`; `rfconfine` is the verified helper part for this host. */
 export function projectdLockArgv(o: Readonly<{ rfconfine: string; lockFile: string; command: readonly string[] }>): string[] {
-  for (const [label, p] of [["rfconfine", o.rfconfine], ["lock file", o.lockFile], ["daemon command", o.command[0] ?? ""]] as const) {
+  for (const [label, p] of [["lock helper", o.rfconfine], ["lock file", o.lockFile], ["daemon command", o.command[0] ?? ""]] as const) {
     if (!isNormalizedAbsolute(p)) throw new CliError(`refusing to start the project daemon: ${label} must be an absolute, normalized path: ${JSON.stringify(p)}`);
   }
   if (o.command.some((a) => a.includes("\0"))) throw new CliError("refusing to start the project daemon: NUL in an argument");
@@ -63,10 +81,11 @@ export function parseProcLocks(text: string): ProcLock[] {
   return locks;
 }
 
-export type LockDeps = ProcReader & Readonly<{ lockInode(lockFile: string): string | undefined }>;
+export type LockDeps = ProcReader & Readonly<{ lockInode(lockFile: string): string | undefined; platform?: NodeJS.Platform }>;
 
 export const DEFAULT_LOCK_DEPS: LockDeps = Object.freeze({
   ...DEFAULT_PROC_READER,
+  platform: process.platform,
   lockInode: (lockFile: string) => {
     try {
       const stat = fs.lstatSync(lockFile, { bigint: true });
@@ -77,8 +96,13 @@ export const DEFAULT_LOCK_DEPS: LockDeps = Object.freeze({
   },
 });
 
-/** True when `/proc/locks` shows `pid` holding a FLOCK on `lockFile`'s inode. */
+/**
+ * True when `/proc/locks` shows `pid` holding a FLOCK on `lockFile`'s inode.
+ * Linux only: false on any other host, so nothing is ever treated as the
+ * verified holder there (fail closed; see the header for macOS).
+ */
 export function holdsProjectdLock(lockFile: string, pid: number, deps: LockDeps = DEFAULT_LOCK_DEPS): boolean {
+  if ((deps.platform ?? "linux") !== "linux") return false;
   const inode = deps.lockInode(lockFile);
   if (inode === undefined) return false;
   let text: string;

@@ -34,7 +34,21 @@ import os from "node:os";
 import path from "node:path";
 import { gunzipSync } from "node:zlib";
 
-import { debFileVersion, parseVmPartInputs, VIRTIOFSD_UPSTREAM, VM_UBUNTU_ARCHIVE, VM_UBUNTU_COMPONENTS, VM_UBUNTU_SUITES, type VmDebRole } from "./vm-parts.ts";
+import {
+  DARWIN_ARM64_KEY,
+  DARWIN_ARM64_RUST_TARGET,
+  type DarwinArm64DebRole,
+  debFileVersion,
+  parseDarwinArm64Inputs,
+  parseVmPartInputs,
+  rustImageVersion,
+  VIRTIOFSD_UPSTREAM,
+  VM_UBUNTU_ARCHIVE,
+  VM_UBUNTU_COMPONENTS,
+  VM_UBUNTU_PORTS_ARCHIVE,
+  VM_UBUNTU_SUITES,
+  type VmDebRole,
+} from "./vm-parts.ts";
 
 export type Fetch = (url: string) => Promise<{ ok: boolean; status: number; arrayBuffer(): Promise<ArrayBuffer> }>;
 export type IndexEntry = Readonly<{ package: string; version: string; filename: string; sha256: string; depends: string }>;
@@ -97,8 +111,13 @@ export function parsePackagesIndex(text: string): IndexEntry[] {
   return entries;
 }
 
-export function packagesIndexUrls(): string[] {
-  return VM_UBUNTU_SUITES.flatMap((suite) => VM_UBUNTU_COMPONENTS.map((c) => `${VM_UBUNTU_ARCHIVE}/dists/${suite}/${c}/binary-amd64/Packages.gz`));
+/** One Ubuntu archive and architecture: amd64 from the main archive, arm64 from the ports archive. */
+export type ArchiveArch = Readonly<{ archive: string; arch: "amd64" | "arm64" }>;
+export const AMD64_ARCHIVE: ArchiveArch = { archive: VM_UBUNTU_ARCHIVE, arch: "amd64" };
+export const ARM64_PORTS_ARCHIVE: ArchiveArch = { archive: VM_UBUNTU_PORTS_ARCHIVE, arch: "arm64" };
+
+export function packagesIndexUrls(from: ArchiveArch = AMD64_ARCHIVE): string[] {
+  return VM_UBUNTU_SUITES.flatMap((suite) => VM_UBUNTU_COMPONENTS.map((c) => `${from.archive}/dists/${suite}/${c}/binary-${from.arch}/Packages.gz`));
 }
 
 /**
@@ -179,8 +198,8 @@ export function parseRelease(text: string): { suite: string; date: string; valid
   return { suite: field("Suite"), date: field("Date"), validUntil: field("Valid-Until"), files };
 }
 
-export function inReleaseUrl(suite: string): string {
-  return `${VM_UBUNTU_ARCHIVE}/dists/${suite}/InRelease`;
+export function inReleaseUrl(suite: string, archive: string = VM_UBUNTU_ARCHIVE): string {
+  return `${archive}/dists/${suite}/InRelease`;
 }
 
 async function fetchBytes(fetcher: Fetch, url: string, what: string): Promise<Buffer> {
@@ -189,10 +208,10 @@ async function fetchBytes(fetcher: Fetch, url: string, what: string): Promise<Bu
   return Buffer.from(await response.arrayBuffer());
 }
 
-async function loadIndex(fetcher: Fetch, verify: InReleaseVerifier, now: Date): Promise<Map<string, IndexEntry[]>> {
+async function loadIndex(fetcher: Fetch, verify: InReleaseVerifier, now: Date, from: ArchiveArch = AMD64_ARCHIVE): Promise<Map<string, IndexEntry[]>> {
   const byName = new Map<string, IndexEntry[]>();
   for (const suite of VM_UBUNTU_SUITES) {
-    const url = inReleaseUrl(suite);
+    const url = inReleaseUrl(suite, from.archive);
     const release = parseRelease(verify(await fetchBytes(fetcher, url, "InRelease"), url));
     // A validly signed Release of another suite (or an expired one) is a replay.
     if (release.suite !== suite) throw new Error(`${url}: signed Release is for suite "${release.suite}", not ${suite}; refusing`);
@@ -203,10 +222,10 @@ async function loadIndex(fetcher: Fetch, verify: InReleaseVerifier, now: Date): 
       throw new Error(`${url}: signed Release is dated ${release.date}, more than ${RELEASE_MAX_AGE_DAYS} days old (a replay, or a stale mirror); refusing`);
     }
     for (const component of VM_UBUNTU_COMPONENTS) {
-      const rel = `${component}/binary-amd64/Packages.gz`;
+      const rel = `${component}/binary-${from.arch}/Packages.gz`;
       const want = release.files.get(rel);
       if (want === undefined) throw new Error(`${url}: signed Release lists no SHA-256 for ${rel}; refusing`);
-      const packagesUrl = `${VM_UBUNTU_ARCHIVE}/dists/${suite}/${rel}`;
+      const packagesUrl = `${from.archive}/dists/${suite}/${rel}`;
       const bytes = await fetchBytes(fetcher, packagesUrl, "index");
       const got = createHash("sha256").update(bytes).digest("hex");
       if (bytes.length !== want.size || got !== want.sha256) {
@@ -286,6 +305,107 @@ export async function refreshVmDebs(
   parseVmPartInputs(candidate);
   lock.vm.debs = next;
   return { changed: changed.map((role) => `vm deb ${role} ${next[role].package} ${next[role].version}`), notes };
+}
+
+type LockRustStd = { target: string; url: string; sha256: string };
+type LockDarwinArm64 = {
+  ubuntuArchive: { url: string; suites: string[]; components: string[] };
+  rustStd: LockRustStd;
+  debs: Record<DarwinArm64DebRole, LockDeb>;
+};
+type LockWithDarwin = { vm: { images: Record<string, { ref: string }>; debs: Record<VmDebRole, LockDeb>; [DARWIN_ARM64_KEY]?: LockDarwinArm64 } };
+
+/** The Rust channel manifest of one exact release (TOML; only the lines this reads). */
+export function rustChannelUrl(version: string): string {
+  return `https://static.rust-lang.org/dist/channel-rust-${version}.toml`;
+}
+
+/**
+ * `url` and `hash` of `[pkg.rust-std.target.<target>]` in a channel manifest.
+ * The `.tar.gz` (not the `.tar.xz`): the builder's busybox `tar` reads gzip.
+ */
+export function rustStdFromChannel(toml: string, target: string): { url: string; sha256: string } {
+  const header = `[pkg.rust-std.target.${target}]`;
+  const start = toml.split("\n").indexOf(header);
+  if (start < 0) throw new Error(`Rust channel manifest has no ${header}`);
+  const body: string[] = [];
+  for (const line of toml.split("\n").slice(start + 1)) {
+    if (line.startsWith("[")) break;
+    body.push(line);
+  }
+  const field = (name: string) => new RegExp(`^${name} = "([^"]*)"$`, "m").exec(body.join("\n"))?.[1];
+  if (!/^available = true$/m.test(body.join("\n"))) throw new Error(`Rust channel manifest: ${header} is not available`);
+  const url = field("url");
+  const sha256 = field("hash");
+  if (url === undefined || sha256 === undefined || !/^[0-9a-f]{64}$/.test(sha256)) throw new Error(`Rust channel manifest: ${header} has no url and sha256 hash`);
+  return { url, sha256 };
+}
+
+/**
+ * Refreshes `lock.vm.darwinArm64` (plan phase M, S13): the arm64 kernel and
+ * busybox from the Ubuntu ports archive, with the same signature, freshness
+ * and no-downgrade rules as the amd64 debs (the ports archive is signed by
+ * the same Ubuntu archive key), and the `rust-std` of the pinned Rust image's
+ * exact release for aarch64-unknown-linux-musl. The Rust channel manifest is
+ * read over TLS from static.rust-lang.org and its published `.sha256` must
+ * match; the lock then pins the tarball's SHA-256, and the build checks it
+ * before the file is written (as `fetchCheckedDeb` does for debs).
+ */
+export async function refreshDarwinArm64Inputs(
+  lock: LockWithDarwin,
+  fetcher: Fetch,
+  verify: InReleaseVerifier = gpgvInReleaseVerifier(),
+  now: Date = new Date(),
+): Promise<{ changed: string[] }> {
+  const index = await loadIndex(fetcher, verify, now, ARM64_PORTS_ARCHIVE);
+  const meta = newest(index.get("linux-image-generic"));
+  if (meta === undefined) throw new Error("Ubuntu ports arm64 index has no linux-image-generic");
+  const abi = /linux-image-(\d+\.\d+\.\d+-\d+)-generic/.exec(meta.depends)?.[1];
+  if (abi === undefined) throw new Error(`arm64 linux-image-generic ${meta.version} does not name a kernel image`);
+  const pick = (role: DarwinArm64DebRole, pkg: string): LockDeb => {
+    const entry = newest(index.get(pkg));
+    if (entry === undefined) throw new Error(`Ubuntu ports arm64 index has no ${pkg} for vm.${DARWIN_ARM64_KEY}.debs.${role}`);
+    if (!entry.filename.endsWith(`_${debFileVersion(entry.version)}_arm64.deb`)) throw new Error(`Ubuntu ports index entry ${pkg} ${entry.version} has an unexpected file ${entry.filename}`);
+    return { package: pkg, version: entry.version, filename: entry.filename, sha256: entry.sha256 };
+  };
+  const debs: Record<DarwinArm64DebRole, LockDeb> = {
+    kernelImage: pick("kernelImage", `linux-image-${abi}-generic`),
+    kernelModules: pick("kernelModules", `linux-modules-${abi}-generic`),
+    busybox: pick("busybox", "busybox-static"),
+  };
+  if (debs.kernelImage.version !== debs.kernelModules.version) throw new Error(`arm64 kernel image ${debs.kernelImage.version} and modules ${debs.kernelModules.version} differ in the index`);
+  const was = lock.vm[DARWIN_ARM64_KEY];
+  for (const role of Object.keys(debs) as DarwinArm64DebRole[]) {
+    const old = was?.debs[role];
+    if (old !== undefined && compareDebVersions(debs[role].version, old.version) < 0) {
+      throw new Error(`vm.${DARWIN_ARM64_KEY}.debs.${role} would move back from ${old.version} to ${debs[role].version} (a replayed older index?); refusing`);
+    }
+  }
+  const rustRef = lock.vm.images.rust?.ref;
+  if (rustRef === undefined) throw new Error("runtime input lock vm: missing vm.images.rust.ref");
+  const version = rustImageVersion(rustRef);
+  const channelUrl = rustChannelUrl(version);
+  const channel = await fetchBytes(fetcher, channelUrl, "Rust channel manifest");
+  const published = (await fetchBytes(fetcher, `${channelUrl}.sha256`, "Rust channel manifest checksum")).toString("utf8").trim().split(/\s+/)[0];
+  const got = createHash("sha256").update(channel).digest("hex");
+  if (published !== got) throw new Error(`${channelUrl}: SHA-256 ${got} does not match its published .sha256 (${published}); refusing`);
+  const std = rustStdFromChannel(channel.toString("utf8"), DARWIN_ARM64_RUST_TARGET);
+  const next: LockDarwinArm64 = {
+    ubuntuArchive: { url: VM_UBUNTU_PORTS_ARCHIVE, suites: [...VM_UBUNTU_SUITES], components: [...VM_UBUNTU_COMPONENTS] },
+    rustStd: { target: DARWIN_ARM64_RUST_TARGET, url: std.url, sha256: std.sha256 },
+    debs,
+  };
+  const changed = [
+    ...(Object.keys(debs) as DarwinArm64DebRole[])
+      .filter((role) => was?.debs[role]?.sha256 !== debs[role].sha256 || was?.debs[role]?.package !== debs[role].package)
+      .map((role) => `vm ${DARWIN_ARM64_KEY} deb ${role} ${debs[role].package} ${debs[role].version}`),
+    ...(was?.rustStd.sha256 === next.rustStd.sha256 ? [] : [`vm ${DARWIN_ARM64_KEY} rust-std ${version} ${DARWIN_ARM64_RUST_TARGET}`]),
+  ];
+  const candidate = JSON.parse(JSON.stringify(lock)) as LockWithDarwin;
+  candidate.vm[DARWIN_ARM64_KEY] = next;
+  parseDarwinArm64Inputs(candidate);
+  lock.vm[DARWIN_ARM64_KEY] = next;
+  return { changed };
 }
 
 /** Every crates.io package in a Cargo.lock carries a checksum (cargo then checks each download). */

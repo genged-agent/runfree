@@ -75,7 +75,7 @@ import type { VmLiveSessions } from "../runtime/live-sessions.ts";
 import { runfreeLog } from "../warnings.ts";
 import { adminVmCredentialDeps, syncTokensSettlingSignals } from "../admin/admin-core.ts";
 import { describeLifecycleLockBlocker, tryAcquireProjectLifecycleLockWithRetry } from "../runtime/sessions.ts";
-import { locateVmParts, VM_PART_RFCONFINE, verifyVmParts } from "./assets.ts";
+import { locateVmParts, verifyVmParts } from "./assets.ts";
 import { pushVmToken, removeVmToken, type VmCredentialDeps } from "./credential-runtime.ts";
 import { assertVmHostSupported } from "./host-support.ts";
 import { VM_PARTS_MANIFEST } from "./parts-manifest.generated.ts";
@@ -98,6 +98,7 @@ import {
   vmUp,
 } from "./vm-lifecycle.ts";
 import { PROJECTD_BUILD } from "./projectd/command.ts";
+import { projectdLockHelperPart } from "./projectd/lock.ts";
 import { registeredHostServicePortRefusal } from "../host-service-registry.ts";
 import { vmMcpCallback, vmSessions, type VmSessionBackendDeps, vmStartSession } from "./vm-session-backend.ts";
 import { vmForward, type VmIngressDeps, vmProxyStatusFile, vmVnc } from "./vm-ingress-backend.ts";
@@ -173,14 +174,15 @@ async function connectRunningDaemon(context: RuntimeContext): Promise<VmDaemon |
 async function startDaemon(context: RuntimeContext): Promise<VmDaemon> {
   assertVmHostSupported();
   const paths = daemonPaths(context);
-  const [rfconfine] = verifyVmParts(locateVmParts(VM_PARTS_MANIFEST, process.execPath), [VM_PART_RFCONFINE]);
+  // The lock helper part: rfconfine on Linux, rflock on macOS (lock.ts).
+  const [lockHelper] = verifyVmParts(locateVmParts(VM_PARTS_MANIFEST, process.execPath), [projectdLockHelperPart(process.platform)]);
   const self = currentRunfreeSelfInvocation();
   // D37: the CLI creates the project proxy CA before the proxy VM's first
   // boot (every caller holds the lifecycle lock); a valid pair is kept.
   const { ensureProjectProxyCa } = await import("./project-ca.ts");
   ensureVmFolder(paths);
   await ensureProjectProxyCa(paths.stateDir);
-  const connection = await ensureProjectd({ paths, hash: projectHash(context.projectRoot), build: PROJECTD_BUILD, rfconfine: rfconfine as string, self });
+  const connection = await ensureProjectd({ paths, hash: projectHash(context.projectRoot), build: PROJECTD_BUILD, rfconfine: lockHelper as string, self });
   return asVmDaemon(connection);
 }
 

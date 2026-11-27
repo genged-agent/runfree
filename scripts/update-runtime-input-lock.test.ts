@@ -7,8 +7,8 @@ import { afterEach, beforeEach, describe, expect, test } from "vitest";
 
 import { createHash } from "node:crypto";
 
-import { inReleaseUrl, packagesIndexUrls, UBUNTU_ARCHIVE_KEY } from "./vm-input-refresh.ts";
-import { VM_UBUNTU_SUITES } from "./vm-parts.ts";
+import { ARM64_PORTS_ARCHIVE, inReleaseUrl, packagesIndexUrls, rustChannelUrl, UBUNTU_ARCHIVE_KEY } from "./vm-input-refresh.ts";
+import { VM_UBUNTU_PORTS_ARCHIVE, VM_UBUNTU_SUITES } from "./vm-parts.ts";
 
 const repoRoot = path.resolve(new URL("..", import.meta.url).pathname);
 const runtimeRoot = path.join(repoRoot, "dist", "runtime");
@@ -40,7 +40,11 @@ function runUpdateRuntimeInputs(mockFetchPath: string): childProcess.SpawnSyncRe
 
 function writeMockFetch(): string {
   const lock = JSON.parse(originalLock) as {
-    vm: { images: Record<string, { ref: string }>; debs: Record<string, { package: string; version: string; filename: string; sha256: string }> };
+    vm: {
+      images: Record<string, { ref: string }>;
+      debs: Record<string, { package: string; version: string; filename: string; sha256: string }>;
+      darwinArm64: { rustStd: { url: string; sha256: string }; debs: Record<string, { package: string; version: string; filename: string; sha256: string }> };
+    };
     images: Record<string, { ref: string }>;
     releaseArtifacts: {
       githubCli: {
@@ -92,6 +96,20 @@ function writeMockFetch(): string {
       `Suite: ${suite}\nDate: ${new Date().toUTCString()}\nSHA256:\n ${packagesSha} ${packagesBytes.length} main/binary-amd64/Packages.gz\n ${packagesSha} ${packagesBytes.length} universe/binary-amd64/Packages.gz\n`,
     ]),
   );
+  // The same for the darwin-arm64 inputs: the ports archive's arm64 index and the Rust channel manifest.
+  const darwin = lock.vm.darwinArm64;
+  const armAbi = /^linux-image-(.+)-generic$/.exec(darwin.debs.kernelImage.package)?.[1];
+  const armBytes = gzipSync([
+    ...Object.values(darwin.debs).map((d) => `Package: ${d.package}\nVersion: ${d.version}\nFilename: ${d.filename}\nSHA256: ${d.sha256}\n`),
+    `Package: linux-image-generic\nVersion: ${darwin.debs.kernelImage.version}\nDepends: linux-image-${armAbi}-generic\nFilename: pool/main/l/linux-meta/x.deb\nSHA256: ${"0".repeat(64)}\n`,
+  ].join("\n"));
+  const armSha = createHash("sha256").update(armBytes).digest("hex");
+  for (const suite of VM_UBUNTU_SUITES) {
+    inReleases[inReleaseUrl(suite, VM_UBUNTU_PORTS_ARCHIVE)] = `Suite: ${suite}\nDate: ${new Date().toUTCString()}\nSHA256:\n ${armSha} ${armBytes.length} main/binary-arm64/Packages.gz\n ${armSha} ${armBytes.length} universe/binary-arm64/Packages.gz\n`;
+  }
+  const rustVersion = /^rust:(\d+\.\d+\.\d+)/.exec(lock.vm.images.rust.ref)?.[1] as string;
+  const channelToml = `[pkg.rust-std.target.aarch64-unknown-linux-musl]\navailable = true\nurl = "${darwin.rustStd.url}"\nhash = "${darwin.rustStd.sha256}"\n`;
+  const channel = { url: rustChannelUrl(rustVersion), toml: channelToml, sha: createHash("sha256").update(channelToml).digest("hex") };
   // Fake gpgv: "verifies" by copying the signed file and reporting the pinned key.
   fs.mkdirSync(path.join(tmp, "bin"));
   fs.writeFileSync(
@@ -106,6 +124,9 @@ const checksums = ${JSON.stringify(checksums)};
 const packagesIndexUrls = ${JSON.stringify(packagesIndexUrls())};
 const packagesIndex = ${JSON.stringify(packagesIndex)};
 const inReleases = ${JSON.stringify(inReleases)};
+const armIndexUrls = ${JSON.stringify(packagesIndexUrls(ARM64_PORTS_ARCHIVE))};
+const armIndex = ${JSON.stringify(armBytes.toString("base64"))};
+const channel = ${JSON.stringify(channel)};
 
 globalThis.fetch = async (input, init = {}) => {
   const url = String(input);
@@ -124,6 +145,11 @@ globalThis.fetch = async (input, init = {}) => {
   if (packagesIndexUrls.includes(url)) {
     return new Response(Buffer.from(packagesIndex, "base64"), { status: 200 });
   }
+  if (armIndexUrls.includes(url)) {
+    return new Response(Buffer.from(armIndex, "base64"), { status: 200 });
+  }
+  if (url === channel.url) return new Response(channel.toml, { status: 200 });
+  if (url === channel.url + ".sha256") return new Response(channel.sha + "  channel.toml", { status: 200 });
   throw new Error("unexpected fetch " + url);
 };
 `);

@@ -181,6 +181,45 @@
         "filename": "pool/main/l/lzo2/liblzo2-2_2.10-2build4_amd64.deb",
         "sha256": "e0d13be155013138b8db4cfe68212b866080af661c78302c2eab0d2f9d0d454e"
       }
+    },
+    "darwinArm64": {
+      "ubuntuArchive": {
+        "url": "https://ports.ubuntu.com/ubuntu-ports",
+        "suites": [
+          "noble",
+          "noble-updates",
+          "noble-security"
+        ],
+        "components": [
+          "main",
+          "universe"
+        ]
+      },
+      "rustStd": {
+        "target": "aarch64-unknown-linux-musl",
+        "url": "https://static.rust-lang.org/dist/2026-11-12/rust-std-1.100.0-aarch64-unknown-linux-musl.tar.gz",
+        "sha256": "5235fa80ea00db787e10a9220da69917e906d1c7734a20346b546300368b2b83"
+      },
+      "debs": {
+        "kernelImage": {
+          "package": "linux-image-6.8.0-151-generic",
+          "version": "6.8.0-151.151",
+          "filename": "pool/main/l/linux-signed/linux-image-6.8.0-151-generic_6.8.0-151.151_arm64.deb",
+          "sha256": "5a61cf403a471cde9ce39ea75f9ef919dd7fc069160c0cecb668620ed6aad712"
+        },
+        "kernelModules": {
+          "package": "linux-modules-6.8.0-151-generic",
+          "version": "6.8.0-151.151",
+          "filename": "pool/main/l/linux/linux-modules-6.8.0-151-generic_6.8.0-151.151_arm64.deb",
+          "sha256": "2db61f222c9b00c13fb32740e872cd59739e720cb82672628db63d4f3e5707a3"
+        },
+        "busybox": {
+          "package": "busybox-static",
+          "version": "1:1.36.1-6ubuntu3.1",
+          "filename": "pool/main/b/busybox/busybox-static_1.36.1-6ubuntu3.1_arm64.deb",
+          "sha256": "d96535e0402c011e0ee43449799df2f4504d44b842e4f2b3a6cbc845508eaafc"
+        }
+      }
     }
   }
 }

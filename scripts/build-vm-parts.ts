@@ -26,17 +26,31 @@
 //
 // --reproducible builds a second time with --no-cache and fails unless every
 // part is byte-identical (plan WP1.3: a second build compares bytes).
+//
+// --target darwin-arm64 (plan phase M, M0; spec §18, D22) builds the arm64 guest
+// parts instead, from `vm.darwinArm64` in the lock: the
+// `parts-darwin-arm64` stage, into dist/vm-parts-darwin-arm64/ by default.
+// It never writes the compiled-in manifest module (that module belongs to
+// the binary of the running target; `vm-parts-manifest.ts module --target
+// darwin-arm64` writes it for a darwin build), and it builds no proxy binary.
 
 import childProcess from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
-import { VM_PART_PROXY_IMAGE, type VmPartsManifest } from "../packages/cli/src/vm/assets.ts";
+import { VM_PART_PROXY_IMAGE, VM_PARTS_TARGET, type VmPartsManifest, type VmPartsTarget } from "../packages/cli/src/vm/assets.ts";
 import { buildRuntime } from "./build-runtime.ts";
 import {
   assertOfflineDockerfile,
+  checkDarwinArm64KernelConfig,
   checkKernelConfig,
+  DARWIN_ARM64_DEB_ROLES,
+  DARWIN_ARM64_TOOL_ROLES,
+  type DarwinArm64DebRole,
+  type DarwinArm64Inputs,
+  parseDarwinArm64Inputs,
+  type RustStd,
   kernelConfigMember,
   MANIFEST_MODULE_PATH,
   proxyBinaryDockerfile,
@@ -64,7 +78,21 @@ export type Fetcher = (url: string) => Promise<{ ok: boolean; status: number; ar
  * any file is written.
  */
 export async function fetchCheckedDeb(deb: VmDeb, cacheDir: string, fetcher: Fetcher = fetch): Promise<string> {
-  const file = path.join(cacheDir, `${deb.sha256}.deb`);
+  return fetchCheckedFile({ url: deb.url, sha256: deb.sha256, label: `${deb.package} ${deb.version}`, extension: "deb" }, cacheDir, fetcher);
+}
+
+/** The same check for the darwin-arm64 build's pinned `rust-std` tarball. */
+export async function fetchCheckedRustStd(std: RustStd, cacheDir: string, fetcher: Fetcher = fetch): Promise<string> {
+  return fetchCheckedFile({ url: std.url, sha256: std.sha256, label: `rust-std ${std.version} ${std.target}`, extension: "tar.gz" }, cacheDir, fetcher);
+}
+
+async function fetchCheckedFile(
+  want: Readonly<{ url: string; sha256: string; label: string; extension: string }>,
+  cacheDir: string,
+  fetcher: Fetcher,
+): Promise<string> {
+  const deb = { url: want.url, sha256: want.sha256 };
+  const file = path.join(cacheDir, `${want.sha256}.${want.extension}`);
   const cached = fs.lstatSync(file, { throwIfNoEntry: false });
   if (cached?.isFile() === true) {
     const got = createHash("sha256").update(fs.readFileSync(file)).digest("hex");
@@ -77,7 +105,7 @@ export async function fetchCheckedDeb(deb: VmDeb, cacheDir: string, fetcher: Fet
   if (!response.ok) throw new Error(`download failed for ${deb.url}: HTTP ${response.status}`);
   const bytes = Buffer.from(await response.arrayBuffer());
   const got = createHash("sha256").update(bytes).digest("hex");
-  if (got !== deb.sha256) throw new Error(`sha256 mismatch for ${deb.package} ${deb.version}: lock ${deb.sha256}, download ${got}; nothing was written`);
+  if (got !== deb.sha256) throw new Error(`sha256 mismatch for ${want.label}: lock ${deb.sha256}, download ${got}; nothing was written`);
   fs.mkdirSync(cacheDir, { recursive: true });
   const tmp = `${file}.tmp-${process.pid}`;
   fs.writeFileSync(tmp, bytes, { flag: "wx", mode: 0o644 });
@@ -101,6 +129,64 @@ export function writeBuildContext(context: string, debFiles: Readonly<Record<VmD
     },
   });
   for (const role of VM_DEB_ROLES) fs.copyFileSync(debFiles[role], path.join(context, "debs", `${role}.deb`));
+}
+
+/**
+ * The darwin-arm64 build context: crates, initramfs, the amd64 build-tool
+ * debs (`debs/`), the arm64 debs (`debs-arm64/`) and the checked rust-std
+ * tarball. No proxy binary.
+ */
+export function writeDarwinArm64BuildContext(
+  context: string,
+  files: Readonly<{ tools: Readonly<Record<(typeof DARWIN_ARM64_TOOL_ROLES)[number], string>>; arm64: Readonly<Record<DarwinArm64DebRole, string>>; rustStd: string }>,
+): void {
+  for (const dir of ["debs", "debs-arm64", "rust-std"]) fs.mkdirSync(path.join(context, dir), { recursive: true });
+  fs.copyFileSync(path.join(vmRuntimeRoot, "Dockerfile"), path.join(context, "Dockerfile"));
+  fs.cpSync(path.join(vmRuntimeRoot, "initramfs"), path.join(context, "initramfs"), { recursive: true });
+  const crates = path.join(vmRuntimeRoot, "crates");
+  fs.cpSync(crates, path.join(context, "crates"), {
+    recursive: true,
+    filter: (src) => {
+      const rel = path.relative(crates, src).split(path.sep);
+      return !rel.includes("target") && !rel.includes(".cargo");
+    },
+  });
+  for (const role of DARWIN_ARM64_TOOL_ROLES) fs.copyFileSync(files.tools[role], path.join(context, "debs", `${role}.deb`));
+  for (const role of DARWIN_ARM64_DEB_ROLES) fs.copyFileSync(files.arm64[role], path.join(context, "debs-arm64", `${role}.deb`));
+  fs.copyFileSync(files.rustStd, path.join(context, "rust-std", "rust-std.tar.gz"));
+}
+
+/** The darwin-arm64 preflight: the same offline rule, and the arm64 kernel's built-in options. */
+export function preflightDarwinArm64Parts(inputs: DarwinArm64Inputs, files: Readonly<{ vmDockerfile: string; kernelModulesDeb: Buffer }>): void {
+  assertOfflineDockerfile(files.vmDockerfile, "packages/vm-runtime/Dockerfile", VM_FETCH_STAGES);
+  const member = kernelConfigMember(inputs.kernelRelease);
+  const label = `${inputs.debs.kernelModules.package} ${inputs.debs.kernelModules.version} (arm64)`;
+  const config = readDebDataMember(files.kernelModulesDeb, member, label);
+  if (config === undefined) throw new Error(`${label}: has no ${member}; cannot check the kernel config. Nothing was built`);
+  checkDarwinArm64KernelConfig(config.toString("utf8"), `${label} ${member}`);
+}
+
+export function darwinArm64DockerBuildArgv(inputs: DarwinArm64Inputs, context: string, out: string, noCache: boolean): string[] {
+  return [
+    "buildx",
+    "build",
+    "--builder",
+    vmPartsBuilderName(inputs.base),
+    "--platform",
+    "linux/amd64",
+    ...(noCache ? ["--no-cache"] : []),
+    "--build-arg",
+    `RUNFREE_VM_RUST_IMAGE=${inputs.base.rustImage}`,
+    "--build-arg",
+    `RUNFREE_VM_UBUNTU_IMAGE=${inputs.base.ubuntuImage}`,
+    "--build-arg",
+    `RUNFREE_VM_KERNEL_RELEASE=${inputs.kernelRelease}`,
+    "--target",
+    "parts-darwin-arm64",
+    "--output",
+    `type=local,dest=${out}`,
+    context,
+  ];
 }
 
 /** The stages of packages/vm-runtime/Dockerfile allowed to reach the network: only the crate fetch. */
@@ -243,20 +329,24 @@ function sizeReport(dir: string, manifest: VmPartsManifest): string {
 }
 
 async function main(argv: readonly string[]): Promise<number> {
-  let out = path.join(repoRoot, "dist/vm-parts");
+  let out: string | undefined;
   let reproducible = false;
   let writeModule = true;
+  let target: VmPartsTarget = VM_PARTS_TARGET;
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === "--out" && argv[i + 1] !== undefined) out = path.resolve(argv[++i] as string);
     else if (a === "--reproducible") reproducible = true;
     else if (a === "--no-module") writeModule = false;
+    else if (a === "--target" && (argv[i + 1] === "linux-x64" || argv[i + 1] === "darwin-arm64")) target = argv[++i] as VmPartsTarget;
     else {
-      console.error("usage: build-vm-parts.ts [--out <dir>] [--reproducible] [--no-module]");
+      console.error("usage: build-vm-parts.ts [--target linux-x64|darwin-arm64] [--out <dir>] [--reproducible] [--no-module]");
       return 2;
     }
   }
   const version = readVersion();
+  if (target === "darwin-arm64") return buildDarwinArm64(out ?? path.join(repoRoot, "dist/vm-parts-darwin-arm64"), reproducible, version);
+  out ??= path.join(repoRoot, "dist/vm-parts");
   const inputs = parseVmPartInputs(JSON.parse(fs.readFileSync(lockPath, "utf8")));
   const cacheDir = path.join(repoRoot, "dist/vm-parts-cache/debs");
   const debFiles = {} as Record<VmDebRole, string>;
@@ -297,6 +387,59 @@ async function main(argv: readonly string[]): Promise<number> {
     console.log(`VM parts for ${version} in ${dest}:\n${sizeReport(dest, first.manifest)}`);
     console.log(`proxy binary in ${VM_PART_PROXY_IMAGE}: sha256:${first.proxyBinarySha256} (the Docker proxy image carries the same, D2)`);
     if (writeModule) console.log(`compiled-in manifest written: ${path.relative(repoRoot, MANIFEST_MODULE_PATH)} (do not commit; \`make vm-parts-clean\` restores it)`);
+    return 0;
+  } finally {
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+}
+
+async function buildDarwinArm64(out: string, reproducible: boolean, version: string): Promise<number> {
+  const inputs = parseDarwinArm64Inputs(JSON.parse(fs.readFileSync(lockPath, "utf8")));
+  const cacheDir = path.join(repoRoot, "dist/vm-parts-cache/debs");
+  const tools = {} as Record<(typeof DARWIN_ARM64_TOOL_ROLES)[number], string>;
+  for (const role of DARWIN_ARM64_TOOL_ROLES) tools[role] = await fetchCheckedDeb(inputs.base.debs[role], cacheDir);
+  const arm64 = {} as Record<DarwinArm64DebRole, string>;
+  for (const role of DARWIN_ARM64_DEB_ROLES) arm64[role] = await fetchCheckedDeb(inputs.debs[role], cacheDir);
+  const rustStd = await fetchCheckedRustStd(inputs.rustStd, path.join(repoRoot, "dist/vm-parts-cache/rust-std"));
+  preflightDarwinArm64Parts(inputs, {
+    vmDockerfile: fs.readFileSync(path.join(vmRuntimeRoot, "Dockerfile"), "utf8"),
+    kernelModulesDeb: fs.readFileSync(arm64.kernelModules),
+  });
+  ensureBuilder(inputs.base);
+  fs.mkdirSync(out, { recursive: true });
+  const work = fs.mkdtempSync(path.join(out, ".work-"));
+  const once = (noCache: boolean): { dir: string; manifest: VmPartsManifest } => {
+    const context = fs.mkdtempSync(path.join(work, "context-"));
+    const dir = fs.mkdtempSync(path.join(work, "out-"));
+    writeDarwinArm64BuildContext(context, { tools, arm64, rustStd });
+    const result = childProcess.spawnSync("docker", darwinArm64DockerBuildArgv(inputs, context, dir, noCache), { stdio: "inherit" });
+    fs.rmSync(context, { recursive: true, force: true });
+    if (result.error) throw result.error;
+    if (result.status !== 0) throw new Error(`docker build of the darwin-arm64 VM parts failed (exit ${result.status})`);
+    childProcess.execFileSync("chmod", ["-R", "go-w", dir]);
+    const manifest = recordVmPartsFolder(dir, version, "darwin-arm64");
+    fs.writeFileSync(path.join(dir, "SHA256SUMS"), renderSha256Sums(manifest), { mode: 0o644 });
+    return { dir, manifest };
+  };
+  try {
+    const first = once(false);
+    if (reproducible) {
+      const differ = compare(first.manifest, once(true).manifest);
+      if (differ.length > 0) {
+        console.error(`darwin-arm64 VM parts build is not reproducible; these parts differ between two builds: ${differ.join(", ")}`);
+        return 1;
+      }
+      console.log(`darwin-arm64 VM parts build reproducible: ${Object.keys(first.manifest.parts).length} files byte-identical across two builds`);
+    }
+    const dest = path.join(out, "libexec/runfree", version);
+    fs.mkdirSync(path.dirname(dest), { recursive: true, mode: 0o755 });
+    const old = `${dest}.old-${process.pid}`;
+    if (fs.existsSync(dest)) fs.renameSync(dest, old);
+    fs.chmodSync(first.dir, 0o755);
+    fs.renameSync(first.dir, dest);
+    fs.rmSync(old, { recursive: true, force: true });
+    console.log(`darwin-arm64 VM parts for ${version} in ${dest}:\n${sizeReport(dest, first.manifest)}`);
+    console.log("compiled-in manifest not written (it belongs to the binary of the running target); the Mac spike reads SHA256SUMS");
     return 0;
   } finally {
     fs.rmSync(work, { recursive: true, force: true });

@@ -11,9 +11,14 @@ import {
   locateVmParts,
   parseVmPartsManifest,
   VM_PART_AGENT_INITRD,
+  VM_PART_CONVERTER_INITRD,
   VM_PART_KERNEL,
+  VM_PART_KERNEL_IMAGE,
   VM_PART_RFCONFINE,
+  VM_PART_RFLOCK,
   VM_PART_VIRTIOFSD,
+  VM_PART_VZ_LAUNCHER,
+  VM_REQUIRED_PARTS_BY_TARGET,
   type VmPartsFs,
   type VmPartsManifest,
   verifyVmParts,
@@ -230,7 +235,8 @@ describe("VM parts manifest shape", () => {
     ["a dot segment", (m) => (m.parts["virtiofsd/./x"] = "a".repeat(64)), /bad part name/],
     ["the listing file as a part", (m) => (m.parts.SHA256SUMS = "a".repeat(64)), /bad part name/],
     ["a name that is also a folder", (m) => (m.parts.virtiofsd = "a".repeat(64)), /also a folder/],
-    ["another target", (m) => (m.target = "darwin-arm64"), /target must be linux-x64/],
+    ["an unknown target", (m) => (m.target = "linux-arm64"), /target must be one of linux-x64, darwin-arm64/],
+    ["linux-x64 parts under the darwin-arm64 target", (m) => (m.target = "darwin-arm64"), /missing required part Image/],
     ["a loose version", (m) => (m.version = "0.7"), /exact x.y.z/],
     ["an unknown field", (m) => (m.extra = 1), /unexpected field extra/],
     ["no virtiofsd libraries", (m) => delete m.parts["virtiofsd/lib/x86_64-linux-gnu/libc.so.6"], /no libraries/],
@@ -246,5 +252,21 @@ describe("VM parts manifest shape", () => {
     const m = good();
     change(m);
     expect(() => parseVmPartsManifest(m, "parts-manifest.json")).toThrow(message);
+  });
+
+  test("darwin-arm64 (plan phase M): the guest parts are required; no rfconfine, virtiofsd or proxy image yet; the Mac helpers may be listed", () => {
+    const darwin = {
+      Image: sha("arm64 kernel"),
+      "agent-initrd.cpio.gz": sha("a"),
+      "converter-initrd.cpio.gz": sha("c"),
+      "licenses/linux-image.copyright": sha("l"),
+    };
+    expect(VM_REQUIRED_PARTS_BY_TARGET["darwin-arm64"]).toEqual([VM_PART_KERNEL_IMAGE, VM_PART_AGENT_INITRD, VM_PART_CONVERTER_INITRD]);
+    const m = parseVmPartsManifest({ version: VERSION, target: "darwin-arm64", parts: darwin }, "darwin");
+    expect(m.target).toBe("darwin-arm64");
+    const withHelpers = { ...darwin, [VM_PART_VZ_LAUNCHER]: sha("vz"), [VM_PART_RFLOCK]: sha("lock") };
+    expect(Object.keys(parseVmPartsManifest({ version: VERSION, target: "darwin-arm64", parts: withHelpers }, "darwin").parts)).toContain(VM_PART_VZ_LAUNCHER);
+    const { Image: _kernel, ...noKernel } = darwin;
+    expect(() => parseVmPartsManifest({ version: VERSION, target: "darwin-arm64", parts: noKernel }, "darwin")).toThrow(/missing required part Image/);
   });
 });

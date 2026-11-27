@@ -36,6 +36,23 @@
 #                             (libgcc-s1 has none of its own: its doc folder is a
 #                             link to gcc-14-base, which is not an input)
 # Regular files and folders only: links are copied as files.
+#
+# Second target, `parts-darwin-arm64` (plan phase M, M0; spec §18, D22): the
+# arm64 guest parts for the Virtualization.framework launcher, built on the
+# same amd64 builder with no emulation. Inputs: `vm.darwinArm64` in the lock
+# (Ubuntu ports arm64 kernel and busybox debs, and the pinned toolchain's
+# `rust-std` for aarch64-unknown-linux-musl, linked by the toolchain's own
+# `rust-lld`), plus the amd64 cpio and zstd debs as build tools. Output:
+#   Image                     the Ubuntu arm64 kernel, gunzipped (the
+#                             framework's Linux boot loader takes no
+#                             compressed kernel); otherwise unchanged
+#   agent-initrd.cpio.gz      the same tree as linux-x64, arm64 binaries
+#   converter-initrd.cpio.gz  the same tree as linux-x64, arm64 binaries
+#   licenses/                 linux-image and busybox-static copyright files
+# No rfconfine (App Sandbox replaces it on macOS), no virtiofsd (the
+# framework serves virtiofs), no proxy image yet (phase M, M1). The
+# `parts` target never reads these stages, so the linux-x64 parts are
+# byte-identical with or without them.
 
 ARG RUNFREE_VM_RUST_IMAGE
 ARG RUNFREE_VM_UBUNTU_IMAGE
@@ -184,3 +201,107 @@ RUN --network=none --mount=type=bind,source=proxy,target=/proxy-bin set -eu \
 
 FROM scratch AS parts
 COPY --from=assemble /parts/ /
+
+# ---------------------------------------------------------------- darwin-arm64
+
+FROM ${RUNFREE_VM_RUST_IMAGE} AS rust-arm64
+WORKDIR /src
+COPY crates/ /src/
+COPY --from=vendor /vendor /vendor
+COPY --from=vendor /cargo-vendor.toml /src/.cargo/config.toml
+COPY rust-std/ /rust-std/
+ENV CARGO_INCREMENTAL=0 \
+    SOURCE_DATE_EPOCH=0 \
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
+    RUSTFLAGS="-C target-feature=+crt-static --remap-path-prefix=/src=/build --remap-path-prefix=/vendor=/vendor --remap-path-prefix=/usr/local/cargo=/cargo"
+# The checked rust-std tarball (build-vm-parts.ts hashed it against the lock)
+# goes into the pinned toolchain's own sysroot: its target library folder
+# only, nothing else from the tarball.
+RUN --network=none set -eu \
+ && T=aarch64-unknown-linux-musl \
+ && mkdir -p /tmp/std \
+ && tar -xzf /rust-std/rust-std.tar.gz -C /tmp/std \
+ && src="$(find /tmp/std -mindepth 5 -maxdepth 5 -type d -path "*/lib/rustlib/${T}" | head -n 1)" \
+ && test -n "${src}" \
+ && cp -R "${src}" "$(rustc --print sysroot)/lib/rustlib/${T}" \
+ && rm -rf /tmp/std \
+ && cargo build --release --locked --offline --target "${T}" -p vsockbridge \
+ && mkdir -p /out \
+ && out="target/${T}/release/vsockbridge" \
+ && readelf -hW "${out}" | grep -q 'Machine: *AArch64' \
+ && if readelf -lW "${out}" | grep -q 'program interpreter'; then echo "vsockbridge (arm64) is not statically linked" >&2; exit 1; fi \
+ && install -m 0755 "${out}" /out/vsockbridge
+
+FROM ${RUNFREE_VM_UBUNTU_IMAGE} AS assemble-darwin-arm64
+ARG RUNFREE_VM_KERNEL_RELEASE
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+COPY debs/ /debs/
+COPY debs-arm64/ /debs-arm64/
+# Build tools from the pinned amd64 debs; the arm64 debs are only unpacked.
+RUN --network=none set -eu \
+ && test -n "${RUNFREE_VM_KERNEL_RELEASE}" \
+ && dpkg-deb -x /debs/cpio.deb / \
+ && dpkg-deb -x /debs/zstd.deb / \
+ && cpio --version >/dev/null \
+ && zstd --version >/dev/null \
+ && for deb in kernelImage kernelModules busybox; do \
+      mkdir -p "/x/${deb}" && dpkg-deb -x "/debs-arm64/${deb}.deb" "/x/${deb}"; \
+    done
+
+COPY --from=rust-arm64 /out/ /rust/
+COPY initramfs/ /initramfs/
+
+# The kernel: the Ubuntu arm64 `vmlinuz` is a gzip of the arm64 `Image`
+# (with its signed EFI stub); the framework boots only the uncompressed
+# Image, so it is gunzipped here and checked for the arm64 Image magic
+# ("ARMd" at offset 56). The bytes are Ubuntu's, never patched (D9, D35).
+RUN --network=none set -eu \
+ && umask 022 \
+ && P=/parts \
+ && mkdir -p "$P/licenses" \
+ && gzip -dc "/x/kernelImage/boot/vmlinuz-${RUNFREE_VM_KERNEL_RELEASE}" > "$P/Image" \
+ && test "$(dd if="$P/Image" bs=1 skip=56 count=4 2>/dev/null)" = "ARMd" \
+ && chmod 0644 "$P/Image" \
+ && test "$(od -An -tx1 -j18 -N2 /x/busybox/usr/bin/busybox | tr -d ' \n')" = "b700" \
+ && for pkg in kernelImage:linux-image busybox:busybox-static; do \
+      deb="${pkg%%:*}"; name="${pkg#*:}"; \
+      copyright="$(find "/x/${deb}/usr/share/doc" -name copyright -type f | LC_ALL=C sort | head -n 1)"; \
+      test -n "${copyright}" || { echo "no copyright file in ${deb}" >&2; exit 1; }; \
+      install -m 0644 "${copyright}" "$P/licenses/${name}.copyright"; \
+    done
+
+# The agent initramfs: the linux-x64 recipe with the arm64 binaries.
+RUN --network=none set -eu \
+ && umask 022 \
+ && T=/tree \
+ && mkdir -p "$T/bin" "$T/mods" "$T/rf" \
+ && install -m 0755 /x/busybox/usr/bin/busybox "$T/bin/busybox" \
+ && zstd -q -d "/x/kernelModules/lib/modules/${RUNFREE_VM_KERNEL_RELEASE}/kernel/fs/fuse/virtiofs.ko.zst" -o "$T/mods/virtiofs.ko" \
+ && chmod 0644 "$T/mods/virtiofs.ko" \
+ && install -m 0755 /rust/vsockbridge "$T/rf/vsockbridge" \
+ && install -m 0755 /initramfs/agent/init "$T/init" \
+ && install -m 0644 /initramfs/agent/agent-init.sh "$T/rf/agent-init.sh" \
+ && chmod 0755 "$T" "$T/bin" "$T/mods" "$T/rf" \
+ && find "$T" -exec touch -h -d @0 {} + \
+ && (cd "$T" && find . -mindepth 1 -printf '%P\n' | LC_ALL=C sort \
+      | cpio -o -H newc --reproducible --owner=0:0 --quiet) \
+    | gzip -9 -n > /parts/agent-initrd.cpio.gz \
+ && chmod 0644 /parts/agent-initrd.cpio.gz
+
+# The converter initramfs: the linux-x64 recipe with the arm64 binaries.
+RUN --network=none set -eu \
+ && umask 022 \
+ && T=/conv-tree \
+ && mkdir -p "$T/bin" "$T/rf" \
+ && install -m 0755 /x/busybox/usr/bin/busybox "$T/bin/busybox" \
+ && install -m 0755 /rust/vsockbridge "$T/rf/vsockbridge" \
+ && install -m 0755 /initramfs/converter/init "$T/init" \
+ && chmod 0755 "$T" "$T/bin" "$T/rf" \
+ && find "$T" -exec touch -h -d @0 {} + \
+ && (cd "$T" && find . -mindepth 1 -printf '%P\n' | LC_ALL=C sort \
+      | cpio -o -H newc --reproducible --owner=0:0 --quiet) \
+    | gzip -9 -n > /parts/converter-initrd.cpio.gz \
+ && chmod 0644 /parts/converter-initrd.cpio.gz
+
+FROM scratch AS parts-darwin-arm64
+COPY --from=assemble-darwin-arm64 /parts/ /

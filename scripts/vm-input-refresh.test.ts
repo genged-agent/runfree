@@ -15,12 +15,16 @@ import {
   gpgvInReleaseVerifier,
   inReleaseUrl,
   type InReleaseVerifier,
+  ARM64_PORTS_ARCHIVE,
   packagesIndexUrls,
+  refreshDarwinArm64Inputs,
   refreshVmDebs,
+  rustChannelUrl,
+  rustStdFromChannel,
   runGpgv,
   UBUNTU_ARCHIVE_KEY,
 } from "./vm-input-refresh.ts";
-import { VM_UBUNTU_SUITES } from "./vm-parts.ts";
+import { VM_UBUNTU_PORTS_ARCHIVE, VM_UBUNTU_SUITES } from "./vm-parts.ts";
 
 const repoRoot = path.resolve(new URL("..", import.meta.url).pathname);
 const lockText = fs.readFileSync(path.join(repoRoot, "packages/agent-runtime/runtime-inputs.lock.json"), "utf8");
@@ -319,5 +323,96 @@ describe("VM crate lock check", () => {
   });
   test("a crate from a git source is refused", () => {
     expect(() => checkCargoLock(write(`version = 3\n\n[[package]]\nname = "x"\nversion = "1.0.0"\nsource = "git+https://example.com/x#abc"\n`))).toThrow(/outside crates.io/);
+  });
+});
+
+describe("darwin-arm64 input refresh (plan phase M; S13)", () => {
+  type DarwinLock = { vm: { images: Record<string, { ref: string }>; debs: Record<string, Deb>; darwinArm64: { rustStd: { target: string; url: string; sha256: string }; debs: Record<string, Deb> } } };
+  const dlock = () => JSON.parse(lockText) as DarwinLock;
+  const rustVersion = () => /^rust:(\d+\.\d+\.\d+)/.exec(dlock().vm.images.rust.ref)?.[1] as string;
+  const channel = (url: string, hash: string, available = true) =>
+    `manifest-version = "2"\n[pkg.rust-std.target.aarch64-unknown-linux-gnu]\navailable = true\nurl = "https://x/gnu.tar.gz"\nhash = "${sha("9")}"\n\n[pkg.rust-std.target.aarch64-unknown-linux-musl]\navailable = ${available}\nurl = "${url}"\nhash = "${hash}"\nxz_url = "${url.replace(".gz", ".xz")}"\nxz_hash = "${sha("8")}"\n\n[pkg.rust-std.target.x86_64-unknown-linux-musl]\navailable = true\n`;
+
+  /** The ports archive (arm64 indexes, same fake signature) plus the Rust channel manifest and its .sha256. */
+  function ports(debs: readonly Deb[], abi: string, kernelVersion: string, toml: string, published?: string): Fetch & { urls: string[] } {
+    const meta = stanza({ package: "linux-image-generic", version: kernelVersion, filename: "pool/main/l/linux-meta/m.deb", sha256: sha("0") }, `linux-image-${abi}-generic, linux-modules-extra-${abi}-generic`);
+    const body = gzipSync([...debs.map((d) => stanza(d)), meta].join("\n"));
+    const release = (suite: string) =>
+      `${SIGNED}Origin: Ubuntu\nSuite: ${suite}\nDate: ${new Date(Date.now() - 86_400_000).toUTCString()}\nSHA256:\n ${sha256(body)} ${body.length} main/binary-arm64/Packages.gz\n ${sha256(body)} ${body.length} universe/binary-arm64/Packages.gz\n`;
+    const ok = (b: Buffer | string) => ({ ok: true, status: 200, arrayBuffer: async () => new Uint8Array(Buffer.from(b)).buffer });
+    const chan = rustChannelUrl(rustVersion());
+    const f = Object.assign(
+      async (url: string) => {
+        f.urls.push(url);
+        const suite = VM_UBUNTU_SUITES.find((x) => inReleaseUrl(x, VM_UBUNTU_PORTS_ARCHIVE) === url);
+        if (suite !== undefined) return ok(release(suite));
+        if (packagesIndexUrls(ARM64_PORTS_ARCHIVE).includes(url)) return ok(body);
+        if (url === chan) return ok(toml);
+        if (url === `${chan}.sha256`) return ok(`${published ?? sha256(toml)}  channel-rust-${rustVersion()}.toml\n`);
+        return { ok: false, status: 404, arrayBuffer: async () => new ArrayBuffer(0) };
+      },
+      { urls: [] as string[] },
+    );
+    return f;
+  }
+  const arm64Kernel = (abi: string, upload: string): Deb[] => kernel(abi, upload).map((d) => ({ ...d, filename: d.filename.replace("_amd64", "_arm64") }));
+  const locked = () => {
+    const l = dlock();
+    const d = l.vm.darwinArm64;
+    const abi = /^linux-image-(.+)-generic$/.exec(d.debs.kernelImage?.package ?? "")?.[1] as string;
+    return { l, d, abi, toml: channel(d.rustStd.url, d.rustStd.sha256) };
+  };
+
+  test("the locked arm64 debs and rust-std change nothing, and every index comes from the ports archive", async () => {
+    const { l, d, abi, toml } = locked();
+    const f = ports(Object.values(d.debs), abi, d.debs.kernelImage?.version as string, toml);
+    expect((await refreshDarwinArm64Inputs(l as never, f, fakeVerify)).changed).toEqual([]);
+    expect(l).toEqual(dlock());
+    expect(f.urls.filter((u) => u.includes("/dists/")).every((u) => u.startsWith(`${VM_UBUNTU_PORTS_ARCHIVE}/dists/`) && !u.includes("amd64"))).toBe(true);
+  });
+
+  test("a newer arm64 kernel ABI moves image and modules together; a new rust-std hash is taken", async () => {
+    const { l, d } = locked();
+    const index = ports([d.debs.busybox as Deb, ...arm64Kernel("6.8.0-160", "160")], "6.8.0-160", "6.8.0-160.160", channel(d.rustStd.url, sha("7")));
+    const r = await refreshDarwinArm64Inputs(l as never, index, fakeVerify);
+    expect(l.vm.darwinArm64.debs.kernelImage?.package).toBe("linux-image-6.8.0-160-generic");
+    expect(l.vm.darwinArm64.debs.kernelModules?.version).toBe("6.8.0-160.160");
+    expect(l.vm.darwinArm64.rustStd.sha256).toBe(sha("7"));
+    expect(r.changed).toContain(`vm darwinArm64 rust-std ${rustVersion()} aarch64-unknown-linux-musl`);
+    // The linux-x64 inputs never move with it.
+    expect(l.vm.debs).toEqual(dlock().vm.debs);
+  });
+
+  test.each([
+    ["an unsigned ports InRelease", (f: Fetch): Fetch => async (url) => {
+      const r = await f(url);
+      if (!url.endsWith("/InRelease")) return r;
+      const text = Buffer.from(await r.arrayBuffer()).toString("utf8").replace(SIGNED, "");
+      return { ok: true, status: 200, arrayBuffer: async () => new Uint8Array(Buffer.from(text)).buffer };
+    }, undefined, /signature check failed/],
+    ["a channel manifest that does not match its .sha256", (f: Fetch) => f, sha("6"), /does not match its published \.sha256.*refusing/],
+  ])("%s is refused before the lock changes", async (_label, wrap, published, message) => {
+    const { l, d, abi, toml } = locked();
+    const f = ports(Object.values(d.debs), abi, d.debs.kernelImage?.version as string, toml, published);
+    await expect(refreshDarwinArm64Inputs(l as never, wrap(f), fakeVerify)).rejects.toThrow(message);
+    expect(l).toEqual(dlock());
+  });
+
+  test("an arm64 deb moving back to a lower version is refused (a replayed older index)", async () => {
+    const { l, d, abi, toml } = locked();
+    const old = { ...(d.debs.busybox as Deb), version: "1:1.36.1-6ubuntu3", filename: "pool/main/b/busybox/busybox-static_1.36.1-6ubuntu3_arm64.deb" };
+    const f = ports([d.debs.kernelImage as Deb, d.debs.kernelModules as Deb, old], abi, d.debs.kernelImage?.version as string, toml);
+    await expect(refreshDarwinArm64Inputs(l as never, f, fakeVerify)).rejects.toThrow(/would move back .*refusing/);
+    expect(l).toEqual(dlock());
+  });
+
+  test("the channel manifest's rust-std entry: the .tar.gz url and hash of exactly that target; unavailable is refused", () => {
+    const toml = channel("https://static.rust-lang.org/dist/2026-11-12/rust-std-1.100.0-aarch64-unknown-linux-musl.tar.gz", sha("5"));
+    expect(rustStdFromChannel(toml, "aarch64-unknown-linux-musl")).toEqual({
+      url: "https://static.rust-lang.org/dist/2026-11-12/rust-std-1.100.0-aarch64-unknown-linux-musl.tar.gz",
+      sha256: sha("5"),
+    });
+    expect(() => rustStdFromChannel(channel("https://x/y.tar.gz", sha("5"), false), "aarch64-unknown-linux-musl")).toThrow(/not available/);
+    expect(() => rustStdFromChannel(toml, "riscv64gc-unknown-linux-musl")).toThrow(/has no \[pkg.rust-std.target.riscv64gc/);
   });
 });

@@ -43,8 +43,30 @@ export const VM_PART_PROXY_IMAGE = "proxy.squashfs";
 export const VM_PART_VIRTIOFSD = "virtiofsd/";
 /** `sha256sum` listing of the folder, read by the installer and release staging. Not a part. */
 export const VM_PARTS_SUMS = "SHA256SUMS";
+/** The Linux release target, the one the VM backend runs on today. */
 export const VM_PARTS_TARGET = "linux-x64";
-/** Every manifest must hold these; the build refuses a parts folder without them. */
+/**
+ * Parts per release target (plan phase M seam): `linux-x64` ships today's
+ * parts; `darwin-arm64` (phase M, M0) carries the arm64 guest parts so far.
+ * A binary compiles in the manifest of its own target only.
+ */
+export const VM_PARTS_TARGETS = Object.freeze([VM_PARTS_TARGET, "darwin-arm64"] as const);
+export type VmPartsTarget = (typeof VM_PARTS_TARGETS)[number];
+/**
+ * darwin-arm64: the guest kernel as the uncompressed arm64 `Image`
+ * Virtualization.framework boots (its Linux boot loader takes no compressed
+ * kernel); made from the same pinned Ubuntu kernel package, never patched.
+ */
+export const VM_PART_KERNEL_IMAGE = "Image";
+/**
+ * darwin-arm64 host helpers, built and signed on a Mac (phase M): the Swift
+ * Virtualization.framework launcher and the `flock(2)` lock helper. Not
+ * required yet: the Linux parts build cannot make them, and the M0 spike
+ * adds them by hand; M1 makes them required once a macOS job builds them.
+ */
+export const VM_PART_VZ_LAUNCHER = "rf-vz";
+export const VM_PART_RFLOCK = "rflock";
+/** Every linux-x64 manifest must hold these; the build refuses a parts folder without them. */
 export const VM_REQUIRED_PARTS: readonly string[] = Object.freeze([
   VM_PART_RFCONFINE,
   VM_PART_KERNEL,
@@ -54,13 +76,27 @@ export const VM_REQUIRED_PARTS: readonly string[] = Object.freeze([
   "virtiofsd/lib64/ld-linux-x86-64.so.2",
   "virtiofsd/usr/libexec/virtiofsd",
 ]);
+/**
+ * The required parts of each target. darwin-arm64 has no `rfconfine` (App
+ * Sandbox replaces it, plan phase M seam), no `virtiofsd` (the framework
+ * serves virtiofs itself) and no proxy image yet (its arm64 proxy binary
+ * needs a Bun cross-compile input: phase M, M1).
+ */
+export const VM_REQUIRED_PARTS_BY_TARGET: Readonly<Record<VmPartsTarget, readonly string[]>> = Object.freeze({
+  "linux-x64": VM_REQUIRED_PARTS,
+  "darwin-arm64": Object.freeze([VM_PART_KERNEL_IMAGE, VM_PART_AGENT_INITRD, VM_PART_CONVERTER_INITRD]),
+});
+
+export function isVmPartsTarget(value: unknown): value is VmPartsTarget {
+  return typeof value === "string" && (VM_PARTS_TARGETS as readonly string[]).includes(value);
+}
 
 export const VM_PARTS_RECLAIM = "Reinstall runfree (scripts/install.sh or Homebrew) to restore its VM parts.";
 
 export type VmPartsManifest = Readonly<{
   /** The runfree version the parts belong to; also the folder name. */
   version: string;
-  target: typeof VM_PARTS_TARGET;
+  target: VmPartsTarget;
   /** Path relative to the parts folder → lowercase hex SHA-256. */
   parts: Readonly<Record<string, string>>;
   /**
@@ -122,7 +158,8 @@ export function parseVmPartsManifest(raw: unknown, label: string): VmPartsManife
   for (const key of Object.keys(m)) if (!["version", "target", "parts", "proxyBuild"].includes(key)) bad(`unexpected field ${key}`);
   if (m.proxyBuild !== undefined && (typeof m.proxyBuild !== "string" || !PROXY_BUILD.test(m.proxyBuild))) bad("proxyBuild must be sha256:<64 hex>");
   if (typeof m.version !== "string" || !VERSION.test(m.version)) bad("version must be an exact x.y.z version");
-  if (m.target !== VM_PARTS_TARGET) bad(`target must be ${VM_PARTS_TARGET}`);
+  if (!isVmPartsTarget(m.target)) bad(`target must be one of ${VM_PARTS_TARGETS.join(", ")}`);
+  const target = m.target as VmPartsTarget;
   if (typeof m.parts !== "object" || m.parts === null || Array.isArray(m.parts)) bad("parts must be an object");
   const parts: Record<string, string> = {};
   const names = Object.keys(m.parts as object);
@@ -134,9 +171,9 @@ export function parseVmPartsManifest(raw: unknown, label: string): VmPartsManife
     if (names.some((other) => other.startsWith(`${name}/`))) bad(`part ${name} is also a folder`);
     parts[name] = sha as string;
   }
-  for (const required of VM_REQUIRED_PARTS) if (parts[required] === undefined) bad(`missing required part ${required}`);
-  if (!Object.keys(parts).some((n) => n.startsWith("virtiofsd/lib/x86_64-linux-gnu/"))) bad("virtiofsd has no libraries");
-  return { version: m.version as string, target: VM_PARTS_TARGET, ...(m.proxyBuild === undefined ? {} : { proxyBuild: m.proxyBuild as string }), parts: Object.fromEntries(Object.entries(parts).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) };
+  for (const required of VM_REQUIRED_PARTS_BY_TARGET[target]) if (parts[required] === undefined) bad(`missing required part ${required}`);
+  if (target === VM_PARTS_TARGET && !Object.keys(parts).some((n) => n.startsWith("virtiofsd/lib/x86_64-linux-gnu/"))) bad("virtiofsd has no libraries");
+  return { version: m.version as string, target, ...(m.proxyBuild === undefined ? {} : { proxyBuild: m.proxyBuild as string }), parts: Object.fromEntries(Object.entries(parts).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) };
 }
 
 /** `<prefix>/libexec/runfree/<version>` for a binary whose real path is `<prefix>/<bin>/runfree`. */

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- VM runtime plan phase M; spec §18, D14, D40. The whole list: App
+       Sandbox on, and the one entitlement Virtualization.framework checks
+       before it creates a VM. No network client or server entitlement, no
+       file entitlement, no JIT, no library-validation exception.
+       The M0 spike signs a second variant with only
+       com.apple.security.hypervisor (the user's D40 wording) to record which
+       one the framework needs; see scripts/mac-spike.sh. -->
+  <key>com.apple.security.app-sandbox</key>
+  <true/>
+  <key>com.apple.security.virtualization</key>
+  <true/>
+</dict>
+</plist>
