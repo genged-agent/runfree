@@ -1,9 +1,10 @@
 import fs from "node:fs";
 import net from "node:net";
-import os from "node:os";
 import path from "node:path";
 
 import { afterEach, beforeEach, expect, test } from "vitest";
+
+import { mkShortTmp } from "../../../../../tests/support/short-tmp.ts";
 
 import { runProjectdCallCommand } from "./command.ts";
 import { projectdPaths } from "./state.ts";
@@ -17,7 +18,7 @@ let root: string;
 let savedState: string | undefined;
 
 beforeEach(() => {
-  root = fs.mkdtempSync(path.join(os.tmpdir(), "rf-pdcall-"));
+  root = mkShortTmp("rf-pdcall-");
   savedState = process.env.XDG_STATE_HOME;
   process.env.XDG_STATE_HOME = root;
 });
@@ -34,7 +35,10 @@ test("a vm folder that is not 0700 is refused before the socket is connected", a
   fs.chmodSync(paths.vmDir, 0o755);
   let connected = 0;
   const planted = net.createServer((socket) => { connected += 1; socket.destroy(); });
-  await new Promise<void>((resolve) => planted.listen(paths.socket, resolve));
+  await new Promise<void>((resolve, reject) => {
+    planted.once("error", reject);
+    planted.listen(paths.socket, resolve);
+  });
   try {
     await expect(runProjectdCallCommand({ project: HASH })).rejects.toThrow(/mode 0755, not 0700/);
     await new Promise((resolve) => setTimeout(resolve, 50));

@@ -6,6 +6,8 @@ import { Duplex } from "node:stream";
 
 import { describe, expect, test } from "vitest";
 
+import { secondLoopbackIsLocal } from "../../../../../tests/support/loopback.ts";
+
 import { type IngressListener, type IngressListenerOptions, IngressPortInUse, listenIngress } from "../ingress.ts";
 import { ForwardTable, type ForwardTableDeps } from "./forwards.ts";
 
@@ -150,13 +152,15 @@ describe("ForwardTable", () => {
       c.on("error", reject);
     });
     expect(echoed).toBe("HI");
-    // Not reachable on another address of this host.
-    const other = await new Promise<string>((resolve) => {
-      const c = net.connect({ port: free, host: "127.0.0.2" });
-      c.on("connect", () => { resolve("connected"); c.destroy(); });
-      c.on("error", (e: NodeJS.ErrnoException) => resolve(e.code ?? "error"));
-    });
-    expect(other).not.toBe("connected");
+    // Not reachable on another address of this host (skipped where 127.0.0.2 is not local: macOS without an lo0 alias).
+    if (await secondLoopbackIsLocal()) {
+      const other = await new Promise<string>((resolve) => {
+        const c = net.connect({ port: free, host: "127.0.0.2" });
+        c.on("connect", () => { resolve("connected"); c.destroy(); });
+        c.on("error", (e: NodeJS.ErrnoException) => resolve(e.code ?? "error"));
+      });
+      expect(other).not.toBe("connected");
+    }
     await table.endSession(KEY_A);
     const after = await new Promise<string>((resolve) => {
       const c = net.connect(free, "127.0.0.1");

@@ -1,8 +1,9 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
+
+import { mkShortTmp } from "../../../../../tests/support/short-tmp.ts";
 
 import {
   assertVmFolder,
@@ -19,7 +20,7 @@ let root: string;
 const hash = "0123456789ab";
 
 beforeEach(() => {
-  root = fs.mkdtempSync(path.join(os.tmpdir(), "rf-pd-state-"));
+  root = mkShortTmp("rf-pd-state-");
 });
 afterEach(() => {
   fs.rmSync(root, { recursive: true, force: true });
@@ -93,7 +94,7 @@ describe("pid record and /proc start time", () => {
     expect(parseProcStartTime(`42 (node) S ${rest}`)).toBe("22");
   });
 
-  test("this process's start time reads from /proc", () => {
+  test.skipIf(process.platform !== "linux")("this process's start time reads from /proc", () => {
     const stat = fs.readFileSync(`/proc/${process.pid}/stat`, "utf8");
     expect(parseProcStartTime(stat)).toMatch(/^\d+$/);
   });

@@ -4,14 +4,14 @@
 
 import fs from "node:fs";
 import net from "node:net";
-import os from "node:os";
-import path from "node:path";
 import { Duplex } from "node:stream";
 
 import { parseLiveSessions, PROJECTD_PROTOCOL_VERSION } from "@runfree/runtime-contracts/projectd-api";
 import { SESSION_ELIGIBILITY_PATH, sessionFilePath } from "@runfree/runtime-contracts/session-file";
 import { MUX_SERVICES } from "@runfree/runtime-contracts/vm-mux-frames";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
+
+import { mkShortTmp } from "../../../../../tests/support/short-tmp.ts";
 
 import { Projectd, type ProjectdDeps } from "./daemon.ts";
 import { type AgentVmHandle, defaultSessionTableDeps, type SessionHooks, SessionTable } from "./sessions.ts";
@@ -154,7 +154,7 @@ async function until(check: () => boolean, what: string): Promise<void> {
 }
 
 beforeEach(() => {
-  root = fs.mkdtempSync(path.join(os.tmpdir(), "rfpds-"));
+  root = mkShortTmp("rfpds-");
   paths = projectdPaths("0123456789ab", { XDG_STATE_HOME: root });
   ensureVmFolder(paths, "linux");
   f = fakes();

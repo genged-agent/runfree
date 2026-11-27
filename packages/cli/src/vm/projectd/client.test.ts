@@ -2,11 +2,11 @@ import type { SpawnSyncReturns } from "node:child_process";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import net from "node:net";
-import os from "node:os";
-import path from "node:path";
 
 import { PROJECTD_PROTOCOL_VERSION } from "@runfree/runtime-contracts/projectd-api";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
+
+import { mkShortTmp } from "../../../../../tests/support/short-tmp.ts";
 
 import {
   ensureProjectd,
@@ -33,7 +33,7 @@ const uid = process.getuid?.() ?? 0;
 const HASH = "0123456789ab";
 
 beforeEach(() => {
-  root = fs.mkdtempSync(path.join(os.tmpdir(), "rfpc-"));
+  root = mkShortTmp("rfpc-");
   paths = projectdPaths(HASH, { XDG_STATE_HOME: root });
 });
 
@@ -77,7 +77,7 @@ async function fakeDaemon(answer?: (line: Record<string, unknown>) => Record<str
     });
     socket.on("error", () => {});
   });
-  await new Promise<void>((resolve) => server.listen(paths.socket, resolve));
+  await new Promise<void>((resolve, reject) => server.once("error", reject).listen(paths.socket, resolve));
   servers.push(server);
   return { lines };
 }
@@ -135,7 +135,7 @@ describe("connect and hello", () => {
       socket.once("data", () => socket.destroy());
       socket.on("error", () => {});
     });
-    await new Promise<void>((resolve) => server.listen(paths.socket, resolve));
+    await new Promise<void>((resolve, reject) => server.once("error", reject).listen(paths.socket, resolve));
     servers.push(server);
     expect(await connectProjectd(paths, "b")).toBeUndefined();
     expect(accepted).toBe(1);
@@ -176,7 +176,7 @@ describe("openStream (D29)", () => {
       });
       socket.on("error", () => {});
     });
-    await new Promise<void>((resolve) => server.listen(paths.socket, resolve));
+    await new Promise<void>((resolve, reject) => server.once("error", reject).listen(paths.socket, resolve));
     servers.push(server);
     return { raw };
   }

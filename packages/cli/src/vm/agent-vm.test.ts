@@ -653,7 +653,8 @@ describe("attach (WP3.3, review S3)", () => {
 });
 
 describe("defaultAgentVmDeps", () => {
-  test("alive: this process runs; an exited child (zombie or reaped) does not", async () => {
+  // `alive` reads /proc/<pid>/stat (Linux); the macOS check is owed with M1.
+  test.skipIf(process.platform !== "linux")("alive: this process runs; an exited child (zombie or reaped) does not", async () => {
     const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "rf-agent-vm-")));
     dirs.push(base);
     const deps = defaultAgentVmDeps({ paths: projectdPathsForVmDir(base, path.join(base, "vm")), uid, children: new ProjectdChildren(), log: () => {}, manifest: null });

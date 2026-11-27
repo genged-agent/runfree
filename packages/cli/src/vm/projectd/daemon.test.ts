@@ -1,11 +1,12 @@
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import net from "node:net";
-import os from "node:os";
 import path from "node:path";
 
 import { PROJECTD_MAX_REQUEST_BYTES, PROJECTD_PROTOCOL_VERSION } from "@runfree/runtime-contracts/projectd-api";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
+
+import { mkShortTmp } from "../../../../../tests/support/short-tmp.ts";
 
 import { ProjectdChildren } from "./children.ts";
 import { Projectd, type ProjectdDeps } from "./daemon.ts";
@@ -64,7 +65,7 @@ async function connect(): Promise<{ socket: net.Socket; send(line: string): void
 const hello = JSON.stringify({ v: PROJECTD_PROTOCOL_VERSION, op: "hello", build: "cli-build" });
 
 beforeEach(() => {
-  root = fs.mkdtempSync(path.join(os.tmpdir(), "rfpd-"));
+  root = mkShortTmp("rfpd-");
   paths = projectdPaths("0123456789ab", { XDG_STATE_HOME: root });
   ensureVmFolder(paths, "linux");
 });
@@ -111,7 +112,7 @@ describe("start side effects", () => {
   test("a leftover socket inode is unlinked and a fresh private socket bound; pid file and log written", async () => {
     // A socket inode nobody serves (libuv unlinks on close, so move it aside first).
     const stale = net.createServer();
-    await new Promise<void>((resolve) => stale.listen(paths.socket, resolve));
+    await new Promise<void>((resolve, reject) => stale.once("error", reject).listen(paths.socket, resolve));
     fs.renameSync(paths.socket, `${paths.socket}.keep`);
     await new Promise<void>((resolve) => stale.close(() => resolve()));
     fs.renameSync(`${paths.socket}.keep`, paths.socket);

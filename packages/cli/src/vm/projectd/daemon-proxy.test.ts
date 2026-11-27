@@ -5,14 +5,14 @@
 
 import fs from "node:fs";
 import net from "node:net";
-import os from "node:os";
-import path from "node:path";
 
 import { PROJECTD_PROTOCOL_VERSION } from "@runfree/runtime-contracts/projectd-api";
 import { APPROVALS_DECISIONS_DIR, APPROVALS_PENDING_DIR } from "@runfree/runtime-contracts/write-approvals";
 import { SESSION_ELIGIBILITY_PATH } from "@runfree/runtime-contracts/session-file";
 import { PROXY_VM_PATHS } from "@runfree/runtime-contracts/vm-control";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
+
+import { mkShortTmp } from "../../../../../tests/support/short-tmp.ts";
 
 import { Projectd, type ProjectdDeps } from "./daemon.ts";
 import type { DialerHandle } from "./proxy-net.ts";
@@ -29,7 +29,7 @@ let paths: ProjectdPaths;
 const daemons: Projectd[] = [];
 
 beforeEach(() => {
-  root = fs.mkdtempSync(path.join(os.tmpdir(), "rf-pd-proxy-"));
+  root = mkShortTmp("rf-pd-proxy-");
   paths = projectdPaths(HASH, { XDG_STATE_HOME: root });
   ensureVmFolder(paths, "linux", { uid });
 });

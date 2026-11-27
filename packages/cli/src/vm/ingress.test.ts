@@ -10,6 +10,8 @@ import { type Duplex, duplexPair } from "node:stream";
 import type { ProjectdLiveSession } from "@runfree/runtime-contracts/projectd-api";
 import { describe, expect, test, vi } from "vitest";
 
+import { secondLoopbackIsLocal } from "../../../../tests/support/loopback.ts";
+
 import { SESSION_MCP_CALLBACK_PORT_FILE } from "../runtime/probes.ts";
 import type { CapturedExec, ExecRequest } from "./exec-client.ts";
 import {
@@ -88,7 +90,8 @@ describe("listenIngress", () => {
     try {
       expect([l.host, l.port, l.agentPort]).toEqual([INGRESS_BIND_HOST, port, 8000]);
       // On Linux every 127/8 address is local: a wildcard bind would accept here.
-      expect(await refused("127.0.0.2", port)).toBe(true);
+      // Where 127.0.0.2 is not local (macOS without an lo0 alias) the bind address above is the proof.
+      if (await secondLoopbackIsLocal()) expect(await refused("127.0.0.2", port)).toBe(true);
       expect(await roundTrip("127.0.0.1", port, "hi")).toBe("HI");
     } finally {
       await l.close();
@@ -442,7 +445,8 @@ describe("startVncServer (x11vnc guest-detached through setsid, as uid 1000; D36
     await expect(startVncServer(slow.exec, VNC, noDelay)).rejects.toThrow(/x11vnc did not start on agent port 5901; it logs to \/tmp\/x11vnc-5901\.log/);
   });
 
-  test("VNC_LISTENING_SCRIPT reads /proc for real: a listener on the port passes, a free port fails", async () => {
+  // The script runs in the Linux guest; only a Linux host has the /proc it reads.
+  test.skipIf(process.platform !== "linux")("VNC_LISTENING_SCRIPT reads /proc for real: a listener on the port passes, a free port fails", async () => {
     // The guest runs it with Runfree's busybox; here the host's own printf, cat and grep stand in.
     const script = VNC_LISTENING_SCRIPT.replaceAll(`${GUEST_BUSYBOX} `, "");
     const holder = net.createServer().listen(0, "127.0.0.1");

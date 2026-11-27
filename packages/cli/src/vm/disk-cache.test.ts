@@ -66,8 +66,12 @@ function seedEntry(f: VmFolders, hex: string): void {
 
 const entries = (f: VmFolders) => fs.readdirSync(imagesDir(f.stateDir)).sort();
 
-/** Names that are not cache entries: never touched. */
-const NOT_ENTRIES = ["README", "notes.ext4", `${"a".repeat(63)}.ext4`, `${A.toUpperCase()}.ext4`, `${A}.ext4.bak`, `${A}.config`, `x${A}.ext4`, `${A}.qcow2`];
+/**
+ * Names that are not cache entries: never touched. The upper-case name uses a
+ * hash no fixture seeds, so it stays its own file on a case-insensitive file
+ * system (APFS by default).
+ */
+const NOT_ENTRIES = ["README", "notes.ext4", `${"a".repeat(63)}.ext4`, `${"d".repeat(64).toUpperCase()}.ext4`, `${A}.ext4.bak`, `${A}.config`, `x${A}.ext4`, `${A}.qcow2`];
 
 describe("removeProjectImageDisks (rebuild, destroy)", () => {
   test("removes every entry of this project; other names and another project's cache are untouched", () => {

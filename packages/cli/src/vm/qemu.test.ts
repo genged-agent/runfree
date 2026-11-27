@@ -1,17 +1,19 @@
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 
 import { afterEach, describe, expect, test } from "vitest";
+
+import { mkShortTmp } from "../../../../tests/support/short-tmp.ts";
 
 import { locateVmParts, parseVmPartsManifest } from "./assets.ts";
 import type { VmFolders } from "./confine.ts";
 import type { ConsoleFileDeps } from "./console.ts";
 import { DEFAULT_CONSOLE_FILE_DEPS } from "./console.ts";
 import { type QemuArgs, type QemuChild, type QemuStart, type QemuStartDeps, qemuArgv, startQemu, virtioSerialTransportArgs } from "./qemu.ts";
+import { unixSocketPathMax } from "./sockets.ts";
 
 const BASE: QemuArgs = {
   accel: "kvm",
@@ -143,7 +145,7 @@ describe("qemuArgv (VM-CF-3, S12)", () => {
   test.each<[string, Partial<QemuArgs>, RegExp]>([
     ["a comma in the transport folder (adds chardev options)", { transport: { dir: "/s/t,server=off" } }, /without commas/],
     ["a relative transport folder", { transport: { dir: "s/transport" } }, /absolute path/],
-    ["a transport socket path over the unix limit", { transport: { dir: `/${"d".repeat(103)}` } }, /108 bytes, over the 107-byte unix socket limit on linux.*XDG_STATE_HOME/],
+    ["a transport socket path over the unix limit", { transport: { dir: `/${"d".repeat(103)}` } }, new RegExp(`108 bytes, over the ${unixSocketPathMax(process.platform)}-byte unix socket limit on ${process.platform}.*XDG_STATE_HOME`)],
     ["a widening rftest value (S10)", { kernelArgs: ["rftest=oauthprobe"] }, /fail-only/],
     ["rftest=landlockonly (S10)", { kernelArgs: ["rftest=landlock-only"] }, /fail-only/],
     ["--test-landlock-only (S10)", { kernelArgs: ["--test-landlock-only"] }, /allowed set/],
@@ -184,7 +186,7 @@ class FakeChild extends EventEmitter {
 }
 
 async function setup() {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), "rf-qemu-"));
+  const base = mkShortTmp("rf-qemu-");
   dirs.push(base);
   // An installed release: `<prefix>/bin/runfree` and its parts folder.
   const prefix = path.join(base, "prefix");
