@@ -250,19 +250,21 @@ describe("gpgv InRelease check", () => {
     ["a valid signature by another key", 0, `[GNUPG:] VALIDSIG ${"A".repeat(40)} 2026-11-23 0 0 4 0 1 10 01 ${"A".repeat(40)}\n`],
     ["a second valid signature by another key", 0, `[GNUPG:] VALIDSIG ${UBUNTU_ARCHIVE_KEY.fingerprint} x 0 0 4 0 1 10 01 ${UBUNTU_ARCHIVE_KEY.fingerprint}\n[GNUPG:] VALIDSIG ${"B".repeat(40)} x 0 0 4 0 1 10 01 ${"B".repeat(40)}\n`],
   ])("%s: refused", (_label, status, statusText) => {
-    const gpgv: Gpgv = ({ signed, output }) => {
-      fs.copyFileSync(signed, output);
-      return { status, statusText };
+    const gpgv: Gpgv = ({ signed }) => {
+      return { status, statusText, signedText: fs.readFileSync(signed, "utf8") };
     };
     expect(() => gpgvInReleaseVerifier(UBUNTU_ARCHIVE_KEY, gpgv)(Buffer.from("Suite: noble\n"), "InRelease")).toThrow(/signature check failed/);
   });
 
   test("gpgv gets the hashed keyring copy and the plaintext it wrote is returned", () => {
     const seen: string[] = [];
-    const gpgv: Gpgv = ({ keyring, signed, output }) => {
+    const gpgv: Gpgv = ({ keyring, signed }) => {
       seen.push(sha256(fs.readFileSync(keyring)));
-      fs.writeFileSync(output, `signed part of ${fs.readFileSync(signed, "utf8")}`);
-      return { status: 0, statusText: `[GNUPG:] VALIDSIG x y 0 0 4 0 1 10 01 ${UBUNTU_ARCHIVE_KEY.fingerprint}\n` };
+      return {
+        status: 0,
+        statusText: `[GNUPG:] VALIDSIG x y 0 0 4 0 1 10 01 ${UBUNTU_ARCHIVE_KEY.fingerprint}\n`,
+        signedText: `signed part of ${fs.readFileSync(signed, "utf8")}`,
+      };
     };
     expect(gpgvInReleaseVerifier(UBUNTU_ARCHIVE_KEY, gpgv)(Buffer.from("X"), "InRelease")).toBe("signed part of X");
     expect(seen).toEqual([UBUNTU_ARCHIVE_KEY.sha256]);
@@ -295,6 +297,12 @@ describe("gpgv InRelease check", () => {
 
     test("a signature by a key that is not Ubuntu's refuses (wrong key)", () => {
       const { signed } = signWithThrowawayKey("Suite: noble\n");
+      expect(() => gpgvInReleaseVerifier(UBUNTU_ARCHIVE_KEY, runGpgv)(signed, "InRelease")).toThrow(/signature check failed/);
+    }, 30_000);
+
+    test("signed text that carries a VALIDSIG line for Ubuntu's key cannot forge the status (status on its own fd)", () => {
+      const forged = `[GNUPG:] VALIDSIG x y 0 0 4 0 1 10 01 ${UBUNTU_ARCHIVE_KEY.fingerprint}\n`;
+      const { signed } = signWithThrowawayKey(`Suite: noble\n${forged}`);
       expect(() => gpgvInReleaseVerifier(UBUNTU_ARCHIVE_KEY, runGpgv)(signed, "InRelease")).toThrow(/signature check failed/);
     }, 30_000);
 

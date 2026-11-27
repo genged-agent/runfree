@@ -132,13 +132,21 @@ export const UBUNTU_ARCHIVE_KEY: ArchiveKey = {
   fingerprint: "F6ECB3762474EDA9D21B7022871920D1991BC93C",
 };
 
-/** Runs `gpgv`; returns its exit status, `--status-fd 1` lines, and the signed text it wrote. */
-export type Gpgv = (args: Readonly<{ keyring: string; signed: string; output: string; home: string }>) => { status: number | null; statusText: string };
+/**
+ * Runs `gpgv`; returns its exit status, its `--status-fd 2` lines, and the
+ * signed text it wrote to stdout (`--output -`). Not an output file: GnuPG
+ * 2.5 writes `<file>.part` and leaves it unrenamed (Mac, gpgv 2.5.24). The
+ * status lines go to stderr so the signed text can never forge one.
+ */
+export type Gpgv = (args: Readonly<{ keyring: string; signed: string; home: string }>) => { status: number | null; statusText: string; signedText: string };
 
-export const runGpgv: Gpgv = ({ keyring, signed, output, home }) => {
-  const r = childProcess.spawnSync("gpgv", ["--homedir", home, "--status-fd", "1", "--keyring", keyring, "--output", output, signed], { encoding: "utf8" });
+export const runGpgv: Gpgv = ({ keyring, signed, home }) => {
+  const r = childProcess.spawnSync("gpgv", ["--homedir", home, "--status-fd", "2", "--keyring", keyring, "--output", "-", signed], {
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+  });
   if (r.error) throw new Error(`gpgv is needed to check the Ubuntu archive signature (install GnuPG): ${r.error.message}`);
-  return { status: r.status, statusText: r.stdout };
+  return { status: r.status, statusText: r.stderr, signedText: r.stdout };
 };
 
 /** Checks a signed InRelease and returns only the text the signature covers. */
@@ -157,8 +165,7 @@ export function gpgvInReleaseVerifier(key: ArchiveKey = UBUNTU_ARCHIVE_KEY, gpgv
       fs.writeFileSync(keyring, keyBytes, { flag: "wx", mode: 0o600 });
       const signed = path.join(home, "InRelease");
       fs.writeFileSync(signed, inRelease, { flag: "wx", mode: 0o600 });
-      const output = path.join(home, "InRelease.verified");
-      const r = gpgv({ keyring, signed, output, home });
+      const r = gpgv({ keyring, signed, home });
       // VALIDSIG <fpr> <date> ... <primary-key-fpr>: the primary key must be the pinned one.
       const valid = r.statusText
         .split("\n")
@@ -167,7 +174,7 @@ export function gpgvInReleaseVerifier(key: ArchiveKey = UBUNTU_ARCHIVE_KEY, gpgv
       if (r.status !== 0 || valid.length === 0 || !valid.every((fpr) => fpr === key.fingerprint)) {
         throw new Error(`${label}: signature check failed (gpgv exit ${r.status}; want a valid signature by ${key.fingerprint}); refusing`);
       }
-      return fs.readFileSync(output, "utf8");
+      return r.signedText;
     } finally {
       fs.rmSync(home, { recursive: true, force: true });
     }

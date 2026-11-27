@@ -110,11 +110,11 @@ function writeMockFetch(): string {
   const rustVersion = /^rust:(\d+\.\d+\.\d+)/.exec(lock.vm.images.rust.ref)?.[1] as string;
   const channelToml = `[pkg.rust-std.target.aarch64-unknown-linux-musl]\navailable = true\nurl = "${darwin.rustStd.url}"\nhash = "${darwin.rustStd.sha256}"\n`;
   const channel = { url: rustChannelUrl(rustVersion), toml: channelToml, sha: createHash("sha256").update(channelToml).digest("hex") };
-  // Fake gpgv: "verifies" by copying the signed file and reporting the pinned key.
+  // Fake gpgv: "verifies" by printing the signed file (`--output -`) and reporting the pinned key on stderr (`--status-fd 2`).
   fs.mkdirSync(path.join(tmp, "bin"));
   fs.writeFileSync(
     path.join(tmp, "bin", "gpgv"),
-    `#!/usr/bin/env bash\nset -eu\nwhile [ "$#" -gt 1 ]; do case "$1" in --output) out="$2"; shift 2 ;; *) shift ;; esac; done\ncp "$1" "$out"\necho "[GNUPG:] VALIDSIG ${UBUNTU_ARCHIVE_KEY.fingerprint} 2026-11-23 0 0 4 0 1 10 01 ${UBUNTU_ARCHIVE_KEY.fingerprint}"\n`,
+    `#!/usr/bin/env bash\nset -eu\nwhile [ "$#" -gt 1 ]; do shift; done\ncat "$1"\necho "[GNUPG:] VALIDSIG ${UBUNTU_ARCHIVE_KEY.fingerprint} 2026-11-23 0 0 4 0 1 10 01 ${UBUNTU_ARCHIVE_KEY.fingerprint}" >&2\n`,
     { mode: 0o755 },
   );
   const mockPath = path.join(tmp, "mock-fetch.mjs");

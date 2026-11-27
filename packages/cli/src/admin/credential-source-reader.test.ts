@@ -191,9 +191,13 @@ describe("runOwnedProvider bounds", () => {
     const pidFile = path.join(tmp, "pid");
     const provider = script("ignore-term-timeout", `trap '' TERM; echo $$ > '${pidFile}'; sleep 30`);
     const started = Date.now();
-    const run = await runOwnedProvider(provider, [], { env, timeoutMs: 300, maxBytes: 1024 }, watchLifetime(), tight);
+    // 1.5 s: room for the shell to set its trap and write the PID on a busy
+    // host (the Mac full suite missed it at 300 ms); without the PID the
+    // provider never ignored SIGTERM and the test proves nothing.
+    const run = await runOwnedProvider(provider, [], { env, timeoutMs: 1_500, maxBytes: 1024 }, watchLifetime(), tight);
     expect(run).toEqual({ kind: "timeout" });
-    expect(Date.now() - started).toBeLessThan(3_000);
+    expect(Date.now() - started).toBeLessThan(4_500);
+    expect(pidWritten(pidFile)).toBe(true);
     expect(await waitFor(() => processGone(readPid(pidFile)), 2_000)).toBe(true);
   });
 
