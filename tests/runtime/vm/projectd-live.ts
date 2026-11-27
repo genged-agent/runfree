@@ -45,7 +45,10 @@ import { type DialerLauncher, DialerSupervisor, ProxyNet } from "../../../packag
 import { defaultProxyVmDeps } from "../../../packages/cli/src/vm/projectd/proxy-vm.ts";
 import { type AgentVmLaunch, defaultSessionTableDeps, SessionTable } from "../../../packages/cli/src/vm/projectd/sessions.ts";
 import { ensureDialerFolder, ensureVmFolder, procStartTime, type ProjectdPaths, projectdPaths, projectdVmFolders } from "../../../packages/cli/src/vm/projectd/state.ts";
+import { connectThrough, parseHeaders, readHead } from "./connect-through.ts";
 import { devPartsManifest, installParts, REPO_ROOT, VM_FIXTURE_PREFIX, waitFor, waitForAsync } from "./fixture.ts";
+
+export { connectThrough };
 
 export const LIVE_BUILD = "live-proxy-path";
 const HARNESS = path.join(REPO_ROOT, "tests/runtime/vm/dialer-upstream.harness.ts");
@@ -374,41 +377,6 @@ export async function addSession(c: LiveClient, project: LiveProject, n: number)
  * answers 403 with `x-runfree-blocked` to a client that goes on anyway (curl -k).
  */
 export type Answer = { connect: string; trusted?: boolean; status?: number; headers: Record<string, string>; body: string; closed: boolean };
-
-function readHead(socket: net.Socket | tls.TLSSocket): Promise<{ head: string; rest: Buffer }> {
-  return new Promise((resolve) => {
-    let got = Buffer.alloc(0);
-    const onData = (d: Buffer) => {
-      got = Buffer.concat([got, d]);
-      const end = got.indexOf("\r\n\r\n");
-      if (end >= 0) {
-        socket.off("data", onData);
-        socket.pause();
-        resolve({ head: got.subarray(0, end).toString("latin1"), rest: got.subarray(end + 4) });
-      }
-    };
-    socket.on("data", onData);
-    socket.once("close", () => resolve({ head: got.toString("latin1"), rest: Buffer.alloc(0) }));
-  });
-}
-
-function parseHeaders(head: string): { status?: number; headers: Record<string, string> } {
-  const [line, ...rest] = head.split("\r\n");
-  const status = /^HTTP\/1\.[01] (\d{3})/.exec(line ?? "")?.[1];
-  const headers: Record<string, string> = {};
-  for (const h of rest) {
-    const i = h.indexOf(":");
-    if (i > 0) headers[h.slice(0, i).trim().toLowerCase()] = h.slice(i + 1).trim();
-  }
-  return { ...(status === undefined ? {} : { status: Number(status) }), headers };
-}
-
-/** `CONNECT authority` on an egress stream; the proxy's answer head. */
-export async function connectThrough(socket: net.Socket, authority: string): Promise<{ status?: number; headers: Record<string, string>; head: string }> {
-  socket.write(`CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n\r\n`);
-  const { head } = await readHead(socket);
-  return { ...parseHeaders(head), head };
-}
 
 /** One HTTPS request as the agent makes it: CONNECT, TLS with the project CA, then the request. */
 export async function agentRequest(
