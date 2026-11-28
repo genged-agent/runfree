@@ -95,13 +95,6 @@ import {
 // never skip what a changed runtime needs), so those cases are core; the
 // latency gate is a measurement and is extended.
 const coreTest = liveTierSelected("core") ? test : test.skip;
-// KNOWN-FAILING on Docker Desktop (tracked, Mac test-all at 77780e3): the
-// dead-owner case's setup crashes in startHeldPeers: the held peer exits 1
-// about 34 s in with "Docker failed to inspect the foreground session
-// container". Skipped there only, under investigation; remove once fixed.
-// TEST_RUN_KNOWN_FAILING=1 runs it anyway (for the diagnosis).
-const coreTestNotDockerDesktop =
-  process.env.TEST_RUNTIME_BACKEND === "docker-desktop" && process.env.TEST_RUN_KNOWN_FAILING !== "1" ? test.skip : coreTest;
 const extendedTest = liveTierSelected("extended") ? test : test.skip;
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
@@ -476,7 +469,7 @@ describe("launch latency: sub-second launch plan Phase B", () => {
     }
   }, TEST_TIMEOUT_MS);
 
-  coreTestNotDockerDesktop("a peer whose owner died is a warm peer miss: the launch validates fully, reconciles it away, and the warm path comes back", async () => {
+  coreTest("a peer whose owner died is a warm peer miss: the launch validates fully, reconciles it away, and the warm path comes back", async () => {
     let peers: HeldPeer[] = [];
     try {
       peers = await startHeldPeers(fixture, 1);
