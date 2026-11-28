@@ -130,3 +130,62 @@ describe("BootConsole guest end", () => {
     expect(ends).toEqual([]);
   });
 });
+
+describe("BootConsole second boot (VZ reboots a reset guest in place)", () => {
+  const SECOND = "[init] (a second [init] line after the boot proof)";
+
+  test("one boot: the proof line and ordinary output after it do not fire", () => {
+    const { c, ends, feed } = open(path.join(tmp(), "agent.console"));
+    feed("kernel noise\r\n[init] LOCKED\r\n", "image output\r\n not [init] at line start\r\n[init]no space\n", "x[init] mid-line\n");
+    expect(c.proof).toBe("locked");
+    expect(ends).toEqual([]);
+  });
+
+  test("a silent reset boots again: the second [init] line fires once, split across chunks, in the proof's chunk or later", () => {
+    for (const parts of [
+      ["[init] LOCKED\r\n[init] LOCKED\r\n"],
+      ["[init] LOCKED\n", "boot noise\r\n[in", "it", "] LOCKED\n", "[init] LOCKED\n"],
+      ["[init] LOCKED\n[in", "it] LOCK-FAILED proc\n"],
+    ]) {
+      const { ends, feed } = open(path.join(tmp(), "agent.console"));
+      feed(...parts);
+      expect(ends).toEqual([SECOND]);
+    }
+  });
+
+  test("BOOT-FAILED after the proof (the initramfs's own reset) ends the VM at once", () => {
+    const { c, ends, feed } = open(path.join(tmp(), "agent.console"));
+    feed("[init] LOCKED\n[init] BOOT-FAILED mount root\n");
+    expect(c.proof).toBe("locked");
+    expect(ends).toEqual([SECOND]);
+  });
+
+  test("a second boot after a failed first proof fires too", () => {
+    const { c, ends, feed } = open(path.join(tmp(), "agent.console"));
+    feed("[init] LOCK-FAILED proc\n[init] LOCKED\n");
+    expect(c.proof).toBe("not-locked");
+    expect(ends).toEqual([SECOND]);
+  });
+
+  test("still seen after the cap is reached", () => {
+    const { c, ends, feed } = open(path.join(tmp(), "agent.console"));
+    feed("[init] LOCKED\n");
+    c.push(Buffer.alloc(CONSOLE_CAP_BYTES + 10, "a"));
+    c.push(Buffer.from("\n[init] LOCKED\n"));
+    expect(ends).toEqual([SECOND]);
+  });
+
+  test("the proof line reached in the chunk that hits the cap: the rest of that chunk is watched", () => {
+    const { c, ends } = open(path.join(tmp(), "agent.console"));
+    c.push(Buffer.alloc(CONSOLE_CAP_BYTES - 20, "a"));
+    c.push(Buffer.from(`\n[init] LOCKED\n${"b".repeat(40)}\n[init] LOCKED\n`, "latin1"));
+    expect(c.proof).toBe("locked");
+    expect(ends).toEqual([SECOND]);
+  });
+
+  test("an end line and a second boot fire only once in all", () => {
+    const { ends, feed } = open(path.join(tmp(), "agent.console"));
+    feed("[init] LOCKED\nKernel panic - not syncing: x\n[init] LOCKED\n");
+    expect(ends).toEqual(["Kernel panic - not syncing"]);
+  });
+});

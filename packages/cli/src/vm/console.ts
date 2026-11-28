@@ -11,6 +11,14 @@
 // ends the VM at once (handover N3): with `-no-reboot` QEMU exits by itself,
 // but only after a long vhost-user teardown. A guest can print such a line
 // on purpose; that only ends its own VM, which it can already do.
+//
+// A second boot ends it too: any `[init] ` line after the boot proof. On VZ
+// (macOS) a guest reset reboots the VM in place (no -no-reboot; Mac spike
+// M0), and a reset that prints no end line would otherwise go unseen. The
+// initramfs prints `[init] ` only before the image runs, plus
+// `[init] BOOT-FAILED <step>` just before its own reset; image code that
+// prints such a line ends only its own VM. On QEMU (-no-reboot) a second
+// boot never happens.
 
 import fs from "node:fs";
 
@@ -57,6 +65,8 @@ export class BootConsole {
   #proofLine: string | undefined;
   #tail = "";
   #ended = false;
+  /** After the proof: the current line's first characters while they still spell `[init] `; undefined once they cannot. */
+  #againHead: string | undefined;
   readonly #onGuestEnd: (line: string) => void;
 
   private constructor(fd: number, deps: ConsoleFileDeps, onGuestEnd: (line: string) => void) {
@@ -97,14 +107,19 @@ export class BootConsole {
 
   /** Feed raw console bytes. */
   push(chunk: Buffer): void {
+    let afterProof = this.#proof === "pending" ? "" : chunk.toString("latin1");
     if (this.#left > 0 && this.#fd !== undefined) {
       const part = chunk.subarray(0, this.#left);
       this.#left -= part.length;
       this.#deps.write(this.#fd, part);
-      this.#readProof(part.toString("latin1"));
+      if (this.#proof === "pending") {
+        const text = chunk.toString("latin1");
+        const used = this.#readProof(part.toString("latin1"));
+        if (this.#proof !== "pending") afterProof = text.slice(used);
+      }
       if (this.#left <= 0) this.#deps.write(this.#fd, Buffer.from(CONSOLE_CAP_MARKER, "latin1"));
     }
-    // Watched past the cap too: a flood must not hide a reset or panic.
+    // Watched past the cap too: a flood must not hide a reset, panic or second boot.
     if (!this.#ended) {
       this.#tail = (this.#tail + chunk.toString("latin1")).slice(-END_TAIL_BYTES);
       const match = GUEST_END.exec(this.#tail);
@@ -113,6 +128,7 @@ export class BootConsole {
         this.#onGuestEnd(match[0]);
       }
     }
+    if (!this.#ended && afterProof !== "") this.#watchSecondBoot(afterProof);
   }
 
   close(): void {
@@ -122,9 +138,12 @@ export class BootConsole {
     this.#deps.close(fd);
   }
 
-  #readProof(text: string): void {
-    if (this.#proof !== "pending") return;
-    for (const ch of text.replace(/\r/g, "")) {
+  /** Reads the proof from `text`; returns how many characters of it were read (all, unless the proof line ended inside it). */
+  #readProof(text: string): number {
+    if (this.#proof !== "pending") return 0;
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i] as string;
+      if (ch === "\r") continue;
       if (ch === "\n") {
         const line = this.#line;
         const tooLong = this.#lineTooLong;
@@ -133,12 +152,33 @@ export class BootConsole {
         if (line.startsWith(INIT_PREFIX)) {
           this.#proofLine = line.slice(0, MAX_LINE_BYTES);
           this.#proof = !tooLong && line === `${INIT_PREFIX}LOCKED` ? "locked" : "not-locked";
-          return;
+          this.#againHead = "";
+          return i + 1;
         }
         continue;
       }
       if (this.#line.length < MAX_LINE_BYTES) this.#line += ch;
       else this.#lineTooLong = true;
+    }
+    return text.length;
+  }
+
+  /** Ends the VM on a line that starts with `[init] ` after the proof (a second boot). */
+  #watchSecondBoot(text: string): void {
+    for (const ch of text) {
+      if (ch === "\r") continue;
+      if (ch === "\n") {
+        this.#againHead = "";
+        continue;
+      }
+      if (this.#againHead === undefined) continue;
+      this.#againHead += ch;
+      if (this.#againHead === INIT_PREFIX) {
+        this.#ended = true;
+        this.#onGuestEnd(`${INIT_PREFIX}(a second [init] line after the boot proof)`);
+        return;
+      }
+      if (!INIT_PREFIX.startsWith(this.#againHead)) this.#againHead = undefined;
     }
   }
 }
