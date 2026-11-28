@@ -401,7 +401,8 @@ describe("foreground session-container start", () => {
     drifted[0].Image = `sha256:${"f".repeat(64)}`;
     const scenarios = [
       { result: { status: 0, stdout: JSON.stringify(drifted), stderr: "" }, error: /image id differs/i },
-      { result: { status: 1, stdout: "", stderr: "daemon unavailable" }, error: /failed to inspect/i },
+      { result: { status: 1, stdout: "", stderr: "daemon unavailable" }, error: /failed to inspect the foreground session container \(exit 1: daemon unavailable\)/ },
+      { result: { status: 124, stdout: "", stderr: "", timedOut: true }, error: /failed to inspect the foreground session container \(timed out after \d+ ms\)/ },
     ];
 
     for (const scenario of scenarios) {

@@ -89,7 +89,12 @@ export async function waitForRunningSessionContainerProof(
         timeout: Math.max(1, Math.ceil(remainingMs)),
       })
     ));
-    if (result.status !== 0) throw new Error("Docker failed to inspect the foreground session container");
+    if (result.status !== 0) {
+      const detail = result.timedOut
+        ? `timed out after ${Math.ceil(remainingMs)} ms`
+        : `exit ${result.status}${result.stderr.trim() ? `: ${result.stderr.trim().slice(0, 300)}` : ""}`;
+      throw new Error(`Docker failed to inspect the foreground session container (${detail})`);
+    }
     try {
       const proof = validateSessionContainerInspect(result.stdout, plan, { kind: "provisioning-running" });
       const afterInspect = currentSessionContainerForegroundCompletion(handle);
