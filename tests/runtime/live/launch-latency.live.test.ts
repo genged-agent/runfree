@@ -516,7 +516,21 @@ describe("launch latency: sub-second launch plan Phase B", () => {
       if (sleeper.run.pid === undefined) throw new Error("the peer's owner has no pid");
       // The host sleeps: the owner stops beating, and the proxy's own clock lapses its file.
       stoppedGroup = sleeper.run.pid;
-      process.kill(-stoppedGroup, "SIGSTOP");
+      // Stop it only while it holds no lifecycle lock: a stopped holder would
+      // make the asleep launch wait out its lock budget and refuse (seen once
+      // on Docker Desktop under full-suite load). A host sleep mid-hold is
+      // the lock's own concern, not this case's.
+      const project = fixture.runfree(["project-id"]);
+      const projectId = project.stdout.trim();
+      if (project.status !== 0 || !/^[a-f0-9]{12}$/u.test(projectId)) throw new Error(`could not read the project id: ${describeOutput(project.output)}`);
+      const lifecycleLock = path.join(fixture.env.XDG_STATE_HOME as string, "runfree", "projects", projectId, "runtime-lifecycle.lock");
+      const group = stoppedGroup;
+      await waitUntil(() => {
+        process.kill(-group, "SIGSTOP");
+        if (!fs.existsSync(lifecycleLock)) return true;
+        process.kill(-group, "SIGCONT");
+        return undefined;
+      }, 60_000, "the sleeping peer's owner to stop while it holds no lifecycle lock");
       await waitUntil(() => (fileActive() !== true ? true : undefined), 120_000, "the sleeping peer's session file to lapse");
       const asleep = launchClaudeTimed(fixture);
       const verdict = timing(asleep.output, "validation:warm-peer").at(-1) ?? "";
