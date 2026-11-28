@@ -9,7 +9,9 @@
 //       console               this boot's console file
 //       scratch/              0700, the agent QEMU's `/scratch` (rfconfine
 //                             `--scratch`): its snapshot=on layer, a `vl.*`
-//                             file QEMU unlinks at once (VM-AG-1, M1)
+//                             file QEMU unlinks at once (VM-AG-1, M1); on
+//                             macOS the image's APFS clone `disk-<n>.img`
+//                             (vz-launcher.ts), removed when rf-vz exits
 //
 // The folder is always a direct child of `vm/` with a name that cannot be the
 // proxy folder (`proxy`), the dialer folder or `projectd.sock`, so a session

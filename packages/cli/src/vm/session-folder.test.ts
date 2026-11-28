@@ -150,6 +150,20 @@ describe("gc: removes dead folders, never a live one", () => {
     expect(fs.readdirSync(vmDir)).toEqual([]);
     expect(gcSessionFolders(vmDir, new Set(), () => "c0ffee")).toEqual([]);
   });
+
+  test("a macOS session disk clone a crash left (scratch/disk-<n>.img) goes with its dead folder; a live one stays", () => {
+    const f = folders();
+    const live = f.claim(1);
+    fs.writeFileSync(path.join(live.path, "scratch", "disk-0.img"), "live", { mode: 0o600 });
+    fs.mkdirSync(path.join(vmDir, "s-4-aaaaaa", "scratch"), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(vmDir, "s-4-aaaaaa", "scratch", "disk-0.img"), "left by a crash", { mode: 0o600 });
+    expect(f.gc()).toEqual(["s-4-aaaaaa"]);
+    expect(fs.readdirSync(vmDir)).toEqual([live.name]);
+    expect(fs.readFileSync(path.join(live.path, "scratch", "disk-0.img"), "utf8")).toBe("live");
+    // Its own end: release removes the folder, clone included.
+    expect(f.release(live)).toBe("removed");
+    expect(fs.readdirSync(vmDir)).toEqual([]);
+  });
 });
 
 describe("guest-written trees (review F1): removal opens 000 folders, is budgeted, and never throws", () => {

@@ -20,12 +20,25 @@
 // one), and no option for a network device, a vsock device, a serial port
 // beyond the console, or a pre-connected socket (D30).
 //
-// Differences from QEMU the spec must settle in M1 (recorded, not solved
-// here): the framework has no `snapshot=on` disk layer (refused below), no
+// The framework has no `snapshot=on` disk layer. A `snapshot` disk (the
+// agent image, VM-AG-1) becomes a per-session APFS clone instead (M1):
+//
+//   <disk cache>/<image>  --clonefile-->  <session>/scratch/disk-<n>.img  (0600, rw)
+//
+// The clone shares the image's blocks until the guest writes, so it costs
+// what QEMU's throwaway layer costs, and the image itself is never written.
+// It is a clone or nothing: no full-copy fallback (a full copy of a
+// multi-GiB image per session is a disk and time cost the user never chose).
+// It goes when the helper exits; a clone left by a crash sits in a dead
+// session folder, which the session folder gc removes (session-folder.ts).
+//
+// Differences from QEMU still open in M1 (recorded, not solved here): no
 // QMP and so no `VSERPORT_CHANGE` (VM-MX-10), and no chardev reconnect of its
 // own (the helper's socket bridge provides one client at a time, VM-MX-11).
 
 import { spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
 import type { Readable } from "node:stream";
 
 import { CliError } from "../errors.ts";
@@ -54,7 +67,10 @@ export const VZ_KERNEL_BASE_ARGS: readonly string[] = Object.freeze([
 
 export type VzDisk = Readonly<{
   path: string;
-  /** `snapshot` is refused: the framework has no throwaway layer (M1: a per-session copy). */
+  /**
+   * `snapshot`: `VzLauncher.start` attaches a per-session APFS clone in its
+   * place, read-write; the argv itself refuses it (the framework has no layer).
+   */
   mode: "ro" | "rw" | "snapshot";
   /** The virtio-blk serial (`blockDeviceIdentifier`); the guest finds the disk by it (VM-PX-7). */
   serial?: string;
@@ -107,7 +123,7 @@ export function vzLauncherArgv(launcher: string, o: VzLaunchSpec): string[] {
     return ["--port", port, sock];
   });
   const disks = o.disks.flatMap((d) => {
-    if (d.mode === "snapshot") refuse("Virtualization.framework has no snapshot disk layer; the agent image disk needs a per-session copy first (phase M, M1)");
+    if (d.mode === "snapshot") refuse("Virtualization.framework has no snapshot disk layer; start the VM through VzLauncher, which attaches a per-session clone");
     if (d.mode !== "ro" && d.mode !== "rw") refuse(`bad disk mode ${String(d.mode)}`);
     if (d.serial !== undefined && !DISK_SERIAL.test(d.serial)) refuse(`bad disk serial ${JSON.stringify(d.serial)}`);
     return ["--disk", d.mode, d.serial ?? "-", plainPath("disk", d.path)];
@@ -143,6 +159,79 @@ export function vzLauncherArgv(launcher: string, o: VzLaunchSpec): string[] {
   ];
 }
 
+/** A `snapshot` disk's clone: `<scratch>/disk-<index>.img`, index in the spec's disk list. */
+export function vzSessionDiskPath(scratchDir: string, index: number): string {
+  return path.join(scratchDir, `disk-${index}.img`);
+}
+
+/** Errors that mean "this volume cannot clone here" (not APFS, or two volumes). */
+const CLONE_UNSUPPORTED = new Set(["ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EXDEV", "EINVAL"]);
+
+export type CopyFile = (src: string, dst: string, mode: number) => void;
+
+/**
+ * One APFS clone (`copyfile(3)` with COPYFILE_CLONE_FORCE, through libuv's
+ * COPYFILE_FICLONE_FORCE): never a full copy, never over an existing file
+ * (EXCL). The source must be a regular file and the target's folder a real
+ * 0700 folder of this user (the session's scratch/). The clone is checked
+ * (regular, one link, the image's size) and made 0600 through its own fd
+ * opened without following a link; a failed check removes it again.
+ */
+export function cloneSessionDisk(source: string, target: string, copy: CopyFile = fs.copyFileSync): void {
+  const fail = (message: string): never => refuse(`cannot make the session disk ${target}: ${message}`);
+  const src = fs.lstatSync(source, { throwIfNoEntry: false });
+  if (src === undefined || src.isSymbolicLink() || !src.isFile()) fail(`the image ${source} is not a regular file`);
+  const folder = path.dirname(target);
+  const dir = fs.lstatSync(folder, { throwIfNoEntry: false });
+  const uid = process.getuid?.();
+  if (dir === undefined || dir.isSymbolicLink() || !dir.isDirectory() || (uid !== undefined && dir.uid !== uid) || (dir.mode & 0o7777) !== 0o700) {
+    fail(`${folder} is not a private folder of this user`);
+  }
+  try {
+    copy(source, target, fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE_FORCE);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code ?? "";
+    if (code === "EEXIST") fail("a file is already there; a session disk is never reused");
+    if (CLONE_UNSUPPORTED.has(code)) {
+      fail(
+        `this volume cannot clone ${source} there (${code}). The session disk must be an APFS clone, so the image and the session folder must be on one APFS volume; Runfree does not fall back to a full copy`,
+      );
+    }
+    throw error;
+  }
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(target, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.nlink !== 1 || st.size !== (src as fs.Stats).size) fail("the clone is not a single-link regular file of the image's size");
+    fs.fchmodSync(fd, 0o600);
+  } catch (error) {
+    if (fd !== undefined) fs.closeSync(fd);
+    fd = undefined;
+    fs.rmSync(target, { force: true });
+    throw error;
+  }
+  fs.closeSync(fd);
+}
+
+export type SessionDiskDeps = Readonly<{
+  clone(source: string, target: string): void;
+  /** Never throws: what is left goes with the session folder (its removal or gc). */
+  remove(target: string): void;
+}>;
+
+export const DEFAULT_SESSION_DISK_DEPS: SessionDiskDeps = Object.freeze({
+  clone: (source: string, target: string) => cloneSessionDisk(source, target),
+  remove: (target: string) => {
+    try {
+      // unlink never follows a link: a swapped-in link is only unlinked.
+      fs.unlinkSync(target);
+    } catch {
+      // Left for the session folder's removal or gc.
+    }
+  },
+});
+
 export type VzChild = Readonly<{
   readonly stdout: Readable | null;
   readonly pid?: number | undefined;
@@ -158,6 +247,8 @@ export type VzLauncherDeps = Readonly<{
   consoleFile: ConsoleFileDeps;
   /** Grace after SIGTERM (the helper stops the VM) before SIGKILL. */
   stopGraceMs: number;
+  /** `snapshot` disks' clones; defaults to `DEFAULT_SESSION_DISK_DEPS`. */
+  sessionDisk?: SessionDiskDeps;
 }>;
 
 export const DEFAULT_VZ_LAUNCHER_DEPS: VzLauncherDeps = Object.freeze({
@@ -177,6 +268,8 @@ export type VzStart = Readonly<{
   initrd: string;
   /** This boot's console file; an older boot's file there is removed first. */
   consolePath: string;
+  /** Where `snapshot` disks get their clones: the session folder's `scratch/` (0700). */
+  scratchDir?: string;
 }> &
   Omit<VzLaunchSpec, "kernel" | "initrd">;
 
@@ -188,18 +281,46 @@ export class VzLauncher implements VmLauncher<VzStart> {
     this.#deps = deps;
   }
 
-  /** Host gate, part hashes and argv checks before the console file or any process exists. */
+  /**
+   * Host gate, part hashes and argv checks before any clone, console file or
+   * process exists; then the `snapshot` disks' clones, the console, the helper.
+   * The clones go when the helper exits, or at once if the start fails.
+   */
   start(o: VzStart): LaunchedVm {
     const d = this.#deps;
+    const diskDeps = d.sessionDisk ?? DEFAULT_SESSION_DISK_DEPS;
     assertVzSpikeHost(d.host, d.env, d.devSwitches);
     const [launcher, kernel, initrd] = verifyVmParts(o.parts, [VM_PART_VZ_LAUNCHER, o.kernel, o.initrd]);
-    const argv = vzLauncherArgv(launcher, { ...o, kernel, initrd });
+    const clones: { source: string; target: string }[] = [];
+    const disks = o.disks.map((disk, i): VzDisk => {
+      if (disk.mode !== "snapshot") return disk;
+      if (o.scratchDir === undefined) refuse("a snapshot disk needs a scratch folder for its per-session clone");
+      const target = vzSessionDiskPath(plainPath("scratch folder", o.scratchDir), i);
+      clones.push({ source: plainPath("disk", disk.path), target });
+      return { ...disk, path: target, mode: "rw" };
+    });
+    const argv = vzLauncherArgv(launcher, { ...o, kernel, initrd, disks });
+    const made: string[] = [];
+    const removeClones = (): void => {
+      for (const t of made.splice(0)) diskDeps.remove(t);
+    };
     let child: VzChild | undefined;
-    const bootConsole = BootConsole.create(o.consolePath, () => child?.kill("SIGKILL"), d.consoleFile);
+    let bootConsole: BootConsole;
+    try {
+      for (const c of clones) {
+        diskDeps.clone(c.source, c.target);
+        made.push(c.target);
+      }
+      bootConsole = BootConsole.create(o.consolePath, () => child?.kill("SIGKILL"), d.consoleFile);
+    } catch (error) {
+      removeClones();
+      throw error;
+    }
     try {
       child = d.spawn(argv);
     } catch (error) {
       bootConsole.close();
+      removeClones();
       throw error;
     }
     const started = child;
@@ -209,6 +330,7 @@ export class VzLauncher implements VmLauncher<VzStart> {
       started.once("close", () => {
         gone = true;
         bootConsole.close();
+        removeClones();
         resolve();
       });
     });

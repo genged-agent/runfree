@@ -12,7 +12,18 @@ import { locateVmParts, parseVmPartsManifest, VM_PART_AGENT_INITRD, VM_PART_KERN
 import type { ConsoleFileDeps } from "./console.ts";
 import { assertVzSpikeHost, VZ_SPIKE_ENV } from "./host-support.ts";
 import { vmLauncherKind } from "./launcher.ts";
-import { VZ_KERNEL_BASE_ARGS, type VzChild, VzLauncher, type VzLauncherDeps, type VzLaunchSpec, vzLauncherArgv } from "./vz-launcher.ts";
+import {
+  cloneSessionDisk,
+  DEFAULT_SESSION_DISK_DEPS,
+  type SessionDiskDeps,
+  VZ_KERNEL_BASE_ARGS,
+  type VzChild,
+  VzLauncher,
+  type VzLauncherDeps,
+  type VzLaunchSpec,
+  vzLauncherArgv,
+  vzSessionDiskPath,
+} from "./vz-launcher.ts";
 
 const DIR = "/Users/u/.local/state/runfree/projects/0123456789ab/vm/s-1-abcdef";
 const SPEC: VzLaunchSpec = {
@@ -269,5 +280,205 @@ describe("VzLauncher.start (the seam's start → console, transportSockets, stop
     child.stdout.write("Kernel panic - not syncing: Attempted to kill init!\n");
     await vm.exited;
     expect(child.signals).toEqual(["SIGKILL"]);
+  });
+});
+
+// ------------------------------------------------- snapshot disks (M1 clone)
+
+describe("snapshot disks: a per-session APFS clone in the session's scratch/ (VM-AG-1 on macOS)", () => {
+  const IMAGE = "/Users/u/.local/state/runfree/projects/0123456789ab/disks/img.ext4";
+  function withDisks(over: Partial<VzLauncherDeps> & { child?: FakeChild; failClone?: number } = {}) {
+    const calls: string[] = [];
+    let clones = 0;
+    const sessionDisk: SessionDiskDeps = {
+      clone: (s, t) => {
+        calls.push(`clone ${s} ${t}`);
+        clones++;
+        if (clones === over.failClone) throw new Error("clone failed");
+      },
+      remove: (t) => void calls.push(`remove ${t}`),
+    };
+    const { failClone: _f, ...rest } = over;
+    return { ...deps({ ...rest, sessionDisk }), calls };
+  }
+  const start = (parts: ReturnType<typeof darwinParts>["parts"], vmDir: string, more: object = {}) => ({
+    parts,
+    kernel: VM_PART_KERNEL_IMAGE,
+    initrd: VM_PART_AGENT_INITRD,
+    consolePath: `${vmDir}/console`,
+    kernelArgs: [],
+    memoryMiB: 512,
+    cpus: 1,
+    disks: [
+      { path: "/d/oauth.img", mode: "ro" as const, serial: "rf-oauth" },
+      { path: IMAGE, mode: "snapshot" as const },
+    ],
+    shares: [],
+    transport: { dir: vmDir },
+    scratchDir: `${vmDir}/scratch`,
+    ...more,
+  });
+
+  test("clones the image to scratch/disk-<index>.img before the helper starts, attaches the clone rw, removes it when the helper exits", async () => {
+    const { parts, base } = darwinParts();
+    const vmDir = `${base}/vm`;
+    const { d, spawned, child, calls } = withDisks();
+    const vm = new VzLauncher(d).start(start(parts, vmDir));
+    const clone = vzSessionDiskPath(`${vmDir}/scratch`, 1);
+    expect(clone).toBe(`${vmDir}/scratch/disk-1.img`);
+    expect(calls).toEqual([`clone ${IMAGE} ${clone}`]);
+    const argv = spawned[0] as string[];
+    expect(argv.join(" ")).toContain(`--disk ro rf-oauth /d/oauth.img --disk rw - ${clone}`);
+    expect(argv).not.toContain(IMAGE);
+    await vm.stop();
+    expect(child.signals).toEqual(["SIGTERM"]);
+    expect(calls).toEqual([`clone ${IMAGE} ${clone}`, `remove ${clone}`]);
+  });
+
+  test.each([
+    ["no scratch folder", { scratchDir: undefined }, /snapshot disk needs a scratch folder/],
+    ["a relative scratch folder", { scratchDir: "scratch" }, /scratch folder must be an absolute, normalized path/],
+    ["a bad kernel argument (argv checks come first)", { kernelArgs: ["console=ttyS0"] }, /kernel argument console is fixed/],
+  ])("refuses %s before any clone, console file or process", (_label, more, message) => {
+    const { parts, base } = darwinParts();
+    const { d, spawned, consoleFile, calls } = withDisks();
+    expect(() => new VzLauncher(d).start(start(parts, `${base}/vm`, more))).toThrow(message);
+    expect([calls, spawned, consoleFile.files.size]).toEqual([[], [], 0]);
+  });
+
+  test("the host gate refuses before any clone", () => {
+    const { parts, base } = darwinParts();
+    const { d, calls } = withDisks({ env: {} });
+    expect(() => new VzLauncher(d).start(start(parts, `${base}/vm`))).toThrow(/RUNFREE_VZ_SPIKE=1/);
+    expect(calls).toEqual([]);
+  });
+
+  test("a failed clone stops the start: clones made so far are removed, no console file, no process", () => {
+    const { parts, base } = darwinParts();
+    const vmDir = `${base}/vm`;
+    const { d, spawned, consoleFile, calls } = withDisks({ failClone: 2 });
+    const two = start(parts, vmDir, { disks: [{ path: IMAGE, mode: "snapshot" }, { path: `${IMAGE}2`, mode: "snapshot" }] });
+    expect(() => new VzLauncher(d).start(two)).toThrow(/clone failed/);
+    expect(calls).toEqual([`clone ${IMAGE} ${vmDir}/scratch/disk-0.img`, `clone ${IMAGE}2 ${vmDir}/scratch/disk-1.img`, `remove ${vmDir}/scratch/disk-0.img`]);
+    expect([spawned, consoleFile.files.size]).toEqual([[], 0]);
+  });
+
+  test("a failed spawn removes the clone", () => {
+    const { parts, base } = darwinParts();
+    const vmDir = `${base}/vm`;
+    const { d, calls } = withDisks({
+      spawn: () => {
+        throw new Error("spawn failed");
+      },
+    });
+    expect(() => new VzLauncher(d).start(start(parts, vmDir))).toThrow(/spawn failed/);
+    expect(calls).toEqual([`clone ${IMAGE} ${vmDir}/scratch/disk-1.img`, `remove ${vmDir}/scratch/disk-1.img`]);
+  });
+
+  test("a guest-end kill also removes the clone", async () => {
+    const { parts, base } = darwinParts();
+    const vmDir = `${base}/vm`;
+    const { d, child, calls } = withDisks({ child: new FakeChild(false) });
+    const vm = new VzLauncher(d).start(start(parts, vmDir));
+    child.stdout.write("Kernel panic - not syncing: x\n");
+    await vm.exited;
+    expect(calls.at(-1)).toBe(`remove ${vmDir}/scratch/disk-1.img`);
+  });
+});
+
+describe("cloneSessionDisk: a clone or nothing", () => {
+  function setup() {
+    const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "rf-vz-disk-")));
+    dirs.push(base);
+    const scratch = path.join(base, "scratch");
+    fs.mkdirSync(scratch, { mode: 0o700 });
+    fs.chmodSync(scratch, 0o700);
+    const image = path.join(base, "img.ext4");
+    fs.writeFileSync(image, "image-bytes", { mode: 0o444 });
+    return { base, scratch, image, target: path.join(scratch, "disk-0.img") };
+  }
+  const plainCopy = (src: string, dst: string): void => fs.copyFileSync(src, dst, fs.constants.COPYFILE_EXCL);
+
+  test("asks for a forced clone that never overwrites, then makes it 0600 (an injected copy stands in for the clone)", () => {
+    const { image, target } = setup();
+    const modes: number[] = [];
+    cloneSessionDisk(image, target, (s, t, m) => {
+      modes.push(m);
+      plainCopy(s, t);
+    });
+    expect(modes).toEqual([fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE_FORCE]);
+    expect(fs.statSync(target).mode & 0o777).toBe(0o600);
+    expect(fs.readFileSync(target, "utf8")).toBe("image-bytes");
+  });
+
+  test.each([["ENOTSUP"], ["EXDEV"], ["EOPNOTSUPP"]])("a volume that cannot clone (%s) is refused, naming APFS and no full-copy fallback; nothing is left", (code) => {
+    const { image, target } = setup();
+    const cannot = (): never => {
+      throw Object.assign(new Error(code), { code });
+    };
+    expect(() => cloneSessionDisk(image, target, cannot)).toThrow(/must be an APFS clone.*one APFS volume; Runfree does not fall back to a full copy/);
+    expect(fs.existsSync(target)).toBe(false);
+  });
+
+  test("an existing target is refused and left as it was (a session disk is never reused)", () => {
+    const { image, target } = setup();
+    fs.writeFileSync(target, "old", { mode: 0o600 });
+    expect(() => cloneSessionDisk(image, target, plainCopy)).toThrow(/already there; a session disk is never reused/);
+    expect(fs.readFileSync(target, "utf8")).toBe("old");
+  });
+
+  test("a linked or missing image, or a scratch folder that is a link, not 0700, or missing, is refused before any copy", () => {
+    const { base, scratch, image, target } = setup();
+    let copies = 0;
+    const counting = (s: string, t: string): void => {
+      copies++;
+      plainCopy(s, t);
+    };
+    const link = path.join(base, "link.ext4");
+    fs.symlinkSync(image, link);
+    expect(() => cloneSessionDisk(link, target, counting)).toThrow(/is not a regular file/);
+    expect(() => cloneSessionDisk(path.join(base, "none"), target, counting)).toThrow(/is not a regular file/);
+    fs.chmodSync(scratch, 0o755);
+    expect(() => cloneSessionDisk(image, target, counting)).toThrow(/is not a private folder of this user/);
+    fs.chmodSync(scratch, 0o700);
+    const linkedDir = path.join(base, "ldir");
+    fs.symlinkSync(scratch, linkedDir);
+    expect(() => cloneSessionDisk(image, path.join(linkedDir, "disk-0.img"), counting)).toThrow(/is not a private folder/);
+    expect(() => cloneSessionDisk(image, path.join(base, "nope", "disk-0.img"), counting)).toThrow(/is not a private folder/);
+    expect(copies).toBe(0);
+  });
+
+  test("a result that is not a single-link file of the image's size is removed and refused", () => {
+    const { base, image, target } = setup();
+    const other = path.join(base, "other");
+    expect(() =>
+      cloneSessionDisk(image, target, (s, t) => {
+        plainCopy(s, other);
+        fs.linkSync(other, t);
+      }),
+    ).toThrow(/not a single-link regular file/);
+    expect(fs.existsSync(target)).toBe(false);
+    expect(() => cloneSessionDisk(image, target, (_s, t) => fs.writeFileSync(t, "short"))).toThrow(/of the image's size/);
+    expect(fs.existsSync(target)).toBe(false);
+  });
+
+  test("a link put in place of the clone is refused (never followed) and only the link is removed", () => {
+    const { base, image, target } = setup();
+    const victim = path.join(base, "victim");
+    fs.writeFileSync(victim, "image-bytes", { mode: 0o644 });
+    expect(() => cloneSessionDisk(image, target, (_s, t) => fs.symlinkSync(victim, t))).toThrow();
+    expect(fs.existsSync(target)).toBe(false);
+    expect([fs.readFileSync(victim, "utf8"), fs.statSync(victim).mode & 0o777]).toEqual(["image-bytes", 0o644]);
+  });
+
+  test.skipIf(process.platform !== "darwin")("this Mac: a real APFS clone, 0600; writes to it leave the image untouched; remove is idempotent", () => {
+    const { image, target } = setup();
+    cloneSessionDisk(image, target);
+    expect(fs.statSync(target).mode & 0o777).toBe(0o600);
+    fs.writeFileSync(target, "guest-wrote");
+    expect(fs.readFileSync(image, "utf8")).toBe("image-bytes");
+    DEFAULT_SESSION_DISK_DEPS.remove(target);
+    DEFAULT_SESSION_DISK_DEPS.remove(target);
+    expect(fs.existsSync(target)).toBe(false);
   });
 });
