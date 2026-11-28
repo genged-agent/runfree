@@ -335,14 +335,23 @@ describe("VM crate lock check", () => {
 });
 
 describe("darwin-arm64 input refresh (plan phase M; S13)", () => {
-  type DarwinLock = { vm: { images: Record<string, { ref: string }>; debs: Record<string, Deb>; darwinArm64: { rustStd: { target: string; url: string; sha256: string }; debs: Record<string, Deb> } } };
+  type DarwinLock = {
+    images: Record<string, { ref: string }>;
+    vm: {
+      images: Record<string, { ref: string }>;
+      debs: Record<string, Deb>;
+      darwinArm64: { rustStd: { target: string; url: string; sha256: string }; bun: { target: string; url: string; sha256: string }; debs: Record<string, Deb> };
+    };
+  };
   const dlock = () => JSON.parse(lockText) as DarwinLock;
   const rustVersion = () => /^rust:(\d+\.\d+\.\d+)/.exec(dlock().vm.images.rust.ref)?.[1] as string;
   const channel = (url: string, hash: string, available = true) =>
     `manifest-version = "2"\n[pkg.rust-std.target.aarch64-unknown-linux-gnu]\navailable = true\nurl = "https://x/gnu.tar.gz"\nhash = "${sha("9")}"\n\n[pkg.rust-std.target.aarch64-unknown-linux-musl]\navailable = ${available}\nurl = "${url}"\nhash = "${hash}"\nxz_url = "${url.replace(".gz", ".xz")}"\nxz_hash = "${sha("8")}"\n\n[pkg.rust-std.target.x86_64-unknown-linux-musl]\navailable = true\n`;
 
-  /** The ports archive (arm64 indexes, same fake signature) plus the Rust channel manifest and its .sha256. */
-  function ports(debs: readonly Deb[], abi: string, kernelVersion: string, toml: string, published?: string): Fetch & { urls: string[] } {
+  const bunVersion = () => /^oven\/bun:(\d+\.\d+\.\d+)/.exec(dlock().images.bun?.ref ?? "")?.[1] as string;
+  const bunShasums = (aarch64: string) => `${sha("a")}  bun-linux-x64.zip\n${aarch64}  bun-linux-aarch64.zip\n${sha("b")}  bun-darwin-aarch64.zip\n`;
+  /** The ports archive (arm64 indexes, same fake signature), the Rust channel manifest and its .sha256, and the Bun release's SHASUMS256.txt. */
+  function ports(debs: readonly Deb[], abi: string, kernelVersion: string, toml: string, published?: string, bunText?: string): Fetch & { urls: string[] } {
     const meta = stanza({ package: "linux-image-generic", version: kernelVersion, filename: "pool/main/l/linux-meta/m.deb", sha256: sha("0") }, `linux-image-${abi}-generic, linux-modules-extra-${abi}-generic`);
     const body = gzipSync([...debs.map((d) => stanza(d)), meta].join("\n"));
     const release = (suite: string) =>
@@ -357,6 +366,7 @@ describe("darwin-arm64 input refresh (plan phase M; S13)", () => {
         if (packagesIndexUrls(ARM64_PORTS_ARCHIVE).includes(url)) return ok(body);
         if (url === chan) return ok(toml);
         if (url === `${chan}.sha256`) return ok(`${published ?? sha256(toml)}  channel-rust-${rustVersion()}.toml\n`);
+        if (url === `https://github.com/oven-sh/bun/releases/download/bun-v${bunVersion()}/SHASUMS256.txt`) return ok(bunText ?? bunShasums(dlock().vm.darwinArm64.bun.sha256));
         return { ok: false, status: 404, arrayBuffer: async () => new ArrayBuffer(0) };
       },
       { urls: [] as string[] },
@@ -381,7 +391,8 @@ describe("darwin-arm64 input refresh (plan phase M; S13)", () => {
 
   test("a newer arm64 kernel ABI moves image and modules together; a new rust-std hash is taken", async () => {
     const { l, d } = locked();
-    const index = ports([d.debs.busybox as Deb, ...arm64Kernel("6.8.0-160", "160")], "6.8.0-160", "6.8.0-160.160", channel(d.rustStd.url, sha("7")));
+    const others = ["busybox", "libc6", "libcapNg0", "utilLinux"].map((role) => d.debs[role] as Deb);
+    const index = ports([...others, ...arm64Kernel("6.8.0-160", "160")], "6.8.0-160", "6.8.0-160.160", channel(d.rustStd.url, sha("7")));
     const r = await refreshDarwinArm64Inputs(l as never, index, fakeVerify);
     expect(l.vm.darwinArm64.debs.kernelImage?.package).toBe("linux-image-6.8.0-160-generic");
     expect(l.vm.darwinArm64.debs.kernelModules?.version).toBe("6.8.0-160.160");
@@ -409,8 +420,29 @@ describe("darwin-arm64 input refresh (plan phase M; S13)", () => {
   test("an arm64 deb moving back to a lower version is refused (a replayed older index)", async () => {
     const { l, d, abi, toml } = locked();
     const old = { ...(d.debs.busybox as Deb), version: "1:1.36.1-6ubuntu3", filename: "pool/main/b/busybox/busybox-static_1.36.1-6ubuntu3_arm64.deb" };
-    const f = ports([d.debs.kernelImage as Deb, d.debs.kernelModules as Deb, old], abi, d.debs.kernelImage?.version as string, toml);
+    const rest = ["kernelImage", "kernelModules", "libc6", "libcapNg0", "utilLinux"].map((role) => d.debs[role] as Deb);
+    const f = ports([...rest, old], abi, d.debs.kernelImage?.version as string, toml);
     await expect(refreshDarwinArm64Inputs(l as never, f, fakeVerify)).rejects.toThrow(/would move back .*refusing/);
+    expect(l).toEqual(dlock());
+  });
+
+  test("the Bun linux-aarch64 zip of images.bun's release is pinned from its SHASUMS256.txt; a new hash is taken", async () => {
+    const { l, d, abi, toml } = locked();
+    const f = ports(Object.values(d.debs), abi, d.debs.kernelImage?.version as string, toml, undefined, bunShasums(sha("c")));
+    const r = await refreshDarwinArm64Inputs(l as never, f, fakeVerify);
+    expect(l.vm.darwinArm64.bun).toEqual({ target: "linux-aarch64", url: `https://github.com/oven-sh/bun/releases/download/bun-v${bunVersion()}/bun-linux-aarch64.zip`, sha256: sha("c") });
+    expect(r.changed).toEqual([`vm darwinArm64 bun ${bunVersion()} linux-aarch64`]);
+  });
+
+  test.each([
+    ["no line for the zip", `${sha("a")}  bun-linux-x64.zip\n`, /no line for bun-linux-aarch64.zip/],
+    ["two lines for the zip", `${sha("a")}  bun-linux-aarch64.zip\n${sha("d")}  bun-linux-aarch64.zip\n`, /more than one line for bun-linux-aarch64.zip/],
+    ["a release without SHASUMS256.txt", undefined, /Bun SHASUMS256.txt lookup failed .*HTTP 404/],
+  ])("a Bun SHASUMS256.txt with %s is refused before the lock changes", async (_label, text, message) => {
+    const { l, d, abi, toml } = locked();
+    const base = ports(Object.values(d.debs), abi, d.debs.kernelImage?.version as string, toml, undefined, text);
+    const f: Fetch = text === undefined ? async (url) => (url.endsWith("/SHASUMS256.txt") ? { ok: false, status: 404, arrayBuffer: async () => new ArrayBuffer(0) } : base(url)) : base;
+    await expect(refreshDarwinArm64Inputs(l as never, f, fakeVerify)).rejects.toThrow(message);
     expect(l).toEqual(dlock());
   });
 

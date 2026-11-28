@@ -32,7 +32,10 @@
 // `parts-darwin-arm64` stage, into dist/vm-parts-darwin-arm64/ by default.
 // It never writes the compiled-in manifest module (that module belongs to
 // the binary of the running target; `vm-parts-manifest.ts module --target
-// darwin-arm64` writes it for a darwin build), and it builds no proxy binary.
+// darwin-arm64` writes it for a darwin build). Its proxy binary is the same
+// proxy-build stage compiled for linux-arm64 (`proxyBinaryDockerfileLinuxArm64`)
+// against the Bun linux-aarch64 runtime pinned in `vm.darwinArm64.bun`,
+// checked by SHA-256 before its zip is written anywhere.
 
 import childProcess from "node:child_process";
 import { createHash } from "node:crypto";
@@ -43,6 +46,8 @@ import { VM_PART_PROXY_IMAGE, VM_PARTS_TARGET, type VmPartsManifest, type VmPart
 import { buildRuntime } from "./build-runtime.ts";
 import {
   assertOfflineDockerfile,
+  type BunRuntime,
+  DARWIN_ARM64_BUN_ZIP_MEMBER,
   checkDarwinArm64KernelConfig,
   checkKernelConfig,
   DARWIN_ARM64_DEB_ROLES,
@@ -54,7 +59,11 @@ import {
   kernelConfigMember,
   MANIFEST_MODULE_PATH,
   proxyBinaryDockerfile,
+  proxyBinaryDockerfileLinuxArm64,
+  PROXY_BINARY_ARM64_TARGET,
+  PROXY_CONTEXT_BUN_ARM64,
   PROXY_FETCH_STAGE,
+  readZipMember,
   readDebDataMember,
   parseVmPartInputs,
   recordVmPartsFolder,
@@ -79,6 +88,11 @@ export type Fetcher = (url: string) => Promise<{ ok: boolean; status: number; ar
  */
 export async function fetchCheckedDeb(deb: VmDeb, cacheDir: string, fetcher: Fetcher = fetch): Promise<string> {
   return fetchCheckedFile({ url: deb.url, sha256: deb.sha256, label: `${deb.package} ${deb.version}`, extension: "deb" }, cacheDir, fetcher);
+}
+
+/** The same check for the darwin-arm64 build's pinned Bun linux-aarch64 release zip. */
+export async function fetchCheckedBunRuntime(bun: BunRuntime, cacheDir: string, fetcher: Fetcher = fetch): Promise<string> {
+  return fetchCheckedFile({ url: bun.url, sha256: bun.sha256, label: `Bun ${bun.version} ${bun.target}`, extension: "zip" }, cacheDir, fetcher);
 }
 
 /** The same check for the darwin-arm64 build's pinned `rust-std` tarball. */
@@ -133,14 +147,20 @@ export function writeBuildContext(context: string, debFiles: Readonly<Record<VmD
 
 /**
  * The darwin-arm64 build context: crates, initramfs, the amd64 build-tool
- * debs (`debs/`), the arm64 debs (`debs-arm64/`) and the checked rust-std
- * tarball. No proxy binary.
+ * debs (`debs/`), the arm64 debs (`debs-arm64/`), the checked rust-std
+ * tarball and the arm64 proxy binary (`proxy-arm64/`).
  */
 export function writeDarwinArm64BuildContext(
   context: string,
-  files: Readonly<{ tools: Readonly<Record<(typeof DARWIN_ARM64_TOOL_ROLES)[number], string>>; arm64: Readonly<Record<DarwinArm64DebRole, string>>; rustStd: string }>,
+  files: Readonly<{
+    tools: Readonly<Record<(typeof DARWIN_ARM64_TOOL_ROLES)[number], string>>;
+    arm64: Readonly<Record<DarwinArm64DebRole, string>>;
+    rustStd: string;
+    proxyBinary: string;
+  }>,
 ): void {
-  for (const dir of ["debs", "debs-arm64", "rust-std"]) fs.mkdirSync(path.join(context, dir), { recursive: true });
+  for (const dir of ["debs", "debs-arm64", "rust-std", "proxy-arm64"]) fs.mkdirSync(path.join(context, dir), { recursive: true });
+  fs.copyFileSync(files.proxyBinary, path.join(context, "proxy-arm64", "runfree-proxy"));
   fs.copyFileSync(path.join(vmRuntimeRoot, "Dockerfile"), path.join(context, "Dockerfile"));
   fs.cpSync(path.join(vmRuntimeRoot, "initramfs"), path.join(context, "initramfs"), { recursive: true });
   const crates = path.join(vmRuntimeRoot, "crates");
@@ -156,14 +176,21 @@ export function writeDarwinArm64BuildContext(
   fs.copyFileSync(files.rustStd, path.join(context, "rust-std", "rust-std.tar.gz"));
 }
 
-/** The darwin-arm64 preflight: the same offline rule, and the arm64 kernel's built-in options. */
-export function preflightDarwinArm64Parts(inputs: DarwinArm64Inputs, files: Readonly<{ vmDockerfile: string; kernelModulesDeb: Buffer }>): void {
+/**
+ * The darwin-arm64 preflight: the same offline rule for the parts and the
+ * arm64 proxy binary Dockerfiles, and the arm64 kernel's built-in options.
+ * Returns the arm64 proxy binary Dockerfile.
+ */
+export function preflightDarwinArm64Parts(inputs: DarwinArm64Inputs, files: Readonly<{ vmDockerfile: string; proxyDockerfile: string; kernelModulesDeb: Buffer }>): string {
   assertOfflineDockerfile(files.vmDockerfile, "packages/vm-runtime/Dockerfile", VM_FETCH_STAGES);
+  const proxyDockerfile = proxyBinaryDockerfileLinuxArm64(files.proxyDockerfile);
+  assertOfflineDockerfile(proxyDockerfile, "the arm64 proxy binary Dockerfile (from packages/proxy/Dockerfile)", [PROXY_FETCH_STAGE]);
   const member = kernelConfigMember(inputs.kernelRelease);
   const label = `${inputs.debs.kernelModules.package} ${inputs.debs.kernelModules.version} (arm64)`;
   const config = readDebDataMember(files.kernelModulesDeb, member, label);
   if (config === undefined) throw new Error(`${label}: has no ${member}; cannot check the kernel config. Nothing was built`);
   checkDarwinArm64KernelConfig(config.toString("utf8"), `${label} ${member}`);
+  return proxyDockerfile;
 }
 
 export function darwinArm64DockerBuildArgv(inputs: DarwinArm64Inputs, context: string, out: string, noCache: boolean): string[] {
@@ -213,8 +240,13 @@ export function preflightVmParts(
   return proxyDockerfile;
 }
 
-/** Builds only the proxy binary, from the Docker proxy image's build stage, into `<out>/runfree-proxy`. */
-export function proxyBinaryBuildArgv(inputs: VmPartInputs, context: string, out: string, noCache: boolean): string[] {
+/**
+ * Builds only the proxy binary, from the Docker proxy image's build stage,
+ * into `<out>/runfree-proxy`: the linux-x64 one, or with
+ * `PROXY_BINARY_ARM64_TARGET` the linux-arm64 one. The builder platform is
+ * linux/amd64 either way: the arm64 binary is a cross-compile, not emulation.
+ */
+export function proxyBinaryBuildArgv(inputs: VmPartInputs, context: string, out: string, noCache: boolean, target = "proxy-binary"): string[] {
   return [
     "buildx",
     "build",
@@ -226,7 +258,7 @@ export function proxyBinaryBuildArgv(inputs: VmPartInputs, context: string, out:
     "--build-arg",
     `RUNFREE_BUN_IMAGE=${inputs.bunImage}`,
     "--target",
-    "proxy-binary",
+    target,
     "--output",
     `type=local,dest=${out}`,
     context,
@@ -277,12 +309,24 @@ function readVersion(): string {
   return (JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf8")) as { version: string }).version;
 }
 
-function buildProxyBinary(inputs: VmPartInputs, proxyDockerfile: string, work: string, noCache: boolean): string {
+function buildProxyBinary(
+  inputs: VmPartInputs,
+  proxyDockerfile: string,
+  work: string,
+  noCache: boolean,
+  arm64?: Readonly<{ bunRuntime: Buffer }>,
+): string {
   const context = fs.mkdtempSync(path.join(work, "proxy-context-"));
   const out = fs.mkdtempSync(path.join(work, "proxy-out-"));
   fs.cpSync(path.join(repoRoot, "dist/runtime/proxy"), context, { recursive: true });
   fs.writeFileSync(path.join(context, "Dockerfile"), proxyDockerfile);
-  const result = childProcess.spawnSync("docker", proxyBinaryBuildArgv(inputs, context, out, noCache), { stdio: "inherit" });
+  if (arm64 !== undefined) {
+    const bun = path.join(context, PROXY_CONTEXT_BUN_ARM64);
+    fs.mkdirSync(path.dirname(bun), { recursive: true });
+    fs.writeFileSync(bun, arm64.bunRuntime, { mode: 0o755 });
+  }
+  const argv = proxyBinaryBuildArgv(inputs, context, out, noCache, arm64 === undefined ? "proxy-binary" : PROXY_BINARY_ARM64_TARGET);
+  const result = childProcess.spawnSync("docker", argv, { stdio: "inherit" });
   fs.rmSync(context, { recursive: true, force: true });
   if (result.error) throw result.error;
   if (result.status !== 0) throw new Error(`docker build of the proxy binary failed (exit ${result.status})`);
@@ -401,17 +445,24 @@ async function buildDarwinArm64(out: string, reproducible: boolean, version: str
   const arm64 = {} as Record<DarwinArm64DebRole, string>;
   for (const role of DARWIN_ARM64_DEB_ROLES) arm64[role] = await fetchCheckedDeb(inputs.debs[role], cacheDir);
   const rustStd = await fetchCheckedRustStd(inputs.rustStd, path.join(repoRoot, "dist/vm-parts-cache/rust-std"));
-  preflightDarwinArm64Parts(inputs, {
+  const bunZip = await fetchCheckedBunRuntime(inputs.bun, path.join(repoRoot, "dist/vm-parts-cache/bun"));
+  const bunRuntime = readZipMember(fs.readFileSync(bunZip), DARWIN_ARM64_BUN_ZIP_MEMBER, `Bun ${inputs.bun.version} ${inputs.bun.target} zip`);
+  const proxyDockerfile = preflightDarwinArm64Parts(inputs, {
     vmDockerfile: fs.readFileSync(path.join(vmRuntimeRoot, "Dockerfile"), "utf8"),
+    proxyDockerfile: fs.readFileSync(path.join(repoRoot, "packages/proxy/Dockerfile"), "utf8"),
     kernelModulesDeb: fs.readFileSync(arm64.kernelModules),
   });
+  // dist/runtime/proxy: the context the Docker proxy image is built from.
+  buildRuntime();
   ensureBuilder(inputs.base);
   fs.mkdirSync(out, { recursive: true });
   const work = fs.mkdtempSync(path.join(out, ".work-"));
-  const once = (noCache: boolean): { dir: string; manifest: VmPartsManifest } => {
+  const once = (noCache: boolean): { dir: string; manifest: VmPartsManifest; proxyBinarySha256: string } => {
+    const proxyBinary = buildProxyBinary(inputs.base, proxyDockerfile, work, noCache, { bunRuntime });
+    const proxyBinarySha256 = createHash("sha256").update(fs.readFileSync(proxyBinary)).digest("hex");
     const context = fs.mkdtempSync(path.join(work, "context-"));
     const dir = fs.mkdtempSync(path.join(work, "out-"));
-    writeDarwinArm64BuildContext(context, { tools, arm64, rustStd });
+    writeDarwinArm64BuildContext(context, { tools, arm64, rustStd, proxyBinary });
     const result = childProcess.spawnSync("docker", darwinArm64DockerBuildArgv(inputs, context, dir, noCache), { stdio: "inherit" });
     fs.rmSync(context, { recursive: true, force: true });
     if (result.error) throw result.error;
@@ -419,12 +470,14 @@ async function buildDarwinArm64(out: string, reproducible: boolean, version: str
     childProcess.execFileSync("chmod", ["-R", "go-w", dir]);
     const manifest = recordVmPartsFolder(dir, version, "darwin-arm64");
     fs.writeFileSync(path.join(dir, "SHA256SUMS"), renderSha256Sums(manifest), { mode: 0o644 });
-    return { dir, manifest };
+    return { dir, manifest, proxyBinarySha256 };
   };
   try {
     const first = once(false);
     if (reproducible) {
-      const differ = compare(first.manifest, once(true).manifest);
+      const second = once(true);
+      const differ = compare(first.manifest, second.manifest);
+      if (first.proxyBinarySha256 !== second.proxyBinarySha256) differ.push("the arm64 proxy binary");
       if (differ.length > 0) {
         console.error(`darwin-arm64 VM parts build is not reproducible; these parts differ between two builds: ${differ.join(", ")}`);
         return 1;
@@ -439,6 +492,7 @@ async function buildDarwinArm64(out: string, reproducible: boolean, version: str
     fs.renameSync(first.dir, dest);
     fs.rmSync(old, { recursive: true, force: true });
     console.log(`darwin-arm64 VM parts for ${version} in ${dest}:\n${sizeReport(dest, first.manifest)}`);
+    console.log(`arm64 proxy binary in ${VM_PART_PROXY_IMAGE}: sha256:${first.proxyBinarySha256} (the proxyBuild label a darwin-arm64 manifest carries)`);
     console.log("compiled-in manifest not written (it belongs to the binary of the running target); the Mac spike reads SHA256SUMS");
     return 0;
   } finally {

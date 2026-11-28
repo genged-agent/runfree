@@ -37,22 +37,26 @@
 #                             link to gcc-14-base, which is not an input)
 # Regular files and folders only: links are copied as files.
 #
-# Second target, `parts-darwin-arm64` (plan phase M, M0; spec §18, D22): the
+# Second target, `parts-darwin-arm64` (plan phase M; spec §18, D22): the
 # arm64 guest parts for the Virtualization.framework launcher, built on the
 # same amd64 builder with no emulation. Inputs: `vm.darwinArm64` in the lock
-# (Ubuntu ports arm64 kernel and busybox debs, and the pinned toolchain's
-# `rust-std` for aarch64-unknown-linux-musl, linked by the toolchain's own
-# `rust-lld`), plus the amd64 cpio and zstd debs as build tools. Output:
+# (Ubuntu ports arm64 kernel, busybox, libc6, libcap-ng0 and util-linux
+# debs, and the pinned toolchain's `rust-std` for aarch64-unknown-linux-musl,
+# linked by the toolchain's own `rust-lld`), the amd64 cpio, zstd,
+# squashfs-tools and liblzo2 debs as build tools, and the arm64 proxy binary
+# (`proxy-arm64/runfree-proxy` in the context: build-vm-parts.ts compiles it
+# from the Docker proxy image's build stage with `--target=bun-linux-arm64`
+# and the pinned Bun linux-aarch64 runtime, D2, D25). Output:
 #   Image                     the Ubuntu arm64 kernel, gunzipped (the
 #                             framework's Linux boot loader takes no
 #                             compressed kernel); otherwise unchanged
 #   agent-initrd.cpio.gz      the same tree as linux-x64, arm64 binaries
 #   converter-initrd.cpio.gz  the same tree as linux-x64, arm64 binaries
-#   licenses/                 linux-image and busybox-static copyright files
+#   proxy.squashfs            the linux-x64 proxy image recipe, arm64 binaries
+#   licenses/                 the copyright file of each shipped package
 # No rfconfine (App Sandbox replaces it on macOS), no virtiofsd (the
-# framework serves virtiofs), no proxy image yet (phase M, M1). The
-# `parts` target never reads these stages, so the linux-x64 parts are
-# byte-identical with or without them.
+# framework serves virtiofs). The `parts` target never reads these stages,
+# so the linux-x64 parts are byte-identical with or without them.
 
 ARG RUNFREE_VM_RUST_IMAGE
 ARG RUNFREE_VM_UBUNTU_IMAGE
@@ -232,6 +236,51 @@ RUN --network=none set -eu \
  && if readelf -lW "${out}" | grep -q 'program interpreter'; then echo "vsockbridge (arm64) is not statically linked" >&2; exit 1; fi \
  && install -m 0755 "${out}" /out/vsockbridge
 
+# The arm64 proxy image tree (see `assemble-darwin-arm64` for the squash).
+# Loader at its Ubuntu arm64 path: /lib/ld-linux-aarch64.so.1 (the
+# interpreter the binaries name) links to aarch64-linux-gnu/, as in libc6.
+FROM ${RUNFREE_VM_UBUNTU_IMAGE} AS proxy-tree-darwin-arm64
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+COPY debs-arm64/ /debs-arm64/
+COPY --from=rust-arm64 /out/ /rust/
+RUN --network=none --mount=type=bind,source=proxy-arm64,target=/proxy-bin set -eu \
+ && umask 022 \
+ && for deb in busybox libc6 libcapNg0 utilLinux; do \
+      mkdir -p "/x/${deb}" && dpkg-deb -x "/debs-arm64/${deb}.deb" "/x/${deb}"; \
+    done \
+ && T=/proxy-tree \
+ && L=usr/lib/aarch64-linux-gnu \
+ && mkdir -p "$T/app/proxy" "$T/usr/bin" "$T/usr/local/bin" "$T/$L" \
+      "$T/proc" "$T/sys" "$T/dev" "$T/run" "$T/tmp" \
+ && ln -s usr/bin "$T/bin" && ln -s usr/bin "$T/sbin" && ln -s bin "$T/usr/sbin" \
+ && ln -s usr/lib "$T/lib" \
+ && install -m 0755 /proxy-bin/runfree-proxy "$T/app/proxy/runfree-proxy" \
+ && install -m 0755 /x/utilLinux/usr/bin/setpriv "$T/usr/bin/setpriv" \
+ && install -m 0755 /x/busybox/usr/bin/busybox "$T/usr/bin/busybox" \
+ && for applet in sh mount umount ip cat ls; do ln -s busybox "$T/usr/bin/${applet}"; done \
+ && install -m 0755 /rust/vsockbridge "$T/usr/local/bin/vsockbridge" \
+ && install -m 0755 "/x/libc6/${L}/ld-linux-aarch64.so.1" "$T/${L}/ld-linux-aarch64.so.1" \
+ && ln -s aarch64-linux-gnu/ld-linux-aarch64.so.1 "$T/usr/lib/ld-linux-aarch64.so.1" \
+ && for so in libc.so.6 libm.so.6 libpthread.so.0 libdl.so.2; do \
+      install -m 0644 "$(readlink -f "/x/libc6/${L}/${so}")" "$T/${L}/${so}"; \
+    done \
+ && install -m 0644 "$(readlink -f "/x/libcapNg0/${L}/libcap-ng.so.0")" "$T/${L}/libcap-ng.so.0"
+
+FROM ${RUNFREE_VM_RUST_IMAGE} AS proxy-check-darwin-arm64
+COPY --from=proxy-tree-darwin-arm64 /proxy-tree/ /proxy-tree/
+RUN --network=none set -eu \
+ && T=/proxy-tree \
+ && L=usr/lib/aarch64-linux-gnu \
+ && for f in app/proxy/runfree-proxy usr/bin/setpriv usr/bin/busybox usr/local/bin/vsockbridge $(cd "$T" && ls "$L"/*.so*); do \
+      readelf -hW "$T/$f" | grep -q 'Machine: *AArch64' || { echo "$f is not an AArch64 ELF" >&2; exit 1; }; \
+      interp="$(readelf -lW "$T/$f" | sed -n 's/.*Requesting program interpreter: \(.*\)]$/\1/p')"; \
+      if [ -n "$interp" ] && [ ! -e "$T$interp" ]; then echo "$f needs the loader $interp, which the image lacks" >&2; exit 1; fi; \
+      for lib in $(readelf -dW "$T/$f" | sed -n 's/.*(NEEDED).*\[\(.*\)\]$/\1/p'); do \
+        [ -e "$T/$L/$lib" ] || { echo "$f needs $lib, which the image lacks" >&2; exit 1; }; \
+      done; \
+    done \
+ && [ -n "$(readelf -lW "$T/app/proxy/runfree-proxy" | sed -n 's/.*Requesting program interpreter: \(.*\)]$/\1/p')" ]
+
 FROM ${RUNFREE_VM_UBUNTU_IMAGE} AS assemble-darwin-arm64
 ARG RUNFREE_VM_KERNEL_RELEASE
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
@@ -242,9 +291,12 @@ RUN --network=none set -eu \
  && test -n "${RUNFREE_VM_KERNEL_RELEASE}" \
  && dpkg-deb -x /debs/cpio.deb / \
  && dpkg-deb -x /debs/zstd.deb / \
+ && dpkg-deb -x /debs/liblzo2.deb / \
+ && dpkg-deb -x /debs/squashfsTools.deb / \
  && cpio --version >/dev/null \
  && zstd --version >/dev/null \
- && for deb in kernelImage kernelModules busybox; do \
+ && mksquashfs -version >/dev/null \
+ && for deb in kernelImage kernelModules busybox libc6 libcapNg0 utilLinux; do \
       mkdir -p "/x/${deb}" && dpkg-deb -x "/debs-arm64/${deb}.deb" "/x/${deb}"; \
     done
 
@@ -263,7 +315,7 @@ RUN --network=none set -eu \
  && test "$(dd if="$P/Image" bs=1 skip=56 count=4 2>/dev/null)" = "ARMd" \
  && chmod 0644 "$P/Image" \
  && test "$(od -An -tx1 -j18 -N2 /x/busybox/usr/bin/busybox | tr -d ' \n')" = "b700" \
- && for pkg in kernelImage:linux-image busybox:busybox-static; do \
+ && for pkg in kernelImage:linux-image busybox:busybox-static libc6:libc6 libcapNg0:libcap-ng0 utilLinux:util-linux; do \
       deb="${pkg%%:*}"; name="${pkg#*:}"; \
       copyright="$(find "/x/${deb}/usr/share/doc" -name copyright -type f | LC_ALL=C sort | head -n 1)"; \
       test -n "${copyright}" || { echo "no copyright file in ${deb}" >&2; exit 1; }; \
@@ -302,6 +354,21 @@ RUN --network=none set -eu \
       | cpio -o -H newc --reproducible --owner=0:0 --quiet) \
     | gzip -9 -n > /parts/converter-initrd.cpio.gz \
  && chmod 0644 /parts/converter-initrd.cpio.gz
+
+# The arm64 proxy VM image: the linux-x64 recipe (VM-PX-1, D32) with the
+# arm64 binaries and glibc. The tree is checked before it is squashed: the
+# builder cannot run the arm64 loader (`--list`, as linux-x64 does), so
+# `proxy-check-darwin-arm64` reads each ELF's interpreter and NEEDED entries
+# with readelf and refuses one the tree lacks, or a binary that is not
+# AArch64; `assemble-darwin-arm64` squashes only the tree that stage passed.
+COPY --from=proxy-check-darwin-arm64 /proxy-tree/ /proxy-tree/
+RUN --network=none set -eu \
+ && T=/proxy-tree \
+ && find "$T" -exec touch -h -d @0 {} + \
+ && mksquashfs "$T" /parts/proxy.squashfs -noappend -reproducible -mkfs-time 0 -all-time 0 -all-root \
+      -no-xattrs -comp zstd -Xcompression-level 19 -quiet >/dev/null \
+ && chmod 0644 /parts/proxy.squashfs \
+ && rm -rf "$T"
 
 FROM scratch AS parts-darwin-arm64
 COPY --from=assemble-darwin-arm64 /parts/ /

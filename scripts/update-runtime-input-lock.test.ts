@@ -43,7 +43,11 @@ function writeMockFetch(): string {
     vm: {
       images: Record<string, { ref: string }>;
       debs: Record<string, { package: string; version: string; filename: string; sha256: string }>;
-      darwinArm64: { rustStd: { url: string; sha256: string }; debs: Record<string, { package: string; version: string; filename: string; sha256: string }> };
+      darwinArm64: {
+        rustStd: { url: string; sha256: string };
+        bun: { url: string; sha256: string };
+        debs: Record<string, { package: string; version: string; filename: string; sha256: string }>;
+      };
     };
     images: Record<string, { ref: string }>;
     releaseArtifacts: {
@@ -110,6 +114,8 @@ function writeMockFetch(): string {
   const rustVersion = /^rust:(\d+\.\d+\.\d+)/.exec(lock.vm.images.rust.ref)?.[1] as string;
   const channelToml = `[pkg.rust-std.target.aarch64-unknown-linux-musl]\navailable = true\nurl = "${darwin.rustStd.url}"\nhash = "${darwin.rustStd.sha256}"\n`;
   const channel = { url: rustChannelUrl(rustVersion), toml: channelToml, sha: createHash("sha256").update(channelToml).digest("hex") };
+  // The Bun release's SHASUMS256.txt names the locked linux-aarch64 zip.
+  const bunShasums = { url: darwin.bun.url.replace(/[^/]+$/, "SHASUMS256.txt"), text: `${"1".repeat(64)}  bun-linux-x64.zip\n${darwin.bun.sha256}  bun-linux-aarch64.zip\n` };
   // Fake gpgv: "verifies" by printing the signed file (`--output -`) and reporting the pinned key on stderr (`--status-fd 2`).
   fs.mkdirSync(path.join(tmp, "bin"));
   fs.writeFileSync(
@@ -127,6 +133,7 @@ const inReleases = ${JSON.stringify(inReleases)};
 const armIndexUrls = ${JSON.stringify(packagesIndexUrls(ARM64_PORTS_ARCHIVE))};
 const armIndex = ${JSON.stringify(armBytes.toString("base64"))};
 const channel = ${JSON.stringify(channel)};
+const bunShasums = ${JSON.stringify(bunShasums)};
 
 globalThis.fetch = async (input, init = {}) => {
   const url = String(input);
@@ -150,6 +157,7 @@ globalThis.fetch = async (input, init = {}) => {
   }
   if (url === channel.url) return new Response(channel.toml, { status: 200 });
   if (url === channel.url + ".sha256") return new Response(channel.sha + "  channel.toml", { status: 200 });
+  if (url === bunShasums.url) return new Response(bunShasums.text, { status: 200 });
   throw new Error("unexpected fetch " + url);
 };
 `);

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { crc32, deflateRawSync } from "node:zlib";
 
 import { afterEach, describe, expect, test } from "vitest";
 
@@ -12,6 +13,7 @@ import {
   darwinArm64DockerBuildArgv,
   dockerBuildArgv,
   type Fetcher,
+  fetchCheckedBunRuntime,
   fetchCheckedDeb,
   fetchCheckedRustStd,
   preflightDarwinArm64Parts,
@@ -25,12 +27,16 @@ import {
   checkKernelConfig,
   checkVmPartsFolder,
   DARWIN_ARM64_KERNEL_OPTIONS,
+  DARWIN_ARM64_SHIPPED_PACKAGE_ROLES,
   parseDarwinArm64Inputs,
   dockerfileStages,
   kernelConfigMember,
   proxyBinaryDockerfile,
+  proxyBinaryDockerfileLinuxArm64,
+  PROXY_BINARY_ARM64_TARGET,
   PROXY_FETCH_STAGE,
   readDebDataMember,
+  readZipMember,
   VM_SHIPPED_PACKAGE_ROLES,
   parseSha256Sums,
   parseVmPartInputs,
@@ -265,7 +271,10 @@ describe("parts Dockerfile (review S6)", () => {
   })();
 
   test("only the vendor stage runs with network; every other RUN has --network=none", () => {
-    expect(stages.map((s) => s.name)).toEqual(["vendor", "rust", "assemble", "parts", "rust-arm64", "assemble-darwin-arm64", "parts-darwin-arm64"]);
+    expect(stages.map((s) => s.name)).toEqual([
+      "vendor", "rust", "assemble", "parts",
+      "rust-arm64", "proxy-tree-darwin-arm64", "proxy-check-darwin-arm64", "assemble-darwin-arm64", "parts-darwin-arm64",
+    ]);
     const vendor = stages.find((s) => s.name === "vendor");
     expect(vendor?.runs).toEqual(["RUN cargo vendor --locked --versioned-dirs /vendor > /cargo-vendor.toml"]);
     const later = stages.filter((s) => s.name !== "vendor").flatMap((s) => s.runs);
@@ -487,7 +496,16 @@ describe("darwin-arm64 guest parts (plan phase M, M0; spec §18, D22)", () => {
     ["an amd64 deb in an arm64 role", (l) => (l.vm.darwinArm64.debs.busybox.filename = l.vm.darwinArm64.debs.busybox.filename.replace("_arm64", "_amd64")), /arm64 pool file of busybox-static/],
     ["another busybox package", (l) => (l.vm.darwinArm64.debs.busybox.package = "busybox"), /must be busybox-static/],
     ["kernel modules of another version", (l) => (l.vm.darwinArm64.debs.kernelModules.version = "6.8.0-151.152"), /arm64 pool file|must equal/],
-    ["an extra role", (l) => (l.vm.darwinArm64.debs.libc6 = l.vm.debs.libc6), /unexpected vm.darwinArm64.debs.libc6/],
+    ["an extra role", (l) => (l.vm.darwinArm64.debs.virtiofsd = l.vm.debs.virtiofsd), /unexpected vm.darwinArm64.debs.virtiofsd/],
+    ["another libc package", (l) => (l.vm.darwinArm64.debs.libc6.package = "libc6-dev"), /must be libc6/],
+    ["no arm64 util-linux (setpriv)", (l) => delete l.vm.darwinArm64.debs.utilLinux, /missing vm.darwinArm64.debs.utilLinux/],
+    ["no Bun runtime", (l) => delete l.vm.darwinArm64.bun, /missing vm.darwinArm64.bun/],
+    ["a Bun runtime of another release than images.bun", (l) => (l.vm.darwinArm64.bun.url = l.vm.darwinArm64.bun.url.replace(/bun-v[\d.]+\//, "bun-v1.3.0/")), /Bun 1.3.0, but images.bun is Bun/],
+    ["a Bun runtime from another host", (l) => (l.vm.darwinArm64.bun.url = l.vm.darwinArm64.bun.url.replace("github.com/oven-sh", "github.com/evil")), /official github.com\/oven-sh\/bun release/],
+    ["a Bun runtime for another platform", (l) => (l.vm.darwinArm64.bun.url = l.vm.darwinArm64.bun.url.replace("linux-aarch64", "linux-x64")), /bun-linux-aarch64.zip url/],
+    ["a Bun runtime over http", (l) => (l.vm.darwinArm64.bun.url = l.vm.darwinArm64.bun.url.replace("https:", "http:")), /bun-linux-aarch64.zip url/],
+    ["a Bun runtime target other than linux-aarch64", (l) => (l.vm.darwinArm64.bun.target = "linux-x64"), /bun.target must be linux-aarch64/],
+    ["a Bun runtime without a hash", (l) => delete l.vm.darwinArm64.bun.sha256, /missing vm.darwinArm64.bun.sha256/],
     ["a rust-std of another Rust release", (l) => (l.vm.darwinArm64.rustStd.url = l.vm.darwinArm64.rustStd.url.replace(/rust-std-[\d.]+-/, "rust-std-1.99.0-")), /Rust 1.99.0, but vm.images.rust is Rust/],
     ["a rust-std of another target", (l) => (l.vm.darwinArm64.rustStd.url = l.vm.darwinArm64.rustStd.url.replace("aarch64-unknown-linux-musl", "aarch64-unknown-linux-gnu")), /not aarch64-unknown-linux-musl/],
     ["a rust-std from another host", (l) => (l.vm.darwinArm64.rustStd.url = l.vm.darwinArm64.rustStd.url.replace("static.rust-lang.org", "evil.example")), /static.rust-lang.org rust-std/],
@@ -522,11 +540,31 @@ describe("darwin-arm64 guest parts (plan phase M, M0; spec §18, D22)", () => {
   test("preflight: a bad arm64 kernel config or a networked arm64 compile refuses before any build; reclaim: the good one passes", () => {
     const inputs = parseDarwinArm64Inputs(lock());
     const deb = (config: string) => fakeDeb({ [kernelConfigMember(inputs.kernelRelease)]: config });
-    expect(() => preflightDarwinArm64Parts(inputs, { vmDockerfile, kernelModulesDeb: deb("CONFIG_VIRTIO_PCI=y\n") })).toThrow(/arm64.*lacks .*Nothing was built/);
+    const files = (o: Partial<{ vmDockerfile: string; proxyDockerfile: string; config: string }>) => ({
+      vmDockerfile: o.vmDockerfile ?? vmDockerfile,
+      proxyDockerfile: o.proxyDockerfile ?? proxyDockerfile,
+      kernelModulesDeb: deb(o.config ?? all),
+    });
+    expect(() => preflightDarwinArm64Parts(inputs, files({ config: "CONFIG_VIRTIO_PCI=y\n" }))).toThrow(/arm64.*lacks .*Nothing was built/);
     const online = vmDockerfile.replace(/RUN --network=none set -eu \\\n && T=aarch64-unknown-linux-musl/, "RUN set -eu \\\n && T=aarch64-unknown-linux-musl");
     expect(online).not.toBe(vmDockerfile);
-    expect(() => preflightDarwinArm64Parts(inputs, { vmDockerfile: online, kernelModulesDeb: deb(all) })).toThrow(/stage rust-arm64 runs with network/);
-    expect(() => preflightDarwinArm64Parts(inputs, { vmDockerfile, kernelModulesDeb: deb(all) })).not.toThrow();
+    expect(() => preflightDarwinArm64Parts(inputs, files({ vmDockerfile: online }))).toThrow(/stage rust-arm64 runs with network/);
+    const onlineCheck = vmDockerfile.replace(/(AS proxy-check-darwin-arm64\n[^\n]*\n)RUN --network=none /, "$1RUN ");
+    expect(onlineCheck).not.toBe(vmDockerfile);
+    expect(() => preflightDarwinArm64Parts(inputs, files({ vmDockerfile: onlineCheck }))).toThrow(/stage proxy-check-darwin-arm64 runs with network/);
+    // The arm64 proxy compile starts from the Docker image's build stage: a networked compile there is refused for arm64 too.
+    const onlineProxy = proxyDockerfile.replace("RUN --network=none set -eu", "RUN set -eu");
+    expect(() => preflightDarwinArm64Parts(inputs, files({ proxyDockerfile: onlineProxy }))).toThrow(/arm64 proxy binary Dockerfile.*stage proxy-build runs with network/);
+    expect(preflightDarwinArm64Parts(inputs, files({}))).toContain(`AS ${PROXY_BINARY_ARM64_TARGET}`);
+  });
+
+  test("the Bun linux-aarch64 zip is hashed against the lock before it is written", async () => {
+    const bun = { ...parseDarwinArm64Inputs(lock()).bun, sha256: sha("good zip") };
+    const cache = tmp();
+    const serve = (body: string): Fetcher => async () => ({ ok: true, status: 200, arrayBuffer: async () => new TextEncoder().encode(body).buffer as ArrayBuffer });
+    await expect(fetchCheckedBunRuntime(bun, cache, serve("evil zip"))).rejects.toThrow(/sha256 mismatch for Bun .* linux-aarch64.*nothing was written/);
+    expect(fs.readdirSync(cache)).toEqual([]);
+    expect(fs.readFileSync(await fetchCheckedBunRuntime(bun, cache, serve("good zip")), "utf8")).toBe("good zip");
   });
 
   test("the rust-std tarball is hashed against the lock before it is written", async () => {
@@ -556,12 +594,12 @@ describe("darwin-arm64 guest parts (plan phase M, M0; spec §18, D22)", () => {
     }
   });
 
-  test("the kernel is Ubuntu's arm64 vmlinuz gunzipped and checked for the arm64 Image magic; no rfconfine, virtiofsd or proxy image", () => {
+  test("the kernel is Ubuntu's arm64 vmlinuz gunzipped and checked for the arm64 Image magic; no rfconfine or virtiofsd", () => {
     const run = stageLines("assemble-darwin-arm64").find((r) => r.includes('"$P/Image"')) as string;
     expect(run).toMatch(/gzip -dc "\/x\/kernelImage\/boot\/vmlinuz-\$\{RUNFREE_VM_KERNEL_RELEASE\}" > "\$P\/Image"/);
     expect(run).toContain('test "$(dd if="$P/Image" bs=1 skip=56 count=4 2>/dev/null)" = "ARMd"');
-    const darwin = stageLines("assemble-darwin-arm64").join("\n");
-    expect(darwin).not.toMatch(/rfconfine|virtiofsd|proxy\.squashfs/);
+    const darwin = ["proxy-tree-darwin-arm64", "proxy-check-darwin-arm64", "assemble-darwin-arm64"].flatMap(stageLines).join("\n");
+    expect(darwin).not.toMatch(/rfconfine|virtiofsd/);
     expect(stageLines("rust-arm64").join("\n")).toMatch(/cargo build --release --locked --offline --target "\$\{T\}" -p vsockbridge/);
   });
 
@@ -571,14 +609,171 @@ describe("darwin-arm64 guest parts (plan phase M, M0; spec §18, D22)", () => {
     expect(assemble).not.toMatch(/arm64|aarch64/);
   });
 
+  const joined = (text: string) => text.replace(/\\\n/g, " ").split("\n").map((l) => l.trim()).filter((l) => l !== "" && !l.startsWith("#"));
+  const runOf = (stage: string, needle: string) => joined(vmDockerfile.slice(vmDockerfile.indexOf(`AS ${stage}\n`))).find((l) => l.includes(needle)) as string;
+
+  test("the arm64 proxy image: the linux-x64 squash step byte for byte, from the tree the check stage passed", () => {
+    const x64 = joined(vmDockerfile).find((l) => l.includes("/parts/proxy.squashfs")) as string;
+    const arm = runOf("assemble-darwin-arm64", "/parts/proxy.squashfs");
+    const squash = (run: string) => /mksquashfs "\$T" \/parts\/proxy\.squashfs [^&]*/.exec(run)?.[0];
+    expect(squash(arm)).toBeDefined();
+    expect(squash(arm)).toBe(squash(x64));
+    expect(arm).toMatch(/touch -h -d @0/);
+    const assemble = vmDockerfile.slice(vmDockerfile.indexOf("AS assemble-darwin-arm64\n"), vmDockerfile.indexOf("FROM scratch AS parts-darwin-arm64\n"));
+    expect(assemble).toContain("COPY --from=proxy-check-darwin-arm64 /proxy-tree/ /proxy-tree/");
+    expect(assemble).not.toMatch(/COPY --from=proxy-tree-darwin-arm64/);
+  });
+
+  test("the arm64 proxy tree holds what vm-entry runs at the linux-x64 paths, arm64 builds, and no firewall tools", () => {
+    const tree = runOf("proxy-tree-darwin-arm64", "/proxy-tree");
+    const x64 = joined(vmDockerfile).find((l) => l.includes("/parts/proxy.squashfs")) as string;
+    for (const step of [
+      'install -m 0755 /proxy-bin/runfree-proxy "$T/app/proxy/runfree-proxy"',
+      'install -m 0755 /x/utilLinux/usr/bin/setpriv "$T/usr/bin/setpriv"',
+      'install -m 0755 /x/busybox/usr/bin/busybox "$T/usr/bin/busybox"',
+      `install -m 0755 /rust/vsockbridge "$T${PROXY_VM_PATHS.bridge}"`,
+      'for applet in sh mount umount ip cat ls; do ln -s busybox "$T/usr/bin/${applet}"; done',
+      'mkdir -p "$T/app/proxy" "$T/usr/bin" "$T/usr/local/bin"',
+    ]) {
+      expect(x64).toContain(step.replace(' "$T/usr/local/bin"', ' "$T/usr/local/bin"'));
+      expect(tree).toContain(step);
+    }
+    expect(tree).toMatch(/^RUN --network=none --mount=type=bind,source=proxy-arm64,target=\/proxy-bin /);
+    expect(tree).toContain("L=usr/lib/aarch64-linux-gnu");
+    expect(tree).toContain('ln -s aarch64-linux-gnu/ld-linux-aarch64.so.1 "$T/usr/lib/ld-linux-aarch64.so.1"');
+    expect(tree).toContain("dpkg-deb -x \"/debs-arm64/${deb}.deb\"");
+    expect(tree).not.toMatch(/x86_64|\/debs\/|\bnft\b|nftables|iproute2|ca-certificates/);
+  });
+
+  test("the check stage refuses a non-AArch64 binary, a missing loader or a missing library before the squash", () => {
+    const check = runOf("proxy-check-darwin-arm64", "readelf");
+    expect(check).toMatch(/^RUN --network=none /);
+    expect(check).toMatch(/for f in app\/proxy\/runfree-proxy usr\/bin\/setpriv usr\/bin\/busybox usr\/local\/bin\/vsockbridge \$\(cd "\$T" && ls "\$L"\/\*\.so\*\)/);
+    expect(check).toContain("readelf -hW \"$T/$f\" | grep -q 'Machine: *AArch64' || { echo \"$f is not an AArch64 ELF\" >&2; exit 1; }");
+    expect(check).toContain('needs the loader $interp, which the image lacks');
+    expect(check).toContain('[ -e "$T/$L/$lib" ] || { echo "$f needs $lib, which the image lacks" >&2; exit 1; }');
+    // The proxy is glibc-linked: a binary with no interpreter means the wrong file.
+    expect(check).toMatch(/&& \[ -n "\$\(readelf -lW "\$T\/app\/proxy\/runfree-proxy"/);
+  });
+
+  test("D35: every shipped arm64 package has its copyright file in licenses/", () => {
+    const loop = runOf("assemble-darwin-arm64", "licenses/${name}.copyright");
+    const inputs = parseDarwinArm64Inputs(lock());
+    for (const role of DARWIN_ARM64_SHIPPED_PACKAGE_ROLES) {
+      expect(loop).toContain(`${role}:${role === "kernelImage" ? "linux-image" : inputs.debs[role].package}`);
+    }
+  });
+
   test("a darwin-arm64 parts folder records under its own target", () => {
     const dir = tmp();
-    for (const [n, c] of Object.entries({ Image: "k", "agent-initrd.cpio.gz": "a", "converter-initrd.cpio.gz": "c" })) fs.writeFileSync(path.join(dir, n), c);
+    for (const [n, c] of Object.entries({ Image: "k", "agent-initrd.cpio.gz": "a", "converter-initrd.cpio.gz": "c", "proxy.squashfs": "p" })) fs.writeFileSync(path.join(dir, n), c);
     const m = recordVmPartsFolder(dir, "0.7.0", "darwin-arm64");
     expect(m.target).toBe("darwin-arm64");
     fs.writeFileSync(path.join(dir, "SHA256SUMS"), renderSha256Sums(m));
     expect(checkVmPartsFolder(dir, "0.7.0", "darwin-arm64").parts).toEqual(m.parts);
     // The same folder is not a linux-x64 parts folder.
     expect(() => checkVmPartsFolder(dir, "0.7.0")).toThrow(/missing required part rfconfine/);
+    fs.rmSync(path.join(dir, "proxy.squashfs"));
+    fs.rmSync(path.join(dir, "SHA256SUMS"));
+    expect(() => recordVmPartsFolder(dir, "0.7.0", "darwin-arm64")).toThrow(/missing required part proxy.squashfs/);
+  });
+});
+
+describe("the arm64 proxy binary (D2, D25; plan phase M, M1)", () => {
+  const arm = proxyBinaryDockerfileLinuxArm64(proxyDockerfile);
+  const compileFlags = (text: string, out: string) =>
+    text.replace(/\\\n/g, " ").split("\n").flatMap((l) => [...l.matchAll(new RegExp(`bun build --compile ([^&]*?) main\\.js --outfile ${out.replace(/\//g, "\\/")}\\/runfree-proxy`, "g"))].map((m) => m[1]));
+
+  test("compiles from the Docker image's own build stage with its compile flags, plus only the arm64 target and the pinned runtime", () => {
+    expect(arm.startsWith(proxyBinaryDockerfile(proxyDockerfile).trimEnd())).toBe(true);
+    expect(dockerfileStages(arm).map((s) => s.name)).toEqual([PROXY_FETCH_STAGE, "proxy-build", "proxy-binary", "proxy-build-linux-arm64", PROXY_BINARY_ARM64_TARGET]);
+    expect(arm).toMatch(/^FROM proxy-build AS proxy-build-linux-arm64\nCOPY bun-linux-aarch64\/bun \/bun-linux-aarch64\/bun\n/m);
+    const [x64] = compileFlags(proxyDockerfile, "/out");
+    expect(x64).toBeDefined();
+    const want = `--target=bun-linux-arm64 --compile-executable-path /bun-linux-aarch64/bun ${x64}`;
+    expect(compileFlags(arm, "/out-arm64")).toEqual([want]);
+    expect(compileFlags(arm, "/check-arm64")).toEqual([want]);
+    expect(arm).toContain("cmp /out-arm64/runfree-proxy /check-arm64/runfree-proxy");
+    expect(arm).toContain(`test "$(od -An -tx1 -j18 -N2 /out-arm64/runfree-proxy | tr -d ' \\n')" = "b700"`);
+    expect(arm).toMatch(/^FROM scratch AS proxy-binary-linux-arm64\nCOPY --from=proxy-build-linux-arm64 \/out-arm64\/runfree-proxy \/runfree-proxy$/m);
+    expect(() => assertOfflineDockerfile(arm, "arm64 proxy", [PROXY_FETCH_STAGE])).not.toThrow();
+  });
+
+  test("builds on the amd64 builder (a cross-compile, no emulation) with the lock's Bun image", () => {
+    const inputs = parseVmPartInputs(lock());
+    expect(proxyBinaryBuildArgv(inputs, "/ctx", "/out", true, PROXY_BINARY_ARM64_TARGET)).toEqual([
+      "buildx", "build", "--builder", builderCreateArgv(inputs)[3], "--platform", "linux/amd64", "--no-cache",
+      "--build-arg", `RUNFREE_BUN_IMAGE=${inputs.bunImage}`, "--target", PROXY_BINARY_ARM64_TARGET, "--output", "type=local,dest=/out", "/ctx",
+    ]);
+  });
+
+  test.each([
+    ["no compile step to repeat", proxyDockerfile.replace(/ main\.js --outfile \/out\/runfree-proxy/, " main.ts --outfile /out/runfree-proxy"), /no `bun build --compile … main.js --outfile \/out\/runfree-proxy`/],
+    ["a compile that already picks a target", proxyDockerfile.replace("bun build --compile --external source-map main.js --outfile /out/runfree-proxy", "bun build --compile --target=bun-linux-x64 --external source-map main.js --outfile /out/runfree-proxy"), /cannot add its target/],
+  ])("a proxy Dockerfile with %s is refused", (_label, text, message) => {
+    expect(text).not.toBe(proxyDockerfile);
+    expect(() => proxyBinaryDockerfileLinuxArm64(text)).toThrow(message);
+  });
+});
+
+describe("readZipMember (the Bun release zip)", () => {
+  type Entry = { name: string; data: Buffer; method?: 0 | 8; mode?: number; crc?: number; size?: number };
+  /** A minimal zip writer: local headers, central directory, end record. */
+  function zip(entries: readonly Entry[]): Buffer {
+    const locals: Buffer[] = [];
+    const centrals: Buffer[] = [];
+    let offset = 0;
+    for (const e of entries) {
+      const method = e.method ?? 8;
+      const body = method === 8 ? deflateRawSync(e.data) : e.data;
+      const name = Buffer.from(e.name);
+      const crc = e.crc ?? crc32(e.data);
+      const size = e.size ?? e.data.length;
+      const local = Buffer.alloc(30);
+      local.writeUInt32LE(0x04034b50, 0);
+      local.writeUInt16LE(method, 8);
+      local.writeUInt32LE(crc, 14);
+      local.writeUInt32LE(body.length, 18);
+      local.writeUInt32LE(size, 22);
+      local.writeUInt16LE(name.length, 26);
+      const central = Buffer.alloc(46);
+      central.writeUInt32LE(0x02014b50, 0);
+      central.writeUInt16LE(method, 10);
+      central.writeUInt32LE(crc, 16);
+      central.writeUInt32LE(body.length, 20);
+      central.writeUInt32LE(size, 24);
+      central.writeUInt16LE(name.length, 28);
+      central.writeUInt32LE(((e.mode ?? 0o100755) << 16) >>> 0, 38);
+      central.writeUInt32LE(offset, 42);
+      locals.push(local, name, body);
+      centrals.push(central, name);
+      offset += 30 + name.length + body.length;
+    }
+    const cd = Buffer.concat(centrals);
+    const end = Buffer.alloc(22);
+    end.writeUInt32LE(0x06054b50, 0);
+    end.writeUInt16LE(entries.length, 8);
+    end.writeUInt16LE(entries.length, 10);
+    end.writeUInt32LE(cd.length, 12);
+    end.writeUInt32LE(offset, 16);
+    return Buffer.concat([...locals, cd, end]);
+  }
+  const bun = Buffer.from("\x7fELF arm64 bun ".repeat(1000));
+  const member = "bun-linux-aarch64/bun";
+
+  test.each([["deflated", 8], ["stored", 0]] as const)("reads the one %s member, byte for byte", (_label, method) => {
+    const z = zip([{ name: "bun-linux-aarch64/", data: Buffer.alloc(0), method: 0, mode: 0o40755 }, { name: member, data: bun, method }]);
+    expect(readZipMember(z, member, "zip").equals(bun)).toBe(true);
+  });
+
+  test.each<[string, Buffer, RegExp]>([
+    ["not a zip", Buffer.from("plain text, no end record".padEnd(64, ".")), /not a zip/],
+    ["no such member", zip([{ name: "bun-linux-x64/bun", data: bun }]), /has no bun-linux-aarch64\/bun/],
+    ["the member twice", zip([{ name: member, data: bun }, { name: member, data: Buffer.from("other") }]), /appears twice/],
+    ["a CRC-32 that does not match", zip([{ name: member, data: bun, crc: 1 }]), /CRC-32 does not match/],
+    ["a size that does not match", zip([{ name: member, data: bun, size: 5 }]), /bytes, the directory says 5/],
+    ["a link, not a file", zip([{ name: member, data: Buffer.from("/etc/passwd"), method: 0, mode: 0o120777 }]), /is not a regular file/],
+  ])("refuses %s", (_label, z, message) => {
+    expect(() => readZipMember(z, member, "zip")).toThrow(message);
   });
 });

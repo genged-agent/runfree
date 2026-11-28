@@ -14,6 +14,7 @@ import {
   VM_PART_CONVERTER_INITRD,
   VM_PART_KERNEL,
   VM_PART_KERNEL_IMAGE,
+  VM_PART_PROXY_IMAGE,
   VM_PART_RFCONFINE,
   VM_PART_RFLOCK,
   VM_PART_VIRTIOFSD,
@@ -254,19 +255,22 @@ describe("VM parts manifest shape", () => {
     expect(() => parseVmPartsManifest(m, "parts-manifest.json")).toThrow(message);
   });
 
-  test("darwin-arm64 (plan phase M): the guest parts are required; no rfconfine, virtiofsd or proxy image yet; the Mac helpers may be listed", () => {
+  test("darwin-arm64 (plan phase M): the guest parts and the arm64 proxy image are required; no rfconfine or virtiofsd; the Mac helpers may be listed", () => {
     const darwin = {
       Image: sha("arm64 kernel"),
       "agent-initrd.cpio.gz": sha("a"),
       "converter-initrd.cpio.gz": sha("c"),
+      "proxy.squashfs": sha("p"),
       "licenses/linux-image.copyright": sha("l"),
     };
-    expect(VM_REQUIRED_PARTS_BY_TARGET["darwin-arm64"]).toEqual([VM_PART_KERNEL_IMAGE, VM_PART_AGENT_INITRD, VM_PART_CONVERTER_INITRD]);
+    expect(VM_REQUIRED_PARTS_BY_TARGET["darwin-arm64"]).toEqual([VM_PART_KERNEL_IMAGE, VM_PART_AGENT_INITRD, VM_PART_CONVERTER_INITRD, VM_PART_PROXY_IMAGE]);
     const m = parseVmPartsManifest({ version: VERSION, target: "darwin-arm64", parts: darwin }, "darwin");
     expect(m.target).toBe("darwin-arm64");
     const withHelpers = { ...darwin, [VM_PART_VZ_LAUNCHER]: sha("vz"), [VM_PART_RFLOCK]: sha("lock") };
     expect(Object.keys(parseVmPartsManifest({ version: VERSION, target: "darwin-arm64", parts: withHelpers }, "darwin").parts)).toContain(VM_PART_VZ_LAUNCHER);
     const { Image: _kernel, ...noKernel } = darwin;
     expect(() => parseVmPartsManifest({ version: VERSION, target: "darwin-arm64", parts: noKernel }, "darwin")).toThrow(/missing required part Image/);
+    const { "proxy.squashfs": _proxy, ...noProxy } = darwin;
+    expect(() => parseVmPartsManifest({ version: VERSION, target: "darwin-arm64", parts: noProxy }, "darwin")).toThrow(/missing required part proxy.squashfs/);
   });
 });

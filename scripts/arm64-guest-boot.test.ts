@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
 
-import { KERNEL_BASE_ARGS } from "../packages/cli/src/vm/qemu.ts";
+import { KERNEL_BASE_ARGS, PROXY_VM_KERNEL_ARG } from "../packages/cli/src/vm/qemu.ts";
 import { VZ_KERNEL_BASE_ARGS } from "../packages/cli/src/vm/vz-launcher.ts";
 import { ARM64_GUEST_CMDLINE, arm64GuestQemuArgv } from "./arm64-guest-boot.ts";
 
@@ -25,6 +25,15 @@ describe("arm64 guest boot under qemu-system-aarch64 (plan phase M, M0; guest-im
     expect(joined).toContain("-nodefaults -no-user-config");
     expect(joined).toContain("-nic none");
     expect(joined).not.toMatch(/-netdev|virtio-net|vhost-vsock|vsock|-monitor|-qmp|-mon /);
+  });
+
+  test("the proxy boot: the image read-only, and rf.role=proxy after the shared arguments; the others stay read-write with the base line", () => {
+    const proxy = arm64GuestQemuArgv({ ...O, disk: "/p/proxy.squashfs", diskReadOnly: true, extraKernelArgs: [PROXY_VM_KERNEL_ARG] });
+    expect(proxy).toContain("id=d0,file=/p/proxy.squashfs,format=raw,if=none,readonly=on");
+    expect(proxy[proxy.indexOf("-append") + 1]).toBe([...ARM64_GUEST_CMDLINE, "rf.role=proxy"].join(" "));
+    const plain = arm64GuestQemuArgv(O);
+    expect(plain).toContain("id=d0,file=/w/a/disk.ext4,format=raw,if=none");
+    expect(plain[plain.indexOf("-append") + 1]).toBe(ARM64_GUEST_CMDLINE.join(" "));
   });
 
   test.each([["a relative kernel", { kernel: "Image" }], ["a comma in the folder (QEMU option injection)", { dir: "/w/a,server=off" }]])("refuses %s", (_label, change) => {

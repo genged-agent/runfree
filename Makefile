@@ -367,13 +367,15 @@ vm-parts-clean:
 	pnpm exec tsx scripts/vm-parts-manifest.ts module-empty
 	rm -rf dist/vm-parts dist/vm-parts-darwin-arm64
 
-# The darwin-arm64 guest parts (VM runtime plan phase M, M0; spec §18, D22): the
+# The darwin-arm64 guest parts (VM runtime plan phase M; spec §18, D22): the
 # Ubuntu arm64 kernel as the uncompressed Image Virtualization.framework
-# boots, and the agent and converter initramfs with aarch64 busybox and
-# vsockbridge, from `vm.darwinArm64` in the lock, on the same pinned amd64
-# builder (no emulation). Never writes the compiled-in manifest module: that
-# belongs to the binary of the running target. The Mac-built helpers (rf-vz,
-# rflock) are not made here; scripts/mac-spike.sh builds them on the Mac.
+# boots, the agent and converter initramfs with aarch64 busybox and
+# vsockbridge, and the arm64 proxy image (the proxy cross-compiled with
+# `--target=bun-linux-arm64` against the pinned Bun linux-aarch64 runtime),
+# from `vm.darwinArm64` in the lock, on the same pinned amd64 builder (no
+# emulation). Never writes the compiled-in manifest module: that belongs to
+# the binary of the running target. The Mac-built helpers (rf-vz, rflock)
+# are not made here; scripts/mac-spike.sh builds them on the Mac.
 vm-parts-darwin-arm64:
 	pnpm exec tsx scripts/build-vm-parts.ts --target darwin-arm64
 
@@ -383,8 +385,9 @@ vm-parts-darwin-arm64-reproducible:
 # Boots those parts under qemu-system-aarch64 (the official Ubuntu
 # qemu-system-arm package) with TCG and devices close to the framework's:
 # kernel lock line, the mux over the two named ports, exec in an aarch64
-# guest. Evidence for the guest image only: not macOS, framework, App Sandbox
-# or speed evidence. Opt-in; never part of a gate.
+# guest, and the arm64 proxy image to vm-entry's control `hello`. Evidence
+# for the guest image only: not macOS, framework, App Sandbox or speed
+# evidence. Opt-in; never part of a gate.
 test-vm-arm64-guest: vm-parts-darwin-arm64
 	pnpm exec tsx scripts/arm64-guest-boot.ts
 

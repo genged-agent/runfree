@@ -41,8 +41,11 @@ set -euo pipefail
 #               reclaim when the daemon dies
 #   M0-launchd  rf-vz started by launchd in the user's session boots
 #   M0-sunpath  this user's worst-case VM socket path fits 103 bytes
-# Not covered (needs M1 work first): the proxy VM itself and the dialer (no
-# arm64 proxy image yet), VSERPORT_CHANGE (no QMP on the framework).
+#   M1-proxy    the arm64 proxy image boots read-only under the framework
+#               (`rf.role=proxy`) to the arm64 proxy's `vm-entry`, whose
+#               control `hello` names the binary inside the image (D2)
+# Not covered (needs more M1 work): the dialer and the proxy VM lifecycle
+# (projectd on macOS), VSERPORT_CHANGE (no QMP on the framework).
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "${here}/.." && pwd)"
@@ -60,12 +63,15 @@ bundle() {
   [ -f "${parts}/SHA256SUMS" ] || die "no darwin-arm64 parts in ${parts}: run make vm-parts-darwin-arm64 first"
   (cd "${parts}" && sha256sum --quiet -c SHA256SUMS) || die "${parts} does not match its SHA256SUMS"
   command -v mkfs.ext4 >/dev/null 2>&1 || die "mkfs.ext4 not found (install e2fsprogs from your distribution)"
+  command -v unsquashfs >/dev/null 2>&1 || die "unsquashfs not found (install squashfs-tools from your distribution)"
   rm -rf "${out}"
   mkdir -p "${out}"
   cp -R "${parts}" "${out}/parts"
   mkfs.ext4 -q -F -E root_owner=0:0 "${out}/blank.ext4" 64M
   gzip -n -9 "${out}/blank.ext4"
-  (cd "${out}" && sha256sum blank.ext4.gz > BUNDLE.SHA256SUMS && sha256sum parts/SHA256SUMS >> BUNDLE.SHA256SUMS)
+  # The build label the proxy VM's hello must name: the binary inside the image (D2).
+  printf 'sha256:%s\n' "$(unsquashfs -cat "${out}/parts/proxy.squashfs" app/proxy/runfree-proxy | sha256sum | cut -d' ' -f1)" > "${out}/proxy-build"
+  (cd "${out}" && sha256sum blank.ext4.gz proxy-build > BUNDLE.SHA256SUMS && sha256sum parts/SHA256SUMS >> BUNDLE.SHA256SUMS)
   tar -C "${repo}/dist" -czf "${repo}/dist/mac-spike-bundle.tgz" mac-spike
   printf 'bundle: %s\n' "${repo}/dist/mac-spike-bundle.tgz"
   printf 'sha256: %s\n' "$(sha256sum "${repo}/dist/mac-spike-bundle.tgz" | cut -d' ' -f1)"
@@ -160,13 +166,14 @@ probe_variant() {
 }
 
 boot_vm() {
-  # boot_vm <variant> <vm dir> <initrd> <disk args...>; sets VM_PID
+  # boot_vm <variant> <vm dir> <initrd> <disk args...>; sets VM_PID.
+  # BOOT_EXTRA (optional) is appended to the kernel command line.
   local name="$1" vmdir="$2" initrd="$3"
   shift 3
   mkdir -p "${vmdir}"
   chmod 0700 "${vmdir}"
   "${W}/bin/${name}/rf-vz" boot --kernel "${PARTS_FOR_VARIANT}/Image" --initrd "${PARTS_FOR_VARIANT}/${initrd}" \
-    --cmdline "${cmdline}" --cpus 2 --memory-mib 1024 \
+    --cmdline "${cmdline}${BOOT_EXTRA:-}" --cpus 2 --memory-mib 1024 \
     --port rf.ctl "${vmdir}/ctl" --port rf.net "${vmdir}/net" "$@" \
     --console-log "${vmdir}/console" > "${vmdir}/stdout" 2> "${vmdir}/stderr" &
   VM_PID=$!
@@ -186,17 +193,18 @@ stop_vm() {
 }
 
 attach_checks() {
-  # attach_checks <label> <vm dir> <args...>: the shared guest checks (scripts/arm64-guest-boot.ts --attach)
-  local label="$1" vmdir="$2" line
+  # attach_checks <label> <vm dir> <args...>: the shared guest checks (scripts/arm64-guest-boot.ts --attach).
+  # ATTACH_ITEM (optional, default M0-mux) is the item the result lines name.
+  local label="$1" vmdir="$2" line item="${ATTACH_ITEM:-M0-mux}"
   shift 2
   (cd "${repo}" && pnpm exec tsx scripts/arm64-guest-boot.ts --attach "${vmdir}" "$@") > "${vmdir}/attach.txt" 2>&1 || true
   while IFS= read -r line; do
     case "${line}" in
-      "  PASS "*) note PASS M0-mux "${label}: ${line#  PASS }" ;;
-      "  FAIL "*) note FAIL M0-mux "${label}: ${line#  FAIL }" ;;
+      "  PASS "*) note PASS "${item}" "${label}: ${line#  PASS }" ;;
+      "  FAIL "*) note FAIL "${item}" "${label}: ${line#  FAIL }" ;;
     esac
   done < "${vmdir}/attach.txt"
-  grep -Eq '^  (PASS|FAIL) ' "${vmdir}/attach.txt" || note FAIL M0-mux "${label}: the attach client printed no result: $(tail -n 3 "${vmdir}/attach.txt" | tr '\n' ' ')"
+  grep -Eq '^  (PASS|FAIL) ' "${vmdir}/attach.txt" || note FAIL "${item}" "${label}: the attach client printed no result: $(tail -n 3 "${vmdir}/attach.txt" | tr '\n' ' ')"
 }
 
 converter_boot() {
@@ -360,6 +368,16 @@ run() {
     note FAIL M0-boot "agent guest did not lock: $(tr '\n' ' ' < "${vm}/stderr" | cut -c1-200)"
   fi
   stop_vm "${best} agent"
+
+  # The arm64 proxy image (VM-PX-11, D2): read-only, no root disk, `rf.role=proxy`.
+  vm="${W}/vms/proxy"
+  BOOT_EXTRA=" rf.role=proxy" boot_vm "${best}" "${vm}" agent-initrd.cpio.gz --disk ro - "${PARTS_FOR_VARIANT}/proxy.squashfs"
+  if wait_init_line "${vm}/console" 60 >/dev/null; then
+    ATTACH_ITEM=M1-proxy attach_checks "${best} proxy" "${vm}" --kind proxy --expect-build "$(cat "${B}/proxy-build")"
+  else
+    note FAIL M1-proxy "proxy VM did not lock: $(tr '\n' ' ' < "${vm}/stderr" | cut -c1-200)"
+  fi
+  stop_vm "${best} proxy"
 
   # SIGKILL of the launcher must not leave the VM running.
   vm="${W}/vms/kill"

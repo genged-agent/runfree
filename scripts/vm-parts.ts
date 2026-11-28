@@ -13,6 +13,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { crc32, inflateRawSync } from "node:zlib";
 
 import {
   isVmPartName,
@@ -183,21 +184,56 @@ export function parseVmPartInputs(lock: unknown): VmPartInputs {
 export const DARWIN_ARM64_KEY = "darwinArm64";
 export const VM_UBUNTU_PORTS_ARCHIVE = "https://ports.ubuntu.com/ubuntu-ports";
 export const DARWIN_ARM64_RUST_TARGET = "aarch64-unknown-linux-musl";
-export const DARWIN_ARM64_DEB_ROLES = ["kernelImage", "kernelModules", "busybox"] as const;
+/**
+ * The arm64 debs. libc6, libcap-ng0 and util-linux (for `setpriv`) go into
+ * the arm64 proxy image only, as their amd64 twins do on linux-x64.
+ */
+export const DARWIN_ARM64_DEB_ROLES = ["kernelImage", "kernelModules", "busybox", "libc6", "libcapNg0", "utilLinux"] as const;
 export type DarwinArm64DebRole = (typeof DARWIN_ARM64_DEB_ROLES)[number];
 /** Build tools from the linux-x64 inputs the darwin-arm64 build runs on its amd64 builder. */
-export const DARWIN_ARM64_TOOL_ROLES = ["cpio", "zstd"] as const satisfies readonly VmDebRole[];
+export const DARWIN_ARM64_TOOL_ROLES = ["cpio", "zstd", "squashfsTools", "liblzo2"] as const satisfies readonly VmDebRole[];
 /** The packages whose bytes ship in a darwin-arm64 part (D35 source assets from the cutover release on). */
-export const DARWIN_ARM64_SHIPPED_PACKAGE_ROLES = ["kernelImage", "busybox"] as const satisfies readonly DarwinArm64DebRole[];
+export const DARWIN_ARM64_SHIPPED_PACKAGE_ROLES = ["kernelImage", "busybox", "libc6", "libcapNg0", "utilLinux"] as const satisfies readonly DarwinArm64DebRole[];
+/** Fixed package per arm64 role; the kernel roles follow the kernel ABI. */
+const DARWIN_ARM64_FIXED_PACKAGE: Partial<Record<DarwinArm64DebRole, string>> = {
+  busybox: "busybox-static",
+  libc6: "libc6",
+  libcapNg0: "libcap-ng0",
+  utilLinux: "util-linux",
+};
 
 export type RustStd = Readonly<{ target: string; version: string; url: string; sha256: string }>;
+/**
+ * The official Bun linux-aarch64 release zip of the same Bun release as
+ * `images.bun`: the runtime `bun build --compile --target=bun-linux-arm64`
+ * embeds the arm64 proxy into, passed with `--compile-executable-path` so the
+ * compile fetches nothing (Bun would otherwise download it).
+ */
+export type BunRuntime = Readonly<{ target: string; version: string; url: string; sha256: string }>;
 export type DarwinArm64Inputs = Readonly<{
   /** The linux-x64 inputs this build shares: images, the builder and the amd64 build-tool debs. */
   base: VmPartInputs;
   kernelRelease: string;
   debs: Readonly<Record<DarwinArm64DebRole, VmDeb>>;
   rustStd: RustStd;
+  bun: BunRuntime;
 }>;
+export const DARWIN_ARM64_BUN_TARGET = "linux-aarch64";
+/** The one file the build takes from the Bun release zip. */
+export const DARWIN_ARM64_BUN_ZIP_MEMBER = `bun-${DARWIN_ARM64_BUN_TARGET}/bun`;
+const BUN_RUNTIME_URL = /^https:\/\/github\.com\/oven-sh\/bun\/releases\/download\/bun-v(\d+\.\d+\.\d+)\/bun-linux-aarch64\.zip$/;
+
+/** The official release zip of one Bun version for linux-aarch64. */
+export function bunRuntimeUrl(version: string): string {
+  return `https://github.com/oven-sh/bun/releases/download/bun-v${version}/bun-${DARWIN_ARM64_BUN_TARGET}.zip`;
+}
+
+/** `1.4.4` from `oven/bun:1.4.4-slim@sha256:…`. */
+export function bunImageVersion(bunImage: string): string {
+  const version = /^oven\/bun:(\d+\.\d+\.\d+)-slim@/.exec(bunImage)?.[1];
+  if (version === undefined) throw new Error("runtime input lock: images.bun.ref has no x.y.z Bun version");
+  return version;
+}
 
 function withoutKey(object: Record<string, unknown>, key: string): Record<string, unknown> {
   const { [key]: _dropped, ...rest } = object;
@@ -220,7 +256,7 @@ const RUST_STD_URL = /^https:\/\/static\.rust-lang\.org\/dist\/(\d{4}-\d{2}-\d{2
 export function parseDarwinArm64Inputs(lock: unknown): DarwinArm64Inputs {
   const base = parseVmPartInputs(lock);
   const vm = (lock as Record<string, Record<string, unknown>>).vm as Record<string, unknown>;
-  const d = record(vm[DARWIN_ARM64_KEY], `vm.${DARWIN_ARM64_KEY}`, ["ubuntuArchive", "rustStd", "debs"]);
+  const d = record(vm[DARWIN_ARM64_KEY], `vm.${DARWIN_ARM64_KEY}`, ["ubuntuArchive", "rustStd", "bun", "debs"]);
   const label = `vm.${DARWIN_ARM64_KEY}`;
   const archive = record(d.ubuntuArchive, `${label}.ubuntuArchive`, ["url", "suites", "components"]);
   if (archive.url !== VM_UBUNTU_PORTS_ARCHIVE) fail(`${label}.ubuntuArchive.url must be ${VM_UBUNTU_PORTS_ARCHIVE}`);
@@ -240,6 +276,19 @@ export function parseDarwinArm64Inputs(lock: unknown): DarwinArm64Inputs {
     url,
     sha256: string(std.sha256, `${label}.rustStd.sha256`, SHA256, "a 64-character lowercase sha256"),
   };
+  const b = record(d.bun, `${label}.bun`, ["target", "url", "sha256"]);
+  if (b.target !== DARWIN_ARM64_BUN_TARGET) fail(`${label}.bun.target must be ${DARWIN_ARM64_BUN_TARGET}`);
+  const bunUrl = string(b.url, `${label}.bun.url`, BUN_RUNTIME_URL, "the official github.com/oven-sh/bun release bun-linux-aarch64.zip url");
+  const bunVersion = (BUN_RUNTIME_URL.exec(bunUrl) as RegExpExecArray)[1] as string;
+  // The compile runs in the images.bun image: its bun must be the same release as the embedded runtime.
+  const imageBun = bunImageVersion(base.bunImage);
+  if (bunVersion !== imageBun) fail(`${label}.bun.url is Bun ${bunVersion}, but images.bun is Bun ${imageBun}; refresh both together`);
+  const bun: BunRuntime = {
+    target: DARWIN_ARM64_BUN_TARGET,
+    version: bunVersion,
+    url: bunUrl,
+    sha256: string(b.sha256, `${label}.bun.sha256`, SHA256, "a 64-character lowercase sha256"),
+  };
   const debsRaw = record(d.debs, `${label}.debs`, DARWIN_ARM64_DEB_ROLES);
   const debs = {} as Record<DarwinArm64DebRole, VmDeb>;
   for (const role of DARWIN_ARM64_DEB_ROLES) {
@@ -247,7 +296,8 @@ export function parseDarwinArm64Inputs(lock: unknown): DarwinArm64Inputs {
     const e = record(debsRaw[role], l, ["package", "version", "filename", "sha256"]);
     const pkg = string(e.package, `${l}.package`, /^[a-z0-9][a-z0-9.+-]*$/, "a package name");
     const version = string(e.version, `${l}.version`, DEB_VERSION, "an exact package version");
-    if (role === "busybox" && pkg !== "busybox-static") fail(`${l}.package must be busybox-static`);
+    const fixed = DARWIN_ARM64_FIXED_PACKAGE[role];
+    if (fixed !== undefined && pkg !== fixed) fail(`${l}.package must be ${fixed}`);
     if (role === "kernelImage" && !KERNEL_IMAGE.test(pkg)) fail(`${l}.package must be linux-image-<abi>-generic`);
     if (role === "kernelModules" && !KERNEL_MODULES.test(pkg)) fail(`${l}.package must be linux-modules-<abi>-generic`);
     const filename = string(e.filename, `${l}.filename`, debPoolFilename(pkg, version, "arm64"), `the arm64 pool file of ${pkg} ${version}`);
@@ -258,7 +308,7 @@ export function parseDarwinArm64Inputs(lock: unknown): DarwinArm64Inputs {
   if (KERNEL_MODULES.exec(debs.kernelModules.package)?.[1] !== abi) fail(`${label}.debs.kernelModules must be the same kernel ABI as ${label}.debs.kernelImage`);
   if (debs.kernelModules.version !== debs.kernelImage.version) fail(`${label}.debs.kernelModules.version must equal ${label}.debs.kernelImage.version`);
   if (!debs.kernelImage.version.startsWith(`${abi}.`)) fail(`${label}.debs.kernelImage.version must be ${abi}.<upload>`);
-  return { base, kernelRelease: `${abi}-generic`, debs, rustStd };
+  return { base, kernelRelease: `${abi}-generic`, debs, rustStd, bun };
 }
 
 /**
@@ -293,6 +343,61 @@ export function checkDarwinArm64KernelConfig(config: string, label: string): voi
   if (missing.length > 0) {
     throw new Error(`${label}: the pinned arm64 kernel lacks ${missing.map((o) => `${o}=y`).join(", ")}; the darwin-arm64 guest cannot boot on Virtualization.framework devices. Nothing was built; pin a kernel that has them built in`);
   }
+}
+
+/**
+ * One regular file from a zip (the Bun release zip, already checked against
+ * its pinned SHA-256). Reads the central directory, refuses a missing,
+ * duplicated, encrypted or zip64 entry, a method other than stored or
+ * deflate, and a size or CRC-32 that does not match the directory.
+ */
+export function readZipMember(zip: Buffer, member: string, label: string): Buffer {
+  const bad = (why: string): never => {
+    throw new Error(`${label}: ${why}`);
+  };
+  // End of central directory: 22 bytes plus a comment of at most 65535.
+  let eocd = -1;
+  for (let i = zip.length - 22; i >= Math.max(0, zip.length - 22 - 0xffff); i -= 1) {
+    if (zip.readUInt32LE(i) === 0x06054b50) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd < 0) bad("not a zip (no end of central directory)");
+  const entries = zip.readUInt16LE(eocd + 10);
+  let at = zip.readUInt32LE(eocd + 16);
+  if (entries === 0xffff || at === 0xffffffff) bad("zip64 is not supported");
+  let found: Readonly<{ method: number; crc: number; csize: number; usize: number; local: number; mode: number }> | undefined;
+  for (let n = 0; n < entries; n += 1) {
+    if (at + 46 > zip.length || zip.readUInt32LE(at) !== 0x02014b50) bad("broken central directory");
+    const nameLength = zip.readUInt16LE(at + 28);
+    const name = zip.subarray(at + 46, at + 46 + nameLength).toString("utf8");
+    if (name === member) {
+      if (found !== undefined) bad(`${member} appears twice`);
+      if ((zip.readUInt16LE(at + 8) & 1) !== 0) bad(`${member} is encrypted`);
+      found = {
+        method: zip.readUInt16LE(at + 10),
+        crc: zip.readUInt32LE(at + 16),
+        csize: zip.readUInt32LE(at + 20),
+        usize: zip.readUInt32LE(at + 24),
+        local: zip.readUInt32LE(at + 42),
+        mode: zip.readUInt32LE(at + 38) >>> 16,
+      };
+    }
+    at += 46 + nameLength + zip.readUInt16LE(at + 30) + zip.readUInt16LE(at + 32);
+  }
+  if (found === undefined) return bad(`has no ${member}`);
+  if (found.csize === 0xffffffff || found.usize === 0xffffffff || found.local === 0xffffffff) bad("zip64 is not supported");
+  if ((found.mode & 0o170000) !== 0o100000) bad(`${member} is not a regular file`);
+  const local = found.local;
+  if (local + 30 > zip.length || zip.readUInt32LE(local) !== 0x04034b50) bad(`${member}: broken local header`);
+  const start = local + 30 + zip.readUInt16LE(local + 26) + zip.readUInt16LE(local + 28);
+  if (start + found.csize > zip.length) bad(`${member}: data runs past the end of the zip`);
+  const data = zip.subarray(start, start + found.csize);
+  const out = found.method === 0 ? Buffer.from(data) : found.method === 8 ? inflateRawSync(data) : bad(`${member}: compression method ${found.method} is not supported`);
+  if (out.length !== found.usize) bad(`${member}: ${out.length} bytes, the directory says ${found.usize}`);
+  if (crc32(out) !== found.crc) bad(`${member}: CRC-32 does not match the directory`);
+  return out;
 }
 
 export function sha256File(file: string): string {
@@ -529,6 +634,47 @@ export function proxyBinaryDockerfile(proxyDockerfile: string): string {
     ...stage.slice(install + 1),
     "FROM scratch AS proxy-binary",
     "COPY --from=proxy-build /out/runfree-proxy /runfree-proxy",
+    "",
+  ].join("\n");
+}
+
+/** The arm64 proxy binary's stages and its export target (plan phase M, M1). */
+export const PROXY_BUILD_ARM64_STAGE = "proxy-build-linux-arm64";
+export const PROXY_BINARY_ARM64_TARGET = "proxy-binary-linux-arm64";
+/** Where build-vm-parts.ts puts the checked Bun linux-aarch64 runtime in the proxy build context. */
+export const PROXY_CONTEXT_BUN_ARM64 = "bun-linux-aarch64/bun";
+
+/**
+ * `proxyBinaryDockerfile` plus the arm64 proxy binary for the darwin-arm64
+ * proxy VM image. The arm64 compile starts from the `proxy-build` stage
+ * itself (the same sources, the same installed dependencies, the same Bun)
+ * and repeats the Docker image's own `bun build --compile` flags, read from
+ * packages/proxy/Dockerfile, adding only `--target=bun-linux-arm64` and
+ * `--compile-executable-path` to the checked Bun linux-aarch64 runtime, so
+ * it runs with `--network=none` and fetches nothing. Like the Docker image's
+ * compile, it compiles twice and refuses two different binaries, and it
+ * refuses an output that is not an AArch64 ELF.
+ */
+export function proxyBinaryDockerfileLinuxArm64(proxyDockerfile: string): string {
+  const compile = /^\s*(?:&&\s*)?bun build --compile (.+) main\.js --outfile \/out\/runfree-proxy\s*\\?$/m.exec(proxyDockerfile);
+  if (compile === null) throw new Error("packages/proxy/Dockerfile: no `bun build --compile … main.js --outfile /out/runfree-proxy` step to repeat for arm64");
+  const flags = (compile[1] as string).trim();
+  if (/--target|--compile-executable-path|--outfile/.test(flags)) throw new Error(`packages/proxy/Dockerfile: the proxy compile already sets ${flags}; the arm64 build cannot add its target`);
+  const build = (out: string) => `bun build --compile --target=bun-linux-arm64 --compile-executable-path /${PROXY_CONTEXT_BUN_ARM64} ${flags} main.js --outfile ${out}/runfree-proxy`;
+  return [
+    proxyBinaryDockerfile(proxyDockerfile).trimEnd(),
+    `FROM ${PROXY_BUILD_STAGE} AS ${PROXY_BUILD_ARM64_STAGE}`,
+    `COPY ${PROXY_CONTEXT_BUN_ARM64} /${PROXY_CONTEXT_BUN_ARM64}`,
+    "RUN --network=none set -eu \\",
+    " && mkdir -p /out-arm64 /check-arm64 \\",
+    ` && ${build("/out-arm64")} \\`,
+    ` && ${build("/check-arm64")} \\`,
+    " && cmp /out-arm64/runfree-proxy /check-arm64/runfree-proxy \\",
+    " && rm -rf /check-arm64 \\",
+    // ELF e_machine 0xb7 (EM_AARCH64), little-endian, at offset 18.
+    ' && test "$(od -An -tx1 -j18 -N2 /out-arm64/runfree-proxy | tr -d \' \\n\')" = "b700"',
+    `FROM scratch AS ${PROXY_BINARY_ARM64_TARGET}`,
+    `COPY --from=${PROXY_BUILD_ARM64_STAGE} /out-arm64/runfree-proxy /runfree-proxy`,
     "",
   ].join("\n");
 }

@@ -35,6 +35,9 @@ import path from "node:path";
 import { gunzipSync } from "node:zlib";
 
 import {
+  bunImageVersion,
+  bunRuntimeUrl,
+  DARWIN_ARM64_BUN_TARGET,
   DARWIN_ARM64_KEY,
   DARWIN_ARM64_RUST_TARGET,
   type DarwinArm64DebRole,
@@ -211,7 +214,7 @@ export function inReleaseUrl(suite: string, archive: string = VM_UBUNTU_ARCHIVE)
 
 async function fetchBytes(fetcher: Fetch, url: string, what: string): Promise<Buffer> {
   const response = await fetcher(url);
-  if (!response.ok) throw new Error(`Ubuntu ${what} lookup failed for ${url}: HTTP ${response.status}`);
+  if (!response.ok) throw new Error(`${what} lookup failed for ${url}: HTTP ${response.status}`);
   return Buffer.from(await response.arrayBuffer());
 }
 
@@ -219,7 +222,7 @@ async function loadIndex(fetcher: Fetch, verify: InReleaseVerifier, now: Date, f
   const byName = new Map<string, IndexEntry[]>();
   for (const suite of VM_UBUNTU_SUITES) {
     const url = inReleaseUrl(suite, from.archive);
-    const release = parseRelease(verify(await fetchBytes(fetcher, url, "InRelease"), url));
+    const release = parseRelease(verify(await fetchBytes(fetcher, url, "Ubuntu InRelease"), url));
     // A validly signed Release of another suite (or an expired one) is a replay.
     if (release.suite !== suite) throw new Error(`${url}: signed Release is for suite "${release.suite}", not ${suite}; refusing`);
     if (release.validUntil !== "" && !(Date.parse(release.validUntil) > now.getTime())) throw new Error(`${url}: signed Release expired (Valid-Until ${release.validUntil}); refusing`);
@@ -233,7 +236,7 @@ async function loadIndex(fetcher: Fetch, verify: InReleaseVerifier, now: Date, f
       const want = release.files.get(rel);
       if (want === undefined) throw new Error(`${url}: signed Release lists no SHA-256 for ${rel}; refusing`);
       const packagesUrl = `${from.archive}/dists/${suite}/${rel}`;
-      const bytes = await fetchBytes(fetcher, packagesUrl, "index");
+      const bytes = await fetchBytes(fetcher, packagesUrl, "Ubuntu index");
       const got = createHash("sha256").update(bytes).digest("hex");
       if (bytes.length !== want.size || got !== want.sha256) {
         throw new Error(`${packagesUrl}: SHA-256 ${got} (${bytes.length} bytes) does not match the signed Release (${want.sha256}, ${want.size} bytes); refusing`);
@@ -315,12 +318,29 @@ export async function refreshVmDebs(
 }
 
 type LockRustStd = { target: string; url: string; sha256: string };
+type LockBunRuntime = { target: string; url: string; sha256: string };
 type LockDarwinArm64 = {
   ubuntuArchive: { url: string; suites: string[]; components: string[] };
   rustStd: LockRustStd;
+  bun: LockBunRuntime;
   debs: Record<DarwinArm64DebRole, LockDeb>;
 };
-type LockWithDarwin = { vm: { images: Record<string, { ref: string }>; debs: Record<VmDebRole, LockDeb>; [DARWIN_ARM64_KEY]?: LockDarwinArm64 } };
+type LockWithDarwin = {
+  images?: Record<string, { ref: string }>;
+  vm: { images: Record<string, { ref: string }>; debs: Record<VmDebRole, LockDeb>; [DARWIN_ARM64_KEY]?: LockDarwinArm64 };
+};
+
+/** The release's `SHASUMS256.txt` (`<sha256>  <file>` lines), next to its zips. */
+export function bunShasumsUrl(version: string): string {
+  return `https://github.com/oven-sh/bun/releases/download/bun-v${version}/SHASUMS256.txt`;
+}
+
+/** The SHA-256 of `file` in a Bun release `SHASUMS256.txt`; exactly one line must name it. */
+export function bunSha256FromShasums(text: string, file: string): string {
+  const hits = text.split("\n").map((l) => /^([0-9a-f]{64}) [ *]?(\S+)$/.exec(l.trim())).filter((m) => m?.[2] === file);
+  if (hits.length !== 1) throw new Error(`Bun SHASUMS256.txt: ${hits.length === 0 ? "no" : "more than one"} line for ${file}`);
+  return (hits[0] as RegExpExecArray)[1] as string;
+}
 
 /** The Rust channel manifest of one exact release (TOML; only the lines this reads). */
 export function rustChannelUrl(version: string): string {
@@ -379,6 +399,9 @@ export async function refreshDarwinArm64Inputs(
     kernelImage: pick("kernelImage", `linux-image-${abi}-generic`),
     kernelModules: pick("kernelModules", `linux-modules-${abi}-generic`),
     busybox: pick("busybox", "busybox-static"),
+    libc6: pick("libc6", "libc6"),
+    libcapNg0: pick("libcapNg0", "libcap-ng0"),
+    utilLinux: pick("utilLinux", "util-linux"),
   };
   if (debs.kernelImage.version !== debs.kernelModules.version) throw new Error(`arm64 kernel image ${debs.kernelImage.version} and modules ${debs.kernelModules.version} differ in the index`);
   const was = lock.vm[DARWIN_ARM64_KEY];
@@ -397,9 +420,19 @@ export async function refreshDarwinArm64Inputs(
   const got = createHash("sha256").update(channel).digest("hex");
   if (published !== got) throw new Error(`${channelUrl}: SHA-256 ${got} does not match its published .sha256 (${published}); refusing`);
   const std = rustStdFromChannel(channel.toString("utf8"), DARWIN_ARM64_RUST_TARGET);
+  // The Bun linux-aarch64 runtime of images.bun's release, after the image
+  // refresh: read over TLS from the release's SHASUMS256.txt (the same trust
+  // as the rust-std pin, plan M0 L5); the build checks the zip against it.
+  const bunRef = lock.images?.bun?.ref;
+  if (bunRef === undefined) throw new Error("runtime input lock: missing images.bun.ref");
+  const bunVersion = bunImageVersion(bunRef);
+  const bunZip = `bun-${DARWIN_ARM64_BUN_TARGET}.zip`;
+  const shasums = await fetchBytes(fetcher, bunShasumsUrl(bunVersion), "Bun SHASUMS256.txt");
+  const bun: LockBunRuntime = { target: DARWIN_ARM64_BUN_TARGET, url: bunRuntimeUrl(bunVersion), sha256: bunSha256FromShasums(shasums.toString("utf8"), bunZip) };
   const next: LockDarwinArm64 = {
     ubuntuArchive: { url: VM_UBUNTU_PORTS_ARCHIVE, suites: [...VM_UBUNTU_SUITES], components: [...VM_UBUNTU_COMPONENTS] },
     rustStd: { target: DARWIN_ARM64_RUST_TARGET, url: std.url, sha256: std.sha256 },
+    bun,
     debs,
   };
   const changed = [
@@ -407,6 +440,7 @@ export async function refreshDarwinArm64Inputs(
       .filter((role) => was?.debs[role]?.sha256 !== debs[role].sha256 || was?.debs[role]?.package !== debs[role].package)
       .map((role) => `vm ${DARWIN_ARM64_KEY} deb ${role} ${debs[role].package} ${debs[role].version}`),
     ...(was?.rustStd.sha256 === next.rustStd.sha256 ? [] : [`vm ${DARWIN_ARM64_KEY} rust-std ${version} ${DARWIN_ARM64_RUST_TARGET}`]),
+    ...(was?.bun?.sha256 === next.bun.sha256 ? [] : [`vm ${DARWIN_ARM64_KEY} bun ${bunVersion} ${DARWIN_ARM64_BUN_TARGET}`]),
   ];
   const candidate = JSON.parse(JSON.stringify(lock)) as LockWithDarwin;
   candidate.vm[DARWIN_ARM64_KEY] = next;

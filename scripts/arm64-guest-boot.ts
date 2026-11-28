@@ -7,6 +7,9 @@
 // confidentiality; the agent initramfs also loads the shipped virtiofs
 // module under lockdown), `vsockbridge` (aarch64 musl) finds its two
 // virtio-serial ports by name, the host mux syncs over them, and exec runs.
+// The arm64 proxy image boots through the same initramfs (`rf.role=proxy`,
+// VM-PX-11) to the arm64 proxy binary's `vm-entry`, which answers the
+// control `hello` with the SHA-256 of the binary inside the image (D2).
 //
 // What this does NOT prove: anything about macOS, Virtualization.framework,
 // App Sandbox, Apple Silicon or speed. QEMU runs here under TCG (software
@@ -26,16 +29,20 @@
 // attachments, reconnect) is a Mac spike item, not something QEMU shows.
 
 import childProcess from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 import { MUX_SERVICES } from "@runfree/runtime-contracts/vm-mux-frames";
 
-import { VM_PART_AGENT_INITRD, VM_PART_CONVERTER_INITRD, VM_PART_KERNEL_IMAGE } from "../packages/cli/src/vm/assets.ts";
+import { VM_CONTROL_PROTOCOL_VERSION } from "@runfree/runtime-contracts/vm-control";
+
+import { VM_PART_AGENT_INITRD, VM_PART_CONVERTER_INITRD, VM_PART_KERNEL_IMAGE, VM_PART_PROXY_IMAGE } from "../packages/cli/src/vm/assets.ts";
 import { BootConsole } from "../packages/cli/src/vm/console.ts";
 import { captureExec } from "../packages/cli/src/vm/exec-client.ts";
 import { HostMux } from "../packages/cli/src/vm/mux.ts";
+import { PROXY_VM_KERNEL_ARG } from "../packages/cli/src/vm/qemu.ts";
 import { checkVmPartsFolder } from "./vm-parts.ts";
 
 export const QEMU_AARCH64 = "/usr/bin/qemu-system-aarch64";
@@ -53,6 +60,10 @@ export type Arm64GuestBoot = Readonly<{
   disk: string;
   /** The VM's 0700 folder: `ctl` and `net` are QEMU's socket servers there. */
   dir: string;
+  /** The proxy image: attached read-only, as the launcher attaches it. */
+  diskReadOnly?: boolean;
+  /** Appended to `ARM64_GUEST_CMDLINE`: the proxy VM's `rf.role=proxy`. */
+  extraKernelArgs?: readonly string[];
   memoryMiB?: number;
   cpus?: number;
 }>;
@@ -89,7 +100,7 @@ export function arm64GuestQemuArgv(o: Arm64GuestBoot): string[] {
     "-initrd",
     plainPath("initramfs", o.initrd),
     "-append",
-    ARM64_GUEST_CMDLINE.join(" "),
+    [...ARM64_GUEST_CMDLINE, ...(o.extraKernelArgs ?? [])].join(" "),
     // The boot console: a one-port virtio console, as hvc0.
     "-device",
     "virtio-serial-pci,id=con,max_ports=1",
@@ -109,7 +120,7 @@ export function arm64GuestQemuArgv(o: Arm64GuestBoot): string[] {
     "-device",
     "virtserialport,bus=ports.0,chardev=rfnet,name=rf.net",
     "-drive",
-    `id=d0,file=${plainPath("disk", o.disk)},format=raw,if=none`,
+    `id=d0,file=${plainPath("disk", o.disk)},format=raw,if=none${o.diskReadOnly === true ? ",readonly=on" : ""}`,
     "-device",
     "virtio-blk-pci,drive=d0",
     "-device",
@@ -119,7 +130,7 @@ export function arm64GuestQemuArgv(o: Arm64GuestBoot): string[] {
   ];
 }
 
-type Check = { name: string; ok: boolean; detail: string };
+export type Check = { name: string; ok: boolean; detail: string };
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -269,6 +280,116 @@ async function bootOne(kind: "converter" | "agent", parts: string, work: string,
   }
 }
 
+/**
+ * The host-side checks of a proxy VM that printed `[init] LOCKED` (the
+ * arm64 proxy image booted with `rf.role=proxy`, VM-PX-11): the mux on both
+ * ports (the proxy VM's services, none approved on rf.net), then one control
+ * `hello` to vm-entry. With `expectedBuild`, its `build` must be that label,
+ * the SHA-256 of the binary inside the image (D2: the one proxy,
+ * cross-compiled). Used for the QEMU boot here and, with `--attach --kind
+ * proxy`, for a proxy VM the Mac launcher booted.
+ */
+export async function proxyChecks(o: Readonly<{ dir: string; deadlineMs: number; expectedBuild?: string; onViolation(): void }>): Promise<Check[]> {
+  const checks: Check[] = [];
+  const started = Date.now();
+  const left = () => Math.max(1000, o.deadlineMs - (Date.now() - started));
+  const muxes: HostMux[] = [];
+  try {
+    for (const port of ["rf.ctl", "rf.net"] as const) {
+      const m = new HostMux({ path: path.join(o.dir, port === "rf.ctl" ? "ctl" : "net"), vm: "proxy", port, approvedHostServices: () => new Set<number>(), onOpen: (st) => st.destroy(), onViolation: o.onViolation });
+      muxes.push(m);
+      m.start();
+    }
+    const synced = await Promise.race([Promise.all(muxes.map((m) => m.whenReady())).then(() => true), delay(left()).then(() => false)]);
+    checks.push({ name: "proxy: vm-entry's bridge syncs rf.ctl and rf.net", ok: synced, detail: synced ? "sync echo seen" : "no sync before the deadline" });
+    if (!synced) return checks;
+    const reply = await Promise.race([
+      new Promise<string>((resolve) => {
+        const stream = (muxes[0] as HostMux).open(MUX_SERVICES.control);
+        let text = "";
+        stream.on("data", (c: Buffer) => {
+          text += c.toString("utf8");
+          if (text.includes("\n")) {
+            stream.destroy();
+            resolve(text.slice(0, text.indexOf("\n")));
+          }
+        });
+        stream.once("error", () => resolve(text));
+        stream.once("close", () => resolve(text));
+        stream.write(`${JSON.stringify({ v: VM_CONTROL_PROTOCOL_VERSION, op: "hello" })}\n`);
+      }),
+      delay(left()).then(() => ""),
+    ]);
+    let hello: Record<string, unknown> = {};
+    try {
+      hello = JSON.parse(reply) as Record<string, unknown>;
+    } catch {
+      // Reported below.
+    }
+    const build = typeof hello.build === "string" ? hello.build : undefined;
+    checks.push({
+      name: "proxy: the arm64 proxy binary answers the control hello from vm-entry (PID 1)",
+      ok: hello.ok === true && build !== undefined,
+      detail: reply === "" ? "no reply before the deadline" : reply.slice(0, 200),
+    });
+    if (o.expectedBuild !== undefined) {
+      checks.push({ name: "proxy: hello names the binary inside the image (D2)", ok: build === o.expectedBuild, detail: `hello ${build ?? "(none)"}, image ${o.expectedBuild}` });
+    }
+    return checks;
+  } finally {
+    for (const m of muxes) m.close();
+  }
+}
+
+/** The arm64 proxy image under QEMU: agent initramfs with `rf.role=proxy`, the image read-only as /dev/vda, then `proxyChecks`. */
+async function bootProxy(parts: string, work: string, deadlineMs: number, expectedBuild: string | undefined): Promise<Check[]> {
+  const checks: Check[] = [];
+  const dir = fs.mkdtempSync(path.join(work, "p-"));
+  fs.chmodSync(dir, 0o700);
+  const argv = arm64GuestQemuArgv({
+    kernel: path.join(parts, VM_PART_KERNEL_IMAGE),
+    initrd: path.join(parts, VM_PART_AGENT_INITRD),
+    disk: path.join(parts, VM_PART_PROXY_IMAGE),
+    diskReadOnly: true,
+    extraKernelArgs: [PROXY_VM_KERNEL_ARG],
+    dir,
+    memoryMiB: 1024,
+    cpus: 2,
+  });
+  const consolePath = path.join(dir, "console");
+  const started = Date.now();
+  const child = childProcess.spawn(argv[0] as string, argv.slice(1), { stdio: ["ignore", "pipe", "pipe"] });
+  let exited = false;
+  child.once("close", () => (exited = true));
+  let stderr = "";
+  child.stderr.on("data", (c: Buffer) => (stderr = (stderr + c.toString("utf8")).slice(-2000)));
+  const bootConsole = BootConsole.create(consolePath, () => child.kill("SIGKILL"));
+  child.stdout.on("data", (c: Buffer) => bootConsole.push(c));
+  try {
+    while (bootConsole.proof === "pending" && !exited && Date.now() - started < deadlineMs) await delay(100);
+    checks.push({ name: "proxy: first [init] line is LOCKED", ok: bootConsole.proof === "locked", detail: `${bootConsole.proofLine ?? "(none)"} after ${((Date.now() - started) / 1000).toFixed(1)} s (TCG)` });
+    if (bootConsole.proof !== "locked") return checks;
+    const deadline = Math.max(1000, deadlineMs - (Date.now() - started));
+    checks.push(...(await proxyChecks({ dir, deadlineMs: deadline, onViolation: () => child.kill("SIGKILL"), ...(expectedBuild === undefined ? {} : { expectedBuild }) })));
+    return checks;
+  } finally {
+    if (!exited) child.kill("SIGKILL");
+    while (!exited) await delay(20);
+    bootConsole.close();
+    if (checks.some((c) => !c.ok)) {
+      const tail = fs.existsSync(consolePath) ? fs.readFileSync(consolePath, "latin1").slice(-1500) : "";
+      console.error(`--- proxy console tail ---\n${tail}\n--- qemu stderr ---\n${stderr}`);
+    }
+  }
+}
+
+/** `sha256:<hex>` of the proxy binary inside the image, through the host's `unsquashfs` (squashfs-tools), when it has one. */
+function imageProxyBuild(parts: string): string | undefined {
+  const r = childProcess.spawnSync("unsquashfs", ["-cat", path.join(parts, VM_PART_PROXY_IMAGE), "app/proxy/runfree-proxy"], { maxBuffer: 512 * 1024 * 1024 });
+  if (r.error !== undefined || r.status !== 0) return undefined;
+  return `sha256:${createHash("sha256").update(r.stdout).digest("hex")}`;
+}
+
 function printChecks(checks: readonly Check[]): number {
   for (const c of checks) console.log(`  ${c.ok ? "PASS" : "FAIL"} ${c.name}: ${c.detail}`);
   const failed = checks.filter((c) => !c.ok).length;
@@ -280,10 +401,12 @@ function printChecks(checks: readonly Check[]): number {
  * `--attach <vm folder> --kind <k> [--share <tag>:<rw folder>:<ro folder>] [--reconnect]`:
  * the guest checks against a VM another launcher booted (scripts/mac-spike.sh,
  * after the launcher's console log shows `[init] LOCKED`). Boots nothing.
+ * `--kind proxy [--expect-build sha256:<hex>]`: the proxy VM checks instead.
  */
 async function attach(argv: readonly string[]): Promise<number> {
   let dir: string | undefined;
-  let kind: GuestKind | undefined;
+  let kind: GuestKind | "proxy" | undefined;
+  let expectedBuild: string | undefined;
   let share: { tag: string; rwDir: string; roDir: string } | undefined;
   let reconnect = false;
   let panic = false;
@@ -291,20 +414,25 @@ async function attach(argv: readonly string[]): Promise<number> {
     const a = argv[i];
     const v = argv[i + 1];
     if (a === "--attach" && v !== undefined) dir = path.resolve(argv[++i] as string);
-    else if (a === "--kind" && (v === "converter" || v === "agent" || v === "proxy-like")) kind = argv[++i] as GuestKind;
+    else if (a === "--kind" && (v === "converter" || v === "agent" || v === "proxy-like" || v === "proxy")) kind = argv[++i] as GuestKind | "proxy";
+    else if (a === "--expect-build" && v !== undefined && /^sha256:[0-9a-f]{64}$/.test(v)) expectedBuild = argv[++i] as string;
     else if (a === "--share" && v !== undefined && /^[a-z][a-z0-9-]*:[a-z0-9-]+:[a-z0-9-]+$/.test(v)) {
       const [tag, rwDir, roDir] = (argv[++i] as string).split(":") as [string, string, string];
       share = { tag, rwDir, roDir };
     } else if (a === "--reconnect") reconnect = true;
     else if (a === "--panic") panic = true;
     else {
-      console.error("usage: arm64-guest-boot.ts --attach <vm folder> --kind converter|agent|proxy-like [--share <tag>:<rw>:<ro>] [--reconnect] [--panic]");
+      console.error("usage: arm64-guest-boot.ts --attach <vm folder> --kind converter|agent|proxy-like|proxy [--share <tag>:<rw>:<ro>] [--reconnect] [--panic] [--expect-build sha256:<hex>]");
       return 2;
     }
   }
   if (dir === undefined || kind === undefined) {
     console.error("--attach needs a VM folder and --kind");
     return 2;
+  }
+  if (kind === "proxy") {
+    const onViolation = () => console.error("mux protocol violation: stop the VM");
+    return printChecks(await proxyChecks({ dir, deadlineMs: 60_000, onViolation, ...(expectedBuild === undefined ? {} : { expectedBuild }) }));
   }
   const checks = await guestChecks({ kind, dir, deadlineMs: 60_000, onViolation: () => console.error("mux protocol violation: stop the VM"), reconnect, panic, ...(share === undefined ? {} : { share }) });
   return printChecks(checks);
@@ -335,6 +463,9 @@ async function main(argv: readonly string[]): Promise<number> {
   const checks: Check[] = [];
   try {
     for (const kind of ["converter", "agent"] as const) checks.push(...(await bootOne(kind, parts, work, deadlineS * 1000)));
+    const expected = imageProxyBuild(parts);
+    if (expected === undefined) console.log("  (no unsquashfs on this host: the hello build is not compared with the image's binary)");
+    checks.push(...(await bootProxy(parts, work, deadlineS * 1000, expected)));
   } finally {
     fs.rmSync(work, { recursive: true, force: true });
   }

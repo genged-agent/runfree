@@ -47,7 +47,7 @@ export const VM_PARTS_SUMS = "SHA256SUMS";
 export const VM_PARTS_TARGET = "linux-x64";
 /**
  * Parts per release target (plan phase M seam): `linux-x64` ships today's
- * parts; `darwin-arm64` (phase M, M0) carries the arm64 guest parts so far.
+ * parts; `darwin-arm64` (phase M) carries the arm64 guest parts and proxy image.
  * A binary compiles in the manifest of its own target only.
  */
 export const VM_PARTS_TARGETS = Object.freeze([VM_PARTS_TARGET, "darwin-arm64"] as const);
@@ -78,13 +78,12 @@ export const VM_REQUIRED_PARTS: readonly string[] = Object.freeze([
 ]);
 /**
  * The required parts of each target. darwin-arm64 has no `rfconfine` (App
- * Sandbox replaces it, plan phase M seam), no `virtiofsd` (the framework
- * serves virtiofs itself) and no proxy image yet (its arm64 proxy binary
- * needs a Bun cross-compile input: phase M, M1).
+ * Sandbox replaces it, plan phase M seam) and no `virtiofsd` (the framework
+ * serves virtiofs itself); its proxy image carries the arm64 proxy binary.
  */
 export const VM_REQUIRED_PARTS_BY_TARGET: Readonly<Record<VmPartsTarget, readonly string[]>> = Object.freeze({
   "linux-x64": VM_REQUIRED_PARTS,
-  "darwin-arm64": Object.freeze([VM_PART_KERNEL_IMAGE, VM_PART_AGENT_INITRD, VM_PART_CONVERTER_INITRD]),
+  "darwin-arm64": Object.freeze([VM_PART_KERNEL_IMAGE, VM_PART_AGENT_INITRD, VM_PART_CONVERTER_INITRD, VM_PART_PROXY_IMAGE]),
 });
 
 export function isVmPartsTarget(value: unknown): value is VmPartsTarget {
