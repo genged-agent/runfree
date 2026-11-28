@@ -15,6 +15,8 @@ import { vmLauncherKind } from "./launcher.ts";
 import {
   cloneSessionDisk,
   DEFAULT_SESSION_DISK_DEPS,
+  rfVzCloneRunner,
+  type SpawnSyncClone,
   type SessionDiskDeps,
   VZ_KERNEL_BASE_ARGS,
   type VzChild,
@@ -289,9 +291,11 @@ describe("snapshot disks: a per-session APFS clone in the session's scratch/ (VM
   const IMAGE = "/Users/u/.local/state/runfree/projects/0123456789ab/disks/img.ext4";
   function withDisks(over: Partial<VzLauncherDeps> & { child?: FakeChild; failClone?: number } = {}) {
     const calls: string[] = [];
+    const launchers: string[] = [];
     let clones = 0;
     const sessionDisk: SessionDiskDeps = {
-      clone: (s, t) => {
+      clone: (l, s, t) => {
+        launchers.push(l);
         calls.push(`clone ${s} ${t}`);
         clones++;
         if (clones === over.failClone) throw new Error("clone failed");
@@ -299,7 +303,7 @@ describe("snapshot disks: a per-session APFS clone in the session's scratch/ (VM
       remove: (t) => void calls.push(`remove ${t}`),
     };
     const { failClone: _f, ...rest } = over;
-    return { ...deps({ ...rest, sessionDisk }), calls };
+    return { ...deps({ ...rest, sessionDisk }), calls, launchers };
   }
   const start = (parts: ReturnType<typeof darwinParts>["parts"], vmDir: string, more: object = {}) => ({
     parts,
@@ -322,12 +326,14 @@ describe("snapshot disks: a per-session APFS clone in the session's scratch/ (VM
   test("clones the image to scratch/disk-<index>.img before the helper starts, attaches the clone rw, removes it when the helper exits", async () => {
     const { parts, base } = darwinParts();
     const vmDir = `${base}/vm`;
-    const { d, spawned, child, calls } = withDisks();
+    const { d, spawned, child, calls, launchers } = withDisks();
     const vm = new VzLauncher(d).start(start(parts, vmDir));
     const clone = vzSessionDiskPath(`${vmDir}/scratch`, 1);
     expect(clone).toBe(`${vmDir}/scratch/disk-1.img`);
     expect(calls).toEqual([`clone ${IMAGE} ${clone}`]);
     const argv = spawned[0] as string[];
+    // The clone is made by the same verified rf-vz part that boots the VM.
+    expect(launchers).toEqual([argv[0]]);
     expect(argv.join(" ")).toContain(`--disk ro rf-oauth /d/oauth.img --disk rw - ${clone}`);
     expect(argv).not.toContain(IMAGE);
     await vm.stop();
@@ -397,26 +403,42 @@ describe("cloneSessionDisk: a clone or nothing", () => {
     fs.writeFileSync(image, "image-bytes", { mode: 0o444 });
     return { base, scratch, image, target: path.join(scratch, "disk-0.img") };
   }
+  // Stands in for rf-vz clone: never overwrites (EEXIST like clonefile(2)).
   const plainCopy = (src: string, dst: string): void => fs.copyFileSync(src, dst, fs.constants.COPYFILE_EXCL);
+  const failing =
+    (code: string, message = code) =>
+    (): never => {
+      throw Object.assign(new Error(`clonefile: ${message}`), { code });
+    };
 
-  test("asks for a forced clone that never overwrites, then makes it 0600 (an injected copy stands in for the clone)", () => {
+  test("the runner makes the target from the image, which is then made 0600", () => {
     const { image, target } = setup();
-    const modes: number[] = [];
-    cloneSessionDisk(image, target, (s, t, m) => {
-      modes.push(m);
+    const asked: string[][] = [];
+    cloneSessionDisk(image, target, (s, t) => {
+      asked.push([s, t]);
       plainCopy(s, t);
     });
-    expect(modes).toEqual([fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE_FORCE]);
+    expect(asked).toEqual([[image, target]]);
     expect(fs.statSync(target).mode & 0o777).toBe(0o600);
     expect(fs.readFileSync(target, "utf8")).toBe("image-bytes");
   });
 
-  test.each([["ENOTSUP"], ["EXDEV"], ["EOPNOTSUPP"]])("a volume that cannot clone (%s) is refused, naming APFS and no full-copy fallback; nothing is left", (code) => {
+  test.each([["ENOTSUP"], ["EXDEV"]])("a volume that cannot clone (%s) is refused, naming APFS and no full-copy fallback; nothing is left", (code) => {
     const { image, target } = setup();
-    const cannot = (): never => {
-      throw Object.assign(new Error(code), { code });
-    };
-    expect(() => cloneSessionDisk(image, target, cannot)).toThrow(/must be an APFS clone.*one APFS volume; Runfree does not fall back to a full copy/);
+    expect(() => cloneSessionDisk(image, target, failing(code))).toThrow(/must be an APFS clone.*one APFS volume; Runfree does not fall back to a full copy/);
+    expect(fs.existsSync(target)).toBe(false);
+  });
+
+  test.each([["ENOSYS"], ["EINVAL"], ["EPERM"], [""]])("any other failure (%s) is refused as itself, not as an APFS problem", (code) => {
+    const { image, target } = setup();
+    let thrown: unknown;
+    try {
+      cloneSessionDisk(image, target, failing(code, `${code || "no code"} raw-text`));
+    } catch (error) {
+      thrown = error;
+    }
+    expect(String(thrown)).toMatch(/the clone failed: clonefile: .*raw-text/);
+    expect(String(thrown)).not.toMatch(/APFS/);
     expect(fs.existsSync(target)).toBe(false);
   });
 
@@ -471,14 +493,60 @@ describe("cloneSessionDisk: a clone or nothing", () => {
     expect([fs.readFileSync(victim, "utf8"), fs.statSync(victim).mode & 0o777]).toEqual(["image-bytes", 0o644]);
   });
 
-  test.skipIf(process.platform !== "darwin")("this Mac: a real APFS clone, 0600; writes to it leave the image untouched; remove is idempotent", () => {
-    const { image, target } = setup();
-    cloneSessionDisk(image, target);
-    expect(fs.statSync(target).mode & 0o777).toBe(0o600);
-    fs.writeFileSync(target, "guest-wrote");
-    expect(fs.readFileSync(image, "utf8")).toBe("image-bytes");
-    DEFAULT_SESSION_DISK_DEPS.remove(target);
-    DEFAULT_SESSION_DISK_DEPS.remove(target);
-    expect(fs.existsSync(target)).toBe(false);
+  // rf-vz is built and signed on the Mac only (packages/vm-runtime/macos/rf-vz/build.sh):
+  // RUNFREE_TEST_RF_VZ names it; scripts/mac-spike.sh (M1-clone) also checks the clone.
+  const realRfVz = process.env.RUNFREE_TEST_RF_VZ;
+  test.skipIf(process.platform !== "darwin" || realRfVz === undefined)(
+    "this Mac (RUNFREE_TEST_RF_VZ=<built rf-vz>): a real APFS clone, 0600; writes to it leave the image untouched; remove is idempotent",
+    () => {
+      const { image, target } = setup();
+      cloneSessionDisk(image, target, rfVzCloneRunner(realRfVz as string));
+      expect(fs.statSync(target).mode & 0o777).toBe(0o600);
+      fs.writeFileSync(target, "guest-wrote");
+      expect(fs.readFileSync(image, "utf8")).toBe("image-bytes");
+      DEFAULT_SESSION_DISK_DEPS.remove(target);
+      DEFAULT_SESSION_DISK_DEPS.remove(target);
+      expect(fs.existsSync(target)).toBe(false);
+    },
+  );
+});
+
+describe("rfVzCloneRunner: rf-vz clone runs clonefile(2) (Node's FICLONE_FORCE is ENOSYS on macOS)", () => {
+  const ok = { status: 0, signal: null, stderr: "" };
+  test("runs `<launcher> clone <source> <target>`; exit 0 is a clone", () => {
+    const runs: [string, string[]][] = [];
+    rfVzCloneRunner("/p/rf-vz", (f, a) => {
+      runs.push([f, a]);
+      return ok;
+    })("/s/img", "/t/disk-0.img");
+    expect(runs).toEqual([["/p/rf-vz", ["clone", "/s/img", "/t/disk-0.img"]]]);
   });
+
+  test("clonefile(2)'s errno line becomes the error's code; anything else is reported raw", () => {
+    const fails = (r: Partial<ReturnType<SpawnSyncClone>>) => () =>
+      rfVzCloneRunner("/p/rf-vz", () => ({ ...ok, status: 1, ...r }))("/s", "/t");
+    expect(fails({ stderr: "rf-vz clone: ENOTSUP Operation not supported\n" })).toThrow(expect.objectContaining({ code: "ENOTSUP", message: "clonefile: ENOTSUP Operation not supported" }));
+    expect(fails({ stderr: "rf-vz clone: E99 Unknown error: 99\n" })).toThrow(expect.objectContaining({ code: "E99" }));
+    expect(fails({ status: 125, stderr: "rf-vz: usage: rf-vz clone ...\n" })).toThrow(/rf-vz clone failed \(exit 125\): rf-vz: usage/);
+    expect(fails({ status: null, signal: "SIGKILL", stderr: "" })).toThrow(/rf-vz clone failed \(signal SIGKILL\): no message/);
+    expect(fails({ status: null, error: new Error("spawnSync /p/rf-vz ENOENT") })).toThrow(/rf-vz clone did not run: spawnSync \/p\/rf-vz ENOENT/);
+  });
+
+  test("the real spawn passes an empty environment and only the three arguments", () => {
+    const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "rf-vz-clone-")));
+    dirs.push(base);
+    const out = path.join(base, "out");
+    const fake = path.join(base, "rf-vz");
+    fs.writeFileSync(fake, `#!/bin/sh\n/usr/bin/env > ${out}.env\nprintf '%s\\n' "$@" > ${out}.args\necho 'rf-vz clone: EXDEV Cross-device link' >&2\nexit 1\n`, { mode: 0o700 });
+    const leakMarker = "RF_SHOULD_NOT_LEAK";
+    process.env[leakMarker] = "1";
+    try {
+      expect(() => rfVzCloneRunner(fake)("/s/img", "/t/disk")).toThrow(expect.objectContaining({ code: "EXDEV" }));
+    } finally {
+      delete process.env[leakMarker];
+    }
+    expect(fs.readFileSync(`${out}.args`, "utf8")).toBe("clone\n/s/img\n/t/disk\n");
+    expect(fs.readFileSync(`${out}.env`, "utf8")).not.toContain(leakMarker);
+  });
+
 });

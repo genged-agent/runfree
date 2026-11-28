@@ -27,6 +27,8 @@
 //
 // The clone shares the image's blocks until the guest writes, so it costs
 // what QEMU's throwaway layer costs, and the image itself is never written.
+// `rf-vz clone` makes it with clonefile(2): Node's COPYFILE_FICLONE_FORCE
+// answers ENOSYS on macOS (libuv implements it with the Linux FICLONE ioctl).
 // It is a clone or nothing: no full-copy fallback (a full copy of a
 // multi-GiB image per session is a disk and time cost the user never chose).
 // It goes when the helper exits; a clone left by a crash sits in a dead
@@ -36,7 +38,7 @@
 // QMP and so no `VSERPORT_CHANGE` (VM-MX-10), and no chardev reconnect of its
 // own (the helper's socket bridge provides one client at a time, VM-MX-11).
 
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { Readable } from "node:stream";
@@ -164,20 +166,61 @@ export function vzSessionDiskPath(scratchDir: string, index: number): string {
   return path.join(scratchDir, `disk-${index}.img`);
 }
 
-/** Errors that mean "this volume cannot clone here" (not APFS, or two volumes). */
-const CLONE_UNSUPPORTED = new Set(["ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EXDEV", "EINVAL"]);
-
-export type CopyFile = (src: string, dst: string, mode: number) => void;
+/**
+ * clonefile(2) errors that mean "this volume cannot clone here": ENOTSUP (the
+ * file system has no clones: not APFS) and EXDEV (image and target on two
+ * volumes). Any other error, ENOSYS included, is reported as itself.
+ */
+const CLONE_UNSUPPORTED = new Set(["ENOTSUP", "EXDEV"]);
 
 /**
- * One APFS clone (`copyfile(3)` with COPYFILE_CLONE_FORCE, through libuv's
- * COPYFILE_FICLONE_FORCE): never a full copy, never over an existing file
- * (EXCL). The source must be a regular file and the target's folder a real
- * 0700 folder of this user (the session's scratch/). The clone is checked
- * (regular, one link, the image's size) and made 0600 through its own fd
- * opened without following a link; a failed check removes it again.
+ * Makes `target` a clone of `source` or throws; the thrown error's `code` is
+ * clonefile(2)'s errno name when it failed there.
  */
-export function cloneSessionDisk(source: string, target: string, copy: CopyFile = fs.copyFileSync): void {
+export type CloneRunner = (source: string, target: string) => void;
+
+/** `rf-vz clone` may take this long (a clone is metadata only). */
+export const RF_VZ_CLONE_TIMEOUT_MS = 30_000;
+
+/** clonefile(2)'s failure line from `rf-vz clone`: `rf-vz clone: <ERRNO> <text>`. */
+const RF_VZ_CLONE_ERROR = /^rf-vz clone: (E[A-Z0-9]+) (.*)$/m;
+
+export type SpawnSyncClone = (
+  file: string,
+  args: string[],
+) => Readonly<{ status: number | null; signal: NodeJS.Signals | null; stderr: string; error?: Error | undefined }>;
+
+const DEFAULT_SPAWN_SYNC_CLONE: SpawnSyncClone = (file, args) => {
+  const r = spawnSync(file, args, { env: {}, stdio: ["ignore", "ignore", "pipe"], encoding: "utf8", timeout: RF_VZ_CLONE_TIMEOUT_MS, killSignal: "SIGKILL" });
+  return { status: r.status, signal: r.signal, stderr: r.stderr ?? "", error: r.error };
+};
+
+/**
+ * The clone through the verified `rf-vz` part (`rf-vz clone`, clonefile(2)):
+ * Node cannot clone on macOS (libuv's COPYFILE_FICLONE_FORCE is the Linux
+ * FICLONE ioctl and answers ENOSYS there), and clonefile(2) never copies.
+ */
+export function rfVzCloneRunner(launcher: string, run: SpawnSyncClone = DEFAULT_SPAWN_SYNC_CLONE): CloneRunner {
+  return (source, target) => {
+    const r = run(launcher, ["clone", source, target]);
+    if (r.error !== undefined) throw new Error(`rf-vz clone did not run: ${r.error.message}`);
+    if (r.status === 0) return;
+    const m = RF_VZ_CLONE_ERROR.exec(r.stderr);
+    const how = r.status === null ? `signal ${r.signal ?? "?"}` : `exit ${r.status}`;
+    if (m !== null) throw Object.assign(new Error(`clonefile: ${m[1]} ${m[2]}`), { code: m[1] });
+    throw new Error(`rf-vz clone failed (${how}): ${r.stderr.trim().slice(0, 300) || "no message"}`);
+  };
+}
+
+/**
+ * One APFS clone through `clone` (in the product `rfVzCloneRunner`):
+ * never a full copy, never over an existing file. The source must be a
+ * regular file and the target's folder a real 0700 folder of this user (the
+ * session's scratch/). The clone is checked (regular, one link, the image's
+ * size) and made 0600 through its own fd opened without following a link;
+ * a failed check removes it again.
+ */
+export function cloneSessionDisk(source: string, target: string, clone: CloneRunner): void {
   const fail = (message: string): never => refuse(`cannot make the session disk ${target}: ${message}`);
   const src = fs.lstatSync(source, { throwIfNoEntry: false });
   if (src === undefined || src.isSymbolicLink() || !src.isFile()) fail(`the image ${source} is not a regular file`);
@@ -188,7 +231,7 @@ export function cloneSessionDisk(source: string, target: string, copy: CopyFile 
     fail(`${folder} is not a private folder of this user`);
   }
   try {
-    copy(source, target, fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE_FORCE);
+    clone(source, target);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code ?? "";
     if (code === "EEXIST") fail("a file is already there; a session disk is never reused");
@@ -197,7 +240,7 @@ export function cloneSessionDisk(source: string, target: string, copy: CopyFile 
         `this volume cannot clone ${source} there (${code}). The session disk must be an APFS clone, so the image and the session folder must be on one APFS volume; Runfree does not fall back to a full copy`,
       );
     }
-    throw error;
+    fail(`the clone failed: ${(error as Error).message}`);
   }
   let fd: number | undefined;
   try {
@@ -215,13 +258,14 @@ export function cloneSessionDisk(source: string, target: string, copy: CopyFile 
 }
 
 export type SessionDiskDeps = Readonly<{
-  clone(source: string, target: string): void;
+  /** `launcher` is the verified `rf-vz` part, which makes the clone. */
+  clone(launcher: string, source: string, target: string): void;
   /** Never throws: what is left goes with the session folder (its removal or gc). */
   remove(target: string): void;
 }>;
 
 export const DEFAULT_SESSION_DISK_DEPS: SessionDiskDeps = Object.freeze({
-  clone: (source: string, target: string) => cloneSessionDisk(source, target),
+  clone: (launcher: string, source: string, target: string) => cloneSessionDisk(source, target, rfVzCloneRunner(launcher)),
   remove: (target: string) => {
     try {
       // unlink never follows a link: a swapped-in link is only unlinked.
@@ -308,7 +352,7 @@ export class VzLauncher implements VmLauncher<VzStart> {
     let bootConsole: BootConsole;
     try {
       for (const c of clones) {
-        diskDeps.clone(c.source, c.target);
+        diskDeps.clone(launcher, c.source, c.target);
         made.push(c.target);
       }
       bootConsole = BootConsole.create(o.consolePath, () => child?.kill("SIGKILL"), d.consoleFile);

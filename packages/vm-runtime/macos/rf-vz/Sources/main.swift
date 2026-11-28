@@ -29,6 +29,9 @@
 // a framework error exits 1; SIGTERM or SIGINT stops the VM; the death of
 // the parent (projectd) stops it too (a kqueue process watch, re-checked
 // after arming). Exit 125: refused before anything started.
+//
+// `rf-vz clone` (Clone.swift) makes a session disk's APFS clone for the host
+// side and exits; it starts no VM.
 
 import Darwin
 import Foundation
@@ -38,9 +41,10 @@ umask(0o077)
 signal(SIGPIPE, SIG_IGN)
 
 let argv = Array(CommandLine.arguments.dropFirst())
-guard let mode = argv.first else { fail("usage: rf-vz boot ... | rf-vz probe ...") }
+guard let mode = argv.first else { fail("usage: rf-vz boot ... | rf-vz clone <source> <target> | rf-vz probe ...") }
 switch mode {
 case "boot": break
+case "clone": clone(Array(argv.dropFirst()))
 case "probe": probe(Array(argv.dropFirst()))
 default: fail("unknown mode \(mode)")
 }

@@ -44,6 +44,17 @@ set -euo pipefail
 #   M1-proxy    the arm64 proxy image boots read-only under the framework
 #               (`rf.role=proxy`) to the arm64 proxy's `vm-entry`, whose
 #               control `hello` names the binary inside the image (D2)
+#   M1-clone    `rf-vz clone` (clonefile(2)) makes the per-session disk: a
+#               clone of a small image costs almost no free space, writes to
+#               it leave the image unchanged, an existing target is refused,
+#               and a volume that is not APFS (an ExFAT disk image in the work
+#               folder) is refused with ENOTSUP
+#
+#   scripts/mac-spike.sh clone             on the Mac: only the M1-clone checks
+#                                          and the real-clone unit test (builds
+#                                          rf-vz; no bundle, no VM). Writes less
+#                                          than 100 MB, all in its own /tmp
+#                                          folder, and removes the image files
 # Not covered (needs more M1 work): the dialer and the proxy VM lifecycle
 # (projectd on macOS), VSERPORT_CHANGE (no QMP on the framework).
 
@@ -435,6 +446,101 @@ run() {
   longest="${state}/runfree/projects/0123456789ab/vm/s-4096-abcdef/ctl"
   if [ "${#longest}" -le 103 ]; then note PASS M0-sunpath "worst-case socket path is ${#longest} bytes (limit 103): ${longest}"; else note FAIL M0-sunpath "worst-case socket path is ${#longest} bytes, over 103: ${longest}"; fi
 
+  clone_checks "${W}/bin/plain/rf-vz" "${W}"
+
+  print_summary
+}
+
+clone_cleanup() {
+  # Detaches the M1-clone ExFAT image if it is still attached (EXIT trap).
+  if [ -n "${CLONE_MNT:-}" ] && mount | grep -qF " on ${CLONE_MNT} "; then
+    hdiutil detach "${CLONE_MNT}" -quiet 2>/dev/null || hdiutil detach "${CLONE_MNT}" -force -quiet 2>/dev/null || true
+  fi
+  CLONE_MNT=""
+}
+
+clone_checks() {
+  # clone_checks <rf-vz> <work folder>: the M1-clone item. Small on purpose:
+  # a 64 MiB sparse image with 16 MiB of data, a 32 MiB ExFAT image; all of it
+  # under <work folder>/clone, removed at the end (also on failure).
+  local vz="$1" d="$2/clone" img before after drop sum0 sum1 err
+  mkdir -m 0700 "${d}" || { note FAIL M1-clone "cannot make ${d}"; return 0; }
+  CLONE_MNT=""
+  trap clone_cleanup EXIT
+  img="${d}/img"
+  mkfile -n 64m "${img}"
+  dd if=/dev/urandom of="${img}" bs=1048576 count=16 conv=notrunc 2>/dev/null
+  sync
+  note INFO M1-clone "work folder volume: $(diskutil info "$(df "${d}" | awk 'NR==2 {print $1}')" 2>/dev/null | sed -n 's/^ *File System Personality: *//p')"
+  sum0="$(shasum -a 256 "${img}" | cut -d' ' -f1)"
+  before="$(df -k "${d}" | awk 'NR==2 {print $4}')"
+  if "${vz}" clone "${img}" "${d}/disk-0.img" 2> "${d}/clone.err"; then
+    sync
+    after="$(df -k "${d}" | awk 'NR==2 {print $4}')"
+    drop=$((before - after))
+    if [ "${drop}" -lt 8192 ]; then
+      note PASS M1-clone "rf-vz clone of a 64 MiB image holding 16 MiB of data: free space dropped ${drop} KiB (a full copy needs 16384)"
+    else
+      note FAIL M1-clone "free space dropped ${drop} KiB after rf-vz clone (a clone should cost far less than 16384; other disk activity can also cause this)"
+    fi
+    chmod 0600 "${d}/disk-0.img"
+    printf 'guest-wrote' | dd of="${d}/disk-0.img" bs=1 conv=notrunc 2>/dev/null
+    sum1="$(shasum -a 256 "${img}" | cut -d' ' -f1)"
+    if [ "${sum0}" = "${sum1}" ] && [ "$(stat -f '%Lp %l' "${d}/disk-0.img")" = "600 1" ]; then
+      note PASS M1-clone "the clone is 0600 with one link; writing to it leaves the image unchanged"
+    else
+      note FAIL M1-clone "image changed after a write to its clone, or the clone is not 0600 with one link ($(stat -f '%Lp %l' "${d}/disk-0.img"))"
+    fi
+    if "${vz}" clone "${img}" "${d}/disk-0.img" 2> "${d}/clone.err"; then
+      note FAIL M1-clone "rf-vz clone replaced an existing target"
+    elif grep -q '^rf-vz clone: EEXIST ' "${d}/clone.err"; then
+      note PASS M1-clone "an existing target is refused: $(head -n 1 "${d}/clone.err")"
+    else
+      note FAIL M1-clone "an existing target gave $(head -n 1 "${d}/clone.err"), want EEXIST"
+    fi
+  else
+    note FAIL M1-clone "rf-vz clone failed on this volume: $(head -n 1 "${d}/clone.err")"
+  fi
+  rm -f "${img}" "${d}/disk-0.img"
+
+  # A volume that is not APFS: a small ExFAT disk image, attached inside the work folder only.
+  mkdir -m 0700 "${d}/exfat"
+  if hdiutil create -size 32m -fs ExFAT -volname RFCLONE "${d}/exfat.dmg" -quiet \
+    && CLONE_MNT="${d}/exfat" && hdiutil attach "${d}/exfat.dmg" -nobrowse -noautoopen -mountpoint "${CLONE_MNT}" -quiet; then
+    dd if=/dev/urandom of="${CLONE_MNT}/one" bs=1048576 count=1 2>/dev/null
+    if "${vz}" clone "${CLONE_MNT}/one" "${CLONE_MNT}/two" 2> "${d}/clone.err"; then
+      note FAIL M1-clone "rf-vz clone succeeded on ExFAT; it must refuse there"
+    elif grep -q '^rf-vz clone: ENOTSUP ' "${d}/clone.err"; then
+      note PASS M1-clone "ExFAT volume refused: $(head -n 1 "${d}/clone.err")"
+    else
+      note FAIL M1-clone "ExFAT volume gave $(head -n 1 "${d}/clone.err"); the host side maps only ENOTSUP and EXDEV to the APFS refusal"
+    fi
+    if [ -e "${CLONE_MNT}/two" ]; then note FAIL M1-clone "a file was left at the refused target on ExFAT"; fi
+  else
+    note FAIL M1-clone "could not create or attach the ExFAT test image"
+  fi
+  clone_cleanup
+  trap - EXIT
+  rm -rf "${d}"
+}
+
+clone_only() {
+  [ "$(uname -s)" = Darwin ] || die "clone is for the Mac"
+  [ "$(uname -m)" = arm64 ] || die "Apple Silicon only"
+  for command in swiftc codesign plutil pnpm shasum hdiutil mkfile diskutil; do
+    command -v "${command}" >/dev/null 2>&1 || die "missing ${command}; see the prerequisites at the top of this script"
+  done
+  W="$(mktemp -d /tmp/rfs.XXXXXX)"
+  W="$(cd "${W}" && pwd -P)"
+  note INFO M1-clone "repo $(git -C "${repo}" rev-parse --short HEAD); work ${W}"
+  sign_variant plain "${repo}/packages/vm-runtime/macos/rf-vz/rf-vz.entitlements" || { print_summary; exit 1; }
+  clone_checks "${W}/bin/plain/rf-vz" "${W}"
+  if (cd "${repo}" && RUNFREE_TEST_RF_VZ="${W}/bin/plain/rf-vz" pnpm exec vitest run packages/cli/src/vm/vz-launcher.test.ts -t "a real APFS clone") > "${W}/vitest-clone.log" 2>&1 \
+    && grep -Eq 'Tests +1 passed' "${W}/vitest-clone.log"; then
+    note PASS M1-clone "unit test with the real rf-vz: $(grep -E 'Tests ' "${W}/vitest-clone.log" | tr -s ' ')"
+  else
+    note FAIL M1-clone "unit test with the real rf-vz: $(grep -E 'Tests |×|Error' "${W}/vitest-clone.log" | head -n 3 | tr -s ' ' | tr '\n' ' ')"
+  fi
   print_summary
 }
 
@@ -455,8 +561,9 @@ case "${1:-}" in
     shift
     run "$@"
     ;;
+  clone) clone_only ;;
   *)
-    printf 'usage: %s bundle | run <bundle.tgz> <sha256>\n' "$0" >&2
+    printf 'usage: %s bundle | run <bundle.tgz> <sha256> | clone\n' "$0" >&2
     exit 2
     ;;
 esac
