@@ -139,12 +139,32 @@ describe("macOS start time and liveness through ps (no /proc)", () => {
     expect(darwinProcess(42, ps(0, "R+ Sun Nov  1 00:00:00 2026\n"))).toEqual({ kind: "running", startTime: String(Date.UTC(2026, 10, 1) / 1000) });
   });
 
+  const esrch = (): void => {
+    throw Object.assign(new Error("no such process"), { code: "ESRCH" });
+  };
+
   test("a zombie or a missing pid has exited: no start time, not alive", () => {
     for (const run of [ps(0, "Z    Sat Nov 28 10:00:07 2026\n"), ps(1, "")]) {
-      expect(darwinProcess(42, run)).toEqual({ kind: "exited" });
-      expect(procStartTime(42, { ...noProc, platform: "darwin", ps: run })).toBeUndefined();
-      expect(processAlive(42, { ...noProc, platform: "darwin", ps: run, kill: () => {} })).toBe(false);
+      expect(darwinProcess(42, run, esrch)).toEqual({ kind: "exited" });
+      expect(procStartTime(42, { ...noProc, platform: "darwin", ps: run, existsProbe: esrch })).toBeUndefined();
+      expect(processAlive(42, { ...noProc, platform: "darwin", ps: run, existsProbe: esrch })).toBe(false);
     }
+  });
+
+  // Security review F1: ps exits 1 with no line both for a missing pid and
+  // when it fails itself; a failing ps must not make a live owner look gone.
+  test("ps exit 1 with no line is not 'exited' when ps wrote an error or kill finds the pid", () => {
+    const failing: PsRunner = () => ({ status: 1, stdout: "", stderr: "ps: sysctl failed\n" });
+    const present = (): void => {};
+    expect(darwinProcess(42, failing, esrch)).toEqual({ kind: "unknown" });
+    expect(darwinProcess(42, ps(1, ""), present)).toEqual({ kind: "unknown" });
+    const eperm = (): void => {
+      throw Object.assign(new Error("not permitted"), { code: "EPERM" });
+    };
+    expect(darwinProcess(42, ps(1, ""), eperm)).toEqual({ kind: "unknown" });
+    expect(() => procStartTime(42, { ...noProc, platform: "darwin", ps: ps(1, ""), existsProbe: present })).toThrow(/no clear answer/);
+    expect(() => procStartTime(42, { ...noProc, platform: "darwin", ps: failing, existsProbe: esrch })).toThrow(/no clear answer/);
+    expect(processAlive(42, { ...noProc, platform: "darwin", ps: ps(1, ""), existsProbe: present })).toBe(true);
   });
 
   test("one unclear ps answer is retried once", () => {
@@ -176,9 +196,9 @@ describe("macOS start time and liveness through ps (no /proc)", () => {
       expect(() => procStartTime(42, { ...noProc, platform: "darwin", ps: run })).toThrow(/cannot read the start time of process 42/);
       const esrch = Object.assign(new Error("no such process"), { code: "ESRCH" });
       const eperm = Object.assign(new Error("not permitted"), { code: "EPERM" });
-      expect(processAlive(42, { ...noProc, platform: "darwin", ps: run, kill: () => {} })).toBe(true);
-      expect(processAlive(42, { ...noProc, platform: "darwin", ps: run, kill: () => { throw eperm; } })).toBe(true);
-      expect(processAlive(42, { ...noProc, platform: "darwin", ps: run, kill: () => { throw esrch; } })).toBe(false);
+      expect(processAlive(42, { ...noProc, platform: "darwin", ps: run, existsProbe: () => {} })).toBe(true);
+      expect(processAlive(42, { ...noProc, platform: "darwin", ps: run, existsProbe: () => { throw eperm; } })).toBe(true);
+      expect(processAlive(42, { ...noProc, platform: "darwin", ps: run, existsProbe: () => { throw esrch; } })).toBe(false);
     }
   });
 
@@ -190,7 +210,7 @@ describe("macOS start time and liveness through ps (no /proc)", () => {
     expect(processAlive(42, proc)).toBe(true);
     expect(processAlive(42, { ...proc, readFile: () => `42 (node) Z ${rest}` })).toBe(false);
     const enoent = Object.assign(new Error("gone"), { code: "ENOENT" });
-    expect(processAlive(42, { ...proc, readFile: () => { throw enoent; }, kill: () => {} })).toBe(false);
+    expect(processAlive(42, { ...proc, readFile: () => { throw enoent; }, existsProbe: () => {} })).toBe(false);
     expect(run.calls).toEqual([]);
   });
 

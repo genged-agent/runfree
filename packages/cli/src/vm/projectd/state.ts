@@ -163,7 +163,7 @@ export function parseProcStartTime(stat: string): string | undefined {
  * One `/bin/ps -o stat= -o lstart= -p <pid>` run (macOS): its exit status
  * (null when it did not run or timed out) and its stdout.
  */
-export type PsRunner = (pid: number) => Readonly<{ status: number | null; stdout: string }>;
+export type PsRunner = (pid: number) => Readonly<{ status: number | null; stdout: string; stderr?: string }>;
 
 export const DEFAULT_PS_RUNNER: PsRunner = (pid) => {
   // Absolute path, fixed argv, C locale and UTC: the same process always
@@ -171,10 +171,14 @@ export const DEFAULT_PS_RUNNER: PsRunner = (pid) => {
   const r = childProcess.spawnSync("/bin/ps", ["-o", "stat=", "-o", "lstart=", "-p", String(pid)], {
     encoding: "utf8",
     env: { LC_ALL: "C", TZ: "UTC" },
-    stdio: ["ignore", "pipe", "ignore"],
+    stdio: ["ignore", "pipe", "pipe"],
     timeout: 5_000,
   });
-  return { status: r.error || r.signal ? null : r.status, stdout: typeof r.stdout === "string" ? r.stdout : "" };
+  return {
+    status: r.error || r.signal ? null : r.status,
+    stdout: typeof r.stdout === "string" ? r.stdout : "",
+    stderr: typeof r.stderr === "string" ? r.stderr : "",
+  };
 };
 
 export type ProcReader = Readonly<{
@@ -183,6 +187,8 @@ export type ProcReader = Readonly<{
   platform?: NodeJS.Platform;
   ps?: PsRunner;
 }>;
+/** `kill(pid, 0)`; throws ESRCH once no process has the pid (injectable for tests). */
+export type KillProbe = Readonly<{ existsProbe?(pid: number, signal: 0): void }>;
 export const DEFAULT_PROC_READER: ProcReader = Object.freeze({
   readFile: (file: string) => fs.readFileSync(file, "utf8"),
   platform: process.platform,
@@ -194,6 +200,20 @@ const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "
 const PS_LINE = /^(\S+)\s+(?:Sun|Mon|Tue|Wed|Thu|Fri|Sat) ([A-Z][a-z]{2}) {1,2}(\d{1,2}) (\d{2}):(\d{2}):(\d{2}) (\d{4})$/;
 
 /** What `ps` says about one pid on macOS. `unknown`: ps failed or printed something else. */
+const defaultKill = (pid: number, signal: 0): void => {
+  process.kill(pid, signal);
+};
+
+/** "no such process" from `kill(pid, 0)`; anything else (alive, EPERM, other) is not. */
+function killSaysGone(pid: number, kill: (pid: number, signal: 0) => void): boolean {
+  try {
+    kill(pid, 0);
+    return false;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "ESRCH";
+  }
+}
+
 export type DarwinProcess = Readonly<{ kind: "running"; startTime: string }> | Readonly<{ kind: "exited" }> | Readonly<{ kind: "unknown" }>;
 
 /**
@@ -201,14 +221,21 @@ export type DarwinProcess = Readonly<{ kind: "running"; startTime: string }> | R
  * fork) as whole seconds since the epoch. Coarser than Linux's clock ticks:
  * a pid reused within the same second would match. macOS hands out pids in
  * order up to 99998 before it wraps, so that needs about 100,000 forks in one
- * second. ps exits 1 with no line when no process has the pid; a zombie (`Z`)
- * has exited.
+ * second. ps exits 1 with no line when no process has the pid, but also when
+ * it fails itself; so "exited" also needs an empty stderr and `kill(pid, 0)`
+ * saying no such process (security review F1). A zombie (`Z`) has exited.
  */
-export function darwinProcess(pid: number, ps: PsRunner = DEFAULT_PS_RUNNER): DarwinProcess {
+export function darwinProcess(
+  pid: number,
+  ps: PsRunner = DEFAULT_PS_RUNNER,
+  kill: (pid: number, signal: 0) => void = defaultKill,
+): DarwinProcess {
   if (!Number.isSafeInteger(pid) || pid < 1) return { kind: "exited" };
   const r = ps(pid);
   const text = r.stdout.trim();
-  if (r.status === 1 && text === "") return { kind: "exited" };
+  if (r.status === 1 && text === "") {
+    return (r.stderr ?? "").trim() === "" && killSaysGone(pid, kill) ? { kind: "exited" } : { kind: "unknown" };
+  }
   if (r.status !== 0) return { kind: "unknown" };
   const lines = text.split("\n");
   const m = lines.length === 1 ? PS_LINE.exec(lines[0] as string) : null;
@@ -228,11 +255,12 @@ export function darwinProcess(pid: number, ps: PsRunner = DEFAULT_PS_RUNNER): Da
  * reads undefined as "that owner is gone, reclaim its files", so an unread
  * answer must not look like one. Linux keeps its /proc read as it was.
  */
-export function procStartTime(pid: number, proc: ProcReader = DEFAULT_PROC_READER): string | undefined {
+export function procStartTime(pid: number, proc: ProcReader & KillProbe = DEFAULT_PROC_READER): string | undefined {
   if (proc.platform === "darwin") {
     const ps = proc.ps ?? DEFAULT_PS_RUNNER;
-    let p = darwinProcess(pid, ps);
-    if (p.kind === "unknown") p = darwinProcess(pid, ps);
+    const kill = proc.existsProbe ?? defaultKill;
+    let p = darwinProcess(pid, ps, kill);
+    if (p.kind === "unknown") p = darwinProcess(pid, ps, kill);
     if (p.kind === "unknown") throw new CliError(`cannot read the start time of process ${pid}: /bin/ps gave no clear answer`);
     return p.kind === "running" ? p.startTime : undefined;
   }
@@ -251,18 +279,12 @@ export function procStartTime(pid: number, proc: ProcReader = DEFAULT_PROC_READE
  */
 export function processAlive(
   pid: number,
-  proc: ProcReader & Readonly<{ kill?(pid: number, signal: 0): void }> = DEFAULT_PROC_READER,
+  proc: ProcReader & KillProbe = DEFAULT_PROC_READER,
 ): boolean {
-  const probe = (): boolean => {
-    try {
-      (proc.kill ?? ((p: number, sig: 0) => process.kill(p, sig)))(pid, 0);
-      return true;
-    } catch (e) {
-      return (e as NodeJS.ErrnoException).code !== "ESRCH";
-    }
-  };
+  const kill = proc.existsProbe ?? defaultKill;
+  const probe = (): boolean => !killSaysGone(pid, kill);
   if (proc.platform === "darwin") {
-    const p = darwinProcess(pid, proc.ps ?? DEFAULT_PS_RUNNER);
+    const p = darwinProcess(pid, proc.ps ?? DEFAULT_PS_RUNNER, kill);
     return p.kind === "unknown" ? probe() : p.kind === "running";
   }
   try {
