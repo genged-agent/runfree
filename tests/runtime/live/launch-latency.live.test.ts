@@ -97,7 +97,9 @@ const coreTest = liveTierSelected("core") ? test : test.skip;
 // dead-owner case's setup crashes in startHeldPeers: the held peer exits 1
 // about 34 s in with "Docker failed to inspect the foreground session
 // container". Skipped there only, under investigation; remove once fixed.
-const coreTestNotDockerDesktop = process.env.TEST_RUNTIME_BACKEND === "docker-desktop" ? test.skip : coreTest;
+// TEST_RUN_KNOWN_FAILING=1 runs it anyway (for the diagnosis).
+const coreTestNotDockerDesktop =
+  process.env.TEST_RUNTIME_BACKEND === "docker-desktop" && process.env.TEST_RUN_KNOWN_FAILING !== "1" ? test.skip : coreTest;
 const extendedTest = liveTierSelected("extended") ? test : test.skip;
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
