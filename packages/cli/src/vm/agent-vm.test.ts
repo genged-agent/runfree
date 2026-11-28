@@ -653,7 +653,8 @@ describe("attach (WP3.3, review S3)", () => {
 });
 
 describe("defaultAgentVmDeps", () => {
-  // `alive` reads /proc/<pid>/stat (Linux); the macOS check is owed with M1.
+  // The zombie wait reads /proc (Linux); state.test.ts covers processAlive on
+  // both platforms (macOS through ps).
   test.skipIf(process.platform !== "linux")("alive: this process runs; an exited child (zombie or reaped) does not", async () => {
     const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "rf-agent-vm-")));
     dirs.push(base);

@@ -16,6 +16,7 @@
 // a refusal; nothing is changed or removed (SEC-12). The socket budget check
 // (VM-PD-1a) runs first, before the folder is made.
 
+import childProcess from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -158,14 +159,119 @@ export function parseProcStartTime(stat: string): string | undefined {
   return start !== undefined && /^\d+$/.test(start) ? start : undefined;
 }
 
-export type ProcReader = Readonly<{ readFile(file: string): string }>;
-export const DEFAULT_PROC_READER: ProcReader = Object.freeze({ readFile: (file: string) => fs.readFileSync(file, "utf8") });
+/**
+ * One `/bin/ps -o stat= -o lstart= -p <pid>` run (macOS): its exit status
+ * (null when it did not run or timed out) and its stdout.
+ */
+export type PsRunner = (pid: number) => Readonly<{ status: number | null; stdout: string }>;
 
+export const DEFAULT_PS_RUNNER: PsRunner = (pid) => {
+  // Absolute path, fixed argv, C locale and UTC: the same process always
+  // prints the same line, whatever the caller's PATH, locale or time zone.
+  const r = childProcess.spawnSync("/bin/ps", ["-o", "stat=", "-o", "lstart=", "-p", String(pid)], {
+    encoding: "utf8",
+    env: { LC_ALL: "C", TZ: "UTC" },
+    stdio: ["ignore", "pipe", "ignore"],
+    timeout: 5_000,
+  });
+  return { status: r.error || r.signal ? null : r.status, stdout: typeof r.stdout === "string" ? r.stdout : "" };
+};
+
+export type ProcReader = Readonly<{
+  readFile(file: string): string;
+  /** `darwin` reads the start time with `ps` (macOS has no /proc); anything else, or none, reads /proc. */
+  platform?: NodeJS.Platform;
+  ps?: PsRunner;
+}>;
+export const DEFAULT_PROC_READER: ProcReader = Object.freeze({
+  readFile: (file: string) => fs.readFileSync(file, "utf8"),
+  platform: process.platform,
+  ps: DEFAULT_PS_RUNNER,
+});
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+/** `<stat> <lstart>`; lstart in the C locale: "Sat Nov 28 10:00:00 2026" (day space-padded). */
+const PS_LINE = /^(\S+)\s+(?:Sun|Mon|Tue|Wed|Thu|Fri|Sat) ([A-Z][a-z]{2}) {1,2}(\d{1,2}) (\d{2}):(\d{2}):(\d{2}) (\d{4})$/;
+
+/** What `ps` says about one pid on macOS. `unknown`: ps failed or printed something else. */
+export type DarwinProcess = Readonly<{ kind: "running"; startTime: string }> | Readonly<{ kind: "exited" }> | Readonly<{ kind: "unknown" }>;
+
+/**
+ * macOS start time: `ps`'s lstart (the kernel's `p_starttime`, wall clock at
+ * fork) as whole seconds since the epoch. Coarser than Linux's clock ticks:
+ * a pid reused within the same second would match. macOS hands out pids in
+ * order up to 99998 before it wraps, so that needs about 100,000 forks in one
+ * second. ps exits 1 with no line when no process has the pid; a zombie (`Z`)
+ * has exited.
+ */
+export function darwinProcess(pid: number, ps: PsRunner = DEFAULT_PS_RUNNER): DarwinProcess {
+  if (!Number.isSafeInteger(pid) || pid < 1) return { kind: "exited" };
+  const r = ps(pid);
+  const text = r.stdout.trim();
+  if (r.status === 1 && text === "") return { kind: "exited" };
+  if (r.status !== 0) return { kind: "unknown" };
+  const lines = text.split("\n");
+  const m = lines.length === 1 ? PS_LINE.exec(lines[0] as string) : null;
+  if (!m) return { kind: "unknown" };
+  const [, stat, mon, day, hh, mm, ss, year] = m as unknown as [string, string, string, string, string, string, string, string];
+  if (stat.startsWith("Z")) return { kind: "exited" };
+  const month = MONTHS.indexOf(mon);
+  if (month < 0) return { kind: "unknown" };
+  const ms = Date.UTC(Number(year), month, Number(day), Number(hh), Number(mm), Number(ss));
+  if (!Number.isFinite(ms) || ms < 0) return { kind: "unknown" };
+  return { kind: "running", startTime: String(ms / 1000) };
+}
+
+/**
+ * The start time of a running `pid`, undefined once it has exited. On macOS
+ * a `ps` that does not answer clearly (twice) throws instead: every caller
+ * reads undefined as "that owner is gone, reclaim its files", so an unread
+ * answer must not look like one. Linux keeps its /proc read as it was.
+ */
 export function procStartTime(pid: number, proc: ProcReader = DEFAULT_PROC_READER): string | undefined {
+  if (proc.platform === "darwin") {
+    const ps = proc.ps ?? DEFAULT_PS_RUNNER;
+    let p = darwinProcess(pid, ps);
+    if (p.kind === "unknown") p = darwinProcess(pid, ps);
+    if (p.kind === "unknown") throw new CliError(`cannot read the start time of process ${pid}: /bin/ps gave no clear answer`);
+    return p.kind === "running" ? p.startTime : undefined;
+  }
   try {
     return parseProcStartTime(proc.readFile(`/proc/${pid}/stat`));
   } catch {
     return undefined;
+  }
+}
+
+/**
+ * True while `pid` runs (a zombie has exited). Linux reads `/proc/<pid>/stat`;
+ * macOS asks `ps`. When neither answers clearly, `kill(pid, 0)` decides, and
+ * only "no such process" counts as gone: a live process is never taken for
+ * dead because a read failed.
+ */
+export function processAlive(
+  pid: number,
+  proc: ProcReader & Readonly<{ kill?(pid: number, signal: 0): void }> = DEFAULT_PROC_READER,
+): boolean {
+  const probe = (): boolean => {
+    try {
+      (proc.kill ?? ((p: number, sig: 0) => process.kill(p, sig)))(pid, 0);
+      return true;
+    } catch (e) {
+      return (e as NodeJS.ErrnoException).code !== "ESRCH";
+    }
+  };
+  if (proc.platform === "darwin") {
+    const p = darwinProcess(pid, proc.ps ?? DEFAULT_PS_RUNNER);
+    return p.kind === "unknown" ? probe() : p.kind === "running";
+  }
+  try {
+    // `/proc/<pid>/stat`: "pid (comm) S ..."; the state follows the last ")".
+    const stat = proc.readFile(`/proc/${pid}/stat`);
+    return stat.slice(stat.lastIndexOf(")") + 2, stat.lastIndexOf(")") + 3) !== "Z";
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    return probe();
   }
 }
 

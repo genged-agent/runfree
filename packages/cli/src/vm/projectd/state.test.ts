@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -7,10 +8,14 @@ import { mkShortTmp } from "../../../../../tests/support/short-tmp.ts";
 
 import {
   assertVmFolder,
+  darwinProcess,
   ensureDialerFolder,
   ensureVmFolder,
   parsePidRecord,
   parseProcStartTime,
+  processAlive,
+  procStartTime,
+  type PsRunner,
   projectdPaths,
   readPidFile,
   writePidFile,
@@ -112,6 +117,94 @@ describe("pid record and /proc start time", () => {
     const link = path.join(root, "projectd.pid");
     fs.symlinkSync(real, link);
     expect(readPidFile(link)).toBeUndefined();
+  });
+});
+
+describe("macOS start time and liveness through ps (no /proc)", () => {
+  const ps = (status: number | null, stdout: string): PsRunner & { calls: number[] } => {
+    const calls: number[] = [];
+    return Object.assign((pid: number) => {
+      calls.push(pid);
+      return { status, stdout };
+    }, { calls });
+  };
+  const noProc = { readFile: (): string => { throw new Error("darwin must not read /proc"); } };
+
+  test("a running process's lstart is whole UTC seconds; the same line gives the same value", () => {
+    const run = ps(0, "Ss   Sat Nov 28 10:00:07 2026\n");
+    expect(darwinProcess(42, run)).toEqual({ kind: "running", startTime: String(Date.UTC(2026, 10, 28, 10, 0, 7) / 1000) });
+    expect(procStartTime(42, { ...noProc, platform: "darwin", ps: run })).toBe(String(Date.UTC(2026, 10, 28, 10, 0, 7) / 1000));
+    expect(run.calls).toEqual([42, 42]);
+    // A space-padded day.
+    expect(darwinProcess(42, ps(0, "R+ Sun Nov  1 00:00:00 2026\n"))).toEqual({ kind: "running", startTime: String(Date.UTC(2026, 10, 1) / 1000) });
+  });
+
+  test("a zombie or a missing pid has exited: no start time, not alive", () => {
+    for (const run of [ps(0, "Z    Sat Nov 28 10:00:07 2026\n"), ps(1, "")]) {
+      expect(darwinProcess(42, run)).toEqual({ kind: "exited" });
+      expect(procStartTime(42, { ...noProc, platform: "darwin", ps: run })).toBeUndefined();
+      expect(processAlive(42, { ...noProc, platform: "darwin", ps: run, kill: () => {} })).toBe(false);
+    }
+  });
+
+  test("one unclear ps answer is retried once", () => {
+    let n = 0;
+    const flaky: PsRunner = () => (n++ === 0 ? { status: null, stdout: "" } : { status: 0, stdout: "S Sat Nov 28 10:00:07 2026\n" });
+    expect(procStartTime(42, { ...noProc, platform: "darwin", ps: flaky })).toBe(String(Date.UTC(2026, 10, 28, 10, 0, 7) / 1000));
+    expect(n).toBe(2);
+  });
+
+  test("a bad pid never runs ps", () => {
+    const run = ps(0, "S Sat Nov 28 10:00:07 2026\n");
+    for (const pid of [0, -1, 1.5, Number.NaN]) expect(darwinProcess(pid, run)).toEqual({ kind: "exited" });
+    expect(run.calls).toEqual([]);
+  });
+
+  test("anything else is unknown: the start time read throws (fail closed), and liveness falls back to kill(pid, 0)", () => {
+    const bad = [
+      ps(null, ""),
+      ps(2, "ps: illegal option\n"),
+      ps(0, ""),
+      ps(0, "S Sat Nov 28 10:00:07 2026\nS Sat Nov 28 10:00:08 2026\n"),
+      ps(0, "S Sam Nov 28 10:00:07 2026\n"),
+      ps(0, "S Sat Xyz 28 10:00:07 2026\n"),
+      ps(0, "S 2026-11-28T10:00:07Z\n"),
+    ];
+    for (const run of bad) {
+      expect(darwinProcess(42, run)).toEqual({ kind: "unknown" });
+      // Never undefined: callers read that as "owner gone, reclaim".
+      expect(() => procStartTime(42, { ...noProc, platform: "darwin", ps: run })).toThrow(/cannot read the start time of process 42/);
+      const esrch = Object.assign(new Error("no such process"), { code: "ESRCH" });
+      const eperm = Object.assign(new Error("not permitted"), { code: "EPERM" });
+      expect(processAlive(42, { ...noProc, platform: "darwin", ps: run, kill: () => {} })).toBe(true);
+      expect(processAlive(42, { ...noProc, platform: "darwin", ps: run, kill: () => { throw eperm; } })).toBe(true);
+      expect(processAlive(42, { ...noProc, platform: "darwin", ps: run, kill: () => { throw esrch; } })).toBe(false);
+    }
+  });
+
+  test("Linux keeps reading /proc and never runs ps", () => {
+    const run = ps(0, "S Sat Nov 28 10:00:07 2026\n");
+    const rest = Array.from({ length: 49 }, (_, i) => String(i + 4)).join(" ");
+    const proc = { readFile: () => `42 (node) S ${rest}`, platform: "linux" as const, ps: run };
+    expect(procStartTime(42, proc)).toBe("22");
+    expect(processAlive(42, proc)).toBe(true);
+    expect(processAlive(42, { ...proc, readFile: () => `42 (node) Z ${rest}` })).toBe(false);
+    const enoent = Object.assign(new Error("gone"), { code: "ENOENT" });
+    expect(processAlive(42, { ...proc, readFile: () => { throw enoent; }, kill: () => {} })).toBe(false);
+    expect(run.calls).toEqual([]);
+  });
+
+  test.skipIf(process.platform !== "darwin" && process.platform !== "linux")("this host: this process is alive with a stable start time; a reaped child is not alive", async () => {
+    const a = procStartTime(process.pid);
+    expect(a).toMatch(/^\d+$/);
+    expect(procStartTime(process.pid)).toBe(a);
+    expect(processAlive(process.pid)).toBe(true);
+    const child = spawn("true", { stdio: "ignore" });
+    const pid = child.pid as number;
+    await new Promise((r) => (child.exitCode === null ? child.once("exit", r) : r(undefined)));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(processAlive(pid)).toBe(false);
+    expect(procStartTime(pid)).toBeUndefined();
   });
 });
 

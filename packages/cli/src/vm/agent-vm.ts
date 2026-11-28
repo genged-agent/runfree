@@ -72,7 +72,7 @@ import { sessionVmFolderName, VIRTIOFSD_FOLDER, VIRTIOFSD_SOCKET } from "./socke
 import { virtiofsdArgv } from "./virtiofs.ts";
 import type { ProjectdChildren } from "./projectd/children.ts";
 import type { AgentVmHandle, AgentVmLaunch } from "./projectd/sessions.ts";
-import { type ProjectdPaths, projectdVmFolders } from "./projectd/state.ts";
+import { processAlive, type ProjectdPaths, projectdVmFolders } from "./projectd/state.ts";
 
 /** VM-AG-10: the hard cap (D10). */
 export const AGENT_VM_MEMORY_MIB = 2048;
@@ -655,21 +655,7 @@ export function defaultAgentVmDeps(
         // Gone already.
       }
     },
-    alive: (pid) => {
-      try {
-        // `/proc/<pid>/stat`: "pid (comm) S ..."; the state follows the last ")".
-        const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
-        return stat.slice(stat.lastIndexOf(")") + 2, stat.lastIndexOf(")") + 3) !== "Z";
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
-        try {
-          process.kill(pid, 0);
-          return true;
-        } catch (e) {
-          return (e as NodeJS.ErrnoException).code !== "ESRCH";
-        }
-      }
-    },
+    alive: (pid) => processAlive(pid),
     isSocket: (file) => {
       try {
         return fs.lstatSync(file).isSocket();
