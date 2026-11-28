@@ -549,7 +549,7 @@ print_summary() {
   passed="$(printf '%s' "${summary}" | grep -c '^PASS' || true)"
   failed="$(printf '%s' "${summary}" | grep -c '^FAIL' || true)"
   {
-    printf '==== runfree mac spike M0 summary (paste this back) ====\n'
+    printf '==== runfree mac spike summary (paste this back) ====\n'
     printf '%s' "${summary}"
     printf '==== %s PASS, %s FAIL; logs in %s ====\n' "${passed}" "${failed}" "${W}"
   } | tee "${W}/summary.txt"
