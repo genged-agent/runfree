@@ -697,28 +697,30 @@ describe("internal session admission live matrix", () => {
     let child: childProcess.ChildProcess | undefined;
     let descendantPid: number | undefined;
     try {
-      const completion = superviseSessionAdmissionMatrixWorker({
-        cleanupRequestAfterMs: 500,
-        cleanupGraceMs: 100,
-        forceReapMs: 1_000,
-        spawnWorker() {
-          child = childProcess.spawn(
-            process.execPath,
-            [fixturePath, "ignore-term-worker", statePath],
-            { detached: true, stdio: "ignore" },
-          );
-          return child;
-        },
-        writeDiagnostic: (message) => diagnostics.push(message),
-      });
+      // The worker and its descendant both ignore TERM only once their
+      // handlers are installed; the supervisor's clock starts after both say
+      // so (observed), not at spawn, so a slow start cannot race the timers.
+      const worker = childProcess.spawn(
+        process.execPath,
+        [fixturePath, "ignore-term-worker", statePath],
+        { detached: true, stdio: "ignore" },
+      );
+      child = worker;
       await waitUntil(() => {
         try {
           const parsed = JSON.parse(fs.readFileSync(statePath, "utf8")) as { descendantPid?: unknown };
           if (typeof parsed.descendantPid === "number") descendantPid = parsed.descendantPid;
-          return descendantPid !== undefined;
+          return descendantPid !== undefined && fs.existsSync(`${statePath}.descendant`);
         } catch {
           return false;
         }
+      });
+      const completion = superviseSessionAdmissionMatrixWorker({
+        cleanupRequestAfterMs: 500,
+        cleanupGraceMs: 100,
+        forceReapMs: 1_000,
+        spawnWorker: () => worker,
+        writeDiagnostic: (message) => diagnostics.push(message),
       });
       const leaderPid = child?.pid;
       if (!leaderPid) throw new Error("watchdog hard-stop fixture has no leader pid");
