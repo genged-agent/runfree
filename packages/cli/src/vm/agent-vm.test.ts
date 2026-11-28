@@ -653,20 +653,17 @@ describe("attach (WP3.3, review S3)", () => {
 });
 
 describe("defaultAgentVmDeps", () => {
-  // The zombie wait reads /proc (Linux); state.test.ts covers processAlive on
-  // both platforms (macOS through ps).
-  test.skipIf(process.platform !== "linux")("alive: this process runs; an exited child (zombie or reaped) does not", async () => {
+  // Real host on both platforms (macOS answers through ps).
+  test("alive: this process runs; an exited child (zombie or reaped) does not", async () => {
     const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "rf-agent-vm-")));
     dirs.push(base);
     const deps = defaultAgentVmDeps({ paths: projectdPathsForVmDir(base, path.join(base, "vm")), uid, children: new ProjectdChildren(), log: () => {}, manifest: null });
     expect(deps.alive(process.pid)).toBe(true);
-    // Exited: a zombie until Node reaps it, then gone; neither can touch a file.
+    // Exited: a zombie until Node reaps it, then gone; neither counts as alive.
     const child = spawn("true", { stdio: "ignore" });
     const pid = child.pid as number;
-    for (let i = 0; i < 200 && fs.readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]?.[0] !== "Z"; i++) {
-      await new Promise((r) => setTimeout(r, 5));
-      if (!fs.existsSync(`/proc/${pid}`)) break;
-    }
+    await new Promise((r) => child.once("spawn", r));
+    for (let i = 0; i < 200 && deps.alive(pid); i++) await new Promise((r) => setTimeout(r, 5));
     expect(deps.alive(pid)).toBe(false);
     await new Promise((r) => (child.exitCode === null ? child.once("exit", r) : r(undefined)));
     await new Promise((r) => setTimeout(r, 20));
