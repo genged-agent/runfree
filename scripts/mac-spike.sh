@@ -58,6 +58,14 @@ set -euo pipefail
 #                                          rf-vz; no bundle, no VM). Writes less
 #                                          than 100 MB, all in its own /tmp
 #                                          folder, and removes the image files
+#   scripts/mac-spike.sh vm-suite <bundle.tgz> <sha256>
+#                                          on the Mac: completes the bundle's parts
+#                                          with the release rf-vz and rflock
+#                                          (scripts/vm-parts-darwin-host.ts; rustup
+#                                          installs the pinned Rust if missing), then
+#                                          make test-runtime-vm-mac against them and
+#                                          the bundle's agent test image; removes the
+#                                          parts copy and image after, keeps the logs
 # Not covered (needs more M1 work): the dialer and the proxy VM lifecycle
 # (projectd on macOS), VSERPORT_CHANGE (no QMP on the framework).
 
@@ -83,9 +91,12 @@ bundle() {
   cp -R "${parts}" "${out}/parts"
   mkfs.ext4 -q -F -E root_owner=0:0 "${out}/blank.ext4" 64M
   gzip -n -9 "${out}/blank.ext4"
+  # The macOS VM suite's agent test image (vm-suite mode; make vm-test-image-darwin-arm64).
+  (cd "${repo}" && pnpm exec tsx scripts/vm-test-image.ts "${out}/agent-test.ext4") >/dev/null
+  gzip -n -9 "${out}/agent-test.ext4"
   # The build label the proxy VM's hello must name: the binary inside the image (D2).
   printf 'sha256:%s\n' "$(unsquashfs -cat "${out}/parts/proxy.squashfs" app/proxy/runfree-proxy | sha256sum | cut -d' ' -f1)" > "${out}/proxy-build"
-  (cd "${out}" && sha256sum blank.ext4.gz proxy-build > BUNDLE.SHA256SUMS && sha256sum parts/SHA256SUMS >> BUNDLE.SHA256SUMS)
+  (cd "${out}" && sha256sum blank.ext4.gz agent-test.ext4.gz proxy-build > BUNDLE.SHA256SUMS && sha256sum parts/SHA256SUMS >> BUNDLE.SHA256SUMS)
   tar -C "${repo}/dist" -czf "${repo}/dist/mac-spike-bundle.tgz" mac-spike
   printf 'bundle: %s\n' "${repo}/dist/mac-spike-bundle.tgz"
   printf 'sha256: %s\n' "$(sha256sum "${repo}/dist/mac-spike-bundle.tgz" | cut -d' ' -f1)"
@@ -567,6 +578,47 @@ clone_only() {
   print_summary
 }
 
+vm_suite() {
+  # vm_suite <bundle.tgz> <sha256>: the macOS VM suite (make test-runtime-vm-mac)
+  # against this bundle's parts, completed here with the release rf-vz and rflock.
+  local tgz="${1:?usage: mac-spike.sh vm-suite <bundle.tgz> <sha256 the bundle step printed>}"
+  local want="${2:?usage: mac-spike.sh vm-suite <bundle.tgz> <sha256 the bundle step printed>}"
+  [ "$(uname -s)" = Darwin ] || die "vm-suite is for the Mac"
+  [ "$(uname -m)" = arm64 ] || die "Apple Silicon only"
+  for command in swiftc codesign plutil pnpm rustup shasum; do
+    command -v "${command}" >/dev/null 2>&1 || die "missing ${command}; see the prerequisites at the top of this script"
+  done
+  [ "$(shasum -a 256 "${tgz}" | cut -d' ' -f1)" = "${want}" ] || die "${tgz} does not have the SHA-256 the bundle step printed"
+  W="$(mktemp -d /tmp/rfs.XXXXXX)"
+  W="$(cd "${W}" && pwd -P)"
+  note INFO M1-vm "repo $(git -C "${repo}" rev-parse --short HEAD); work ${W}"
+  tar -C "${W}" -xzf "${tgz}"
+  local B="${W}/mac-spike"
+  (cd "${B}" && shasum -a 256 -c BUNDLE.SHA256SUMS >/dev/null && cd parts && shasum -a 256 -c SHA256SUMS >/dev/null) \
+    || die "the bundle does not match its SHA256SUMS"
+  [ -f "${B}/agent-test.ext4.gz" ] || die "this bundle has no agent test image: rebuild it with scripts/mac-spike.sh bundle"
+  gunzip "${B}/agent-test.ext4.gz"
+  # The parts folder layout runfree reads: <dir>/libexec/runfree/<version>/.
+  local parts="${W}/vm-parts/libexec/runfree/${version}"
+  mkdir -p "$(dirname "${parts}")"
+  cp -c -R "${B}/parts" "${parts}"
+  if (cd "${repo}" && pnpm exec tsx scripts/vm-parts-darwin-host.ts add-helpers "${parts}" "${version}") > "${W}/add-helpers.log" 2>&1; then
+    note PASS M1-vm "release rf-vz and rflock built and added; the folder is a complete darwin-arm64 parts folder"
+  else
+    note FAIL M1-vm "add-helpers failed: $(tail -n 3 "${W}/add-helpers.log" | tr '\n' ' ')"
+    print_summary
+    exit 1
+  fi
+  if (cd "${repo}" && RUNFREE_VM_PARTS_DIR="${parts}" RUNFREE_VM_TEST_IMAGE="${B}/agent-test.ext4" make test-runtime-vm-mac) > "${W}/vitest-vm.log" 2>&1; then
+    note PASS M1-vm "make test-runtime-vm-mac: $(grep -E 'Tests ' "${W}/vitest-vm.log" | tail -n 1 | tr -s ' ')"
+  else
+    note FAIL M1-vm "make test-runtime-vm-mac: $(grep -E 'Tests |×|Error' "${W}/vitest-vm.log" | head -n 4 | tr -s ' ' | tr '\n' ' ')"
+  fi
+  # The parts copy and the image (about 200 MB); the logs stay.
+  rm -rf "${W}/vm-parts" "${B}"
+  print_summary
+}
+
 print_summary() {
   local passed failed
   passed="$(printf '%s' "${summary}" | grep -c '^PASS' || true)"
@@ -585,8 +637,12 @@ case "${1:-}" in
     run "$@"
     ;;
   clone) clone_only ;;
+  vm-suite)
+    shift
+    vm_suite "$@"
+    ;;
   *)
-    printf 'usage: %s bundle | run <bundle.tgz> <sha256> | clone\n' "$0" >&2
+    printf 'usage: %s bundle | run <bundle.tgz> <sha256> | clone | vm-suite <bundle.tgz> <sha256>\n' "$0" >&2
     exit 2
     ;;
 esac

@@ -1,6 +1,6 @@
 SHELL := /bin/bash
 
-.PHONY: help test test-all test-release test-static test-unit test-agent test-proxy test-security test-property-soak test-mutation test-templates test-cli-e2e test-cli-e2e-live test-runtime test-runtime-core test-runtime-extended test-runtime-smoke test-runtime-live test-runtime-live-topology test-runtime-live-managed-launch test-runtime-live-egress test-runtime-live-connect-guard test-runtime-live-request-shape test-runtime-live-audit test-runtime-live-allowlist test-runtime-live-policy-mutation test-runtime-live-mcp-enable test-runtime-live-helper-reclaim test-runtime-live-host-service test-live-session-admission-docker-desktop test-live-session-admission-negative-docker-desktop test-live-session-admission-attached-docker-desktop test-live-session-renewal-docker-desktop test-live-session-independence-docker-desktop test-live-session-admission-crash-docker-desktop test-live-session-admission-drift-docker-desktop test-live-session-entry-gate-docker-desktop reclaim-runtime-sandbox reclaim-runtime-sandbox-apply test-watch test-vm-crates test-runtime-vm bench-vm vm-parts vm-parts-reproducible vm-parts-clean vm-parts-darwin-arm64 vm-parts-darwin-arm64-reproducible test-vm-arm64-guest test-git test-git-build git-bins-add git-bins-pin
+.PHONY: help test test-all test-release test-static test-unit test-agent test-proxy test-security test-property-soak test-mutation test-templates test-cli-e2e test-cli-e2e-live test-runtime test-runtime-core test-runtime-extended test-runtime-smoke test-runtime-live test-runtime-live-topology test-runtime-live-managed-launch test-runtime-live-egress test-runtime-live-connect-guard test-runtime-live-request-shape test-runtime-live-audit test-runtime-live-allowlist test-runtime-live-policy-mutation test-runtime-live-mcp-enable test-runtime-live-helper-reclaim test-runtime-live-host-service test-live-session-admission-docker-desktop test-live-session-admission-negative-docker-desktop test-live-session-admission-attached-docker-desktop test-live-session-renewal-docker-desktop test-live-session-independence-docker-desktop test-live-session-admission-crash-docker-desktop test-live-session-admission-drift-docker-desktop test-live-session-entry-gate-docker-desktop reclaim-runtime-sandbox reclaim-runtime-sandbox-apply test-watch test-vm-crates test-runtime-vm test-runtime-vm-mac vm-test-image-darwin-arm64 bench-vmvm-parts vm-parts-reproducible vm-parts-clean vm-parts-darwin-arm64 vm-parts-darwin-arm64-reproducible test-vm-arm64-guest test-git test-git-build git-bins-add git-bins-pin
 
 help:
 	@printf '%s\n' \
@@ -45,6 +45,8 @@ help:
 		'  make vm-parts-darwin-arm64-reproducible  vm-parts-darwin-arm64 twice (second --no-cache); fails unless byte-identical' \
 		'  make test-vm-arm64-guest  Boot the darwin-arm64 guest parts under qemu-system-aarch64 (TCG; guest-image evidence only, never macOS evidence)' \
 		'  make test-runtime-vm      VM live suite (tests/runtime/vm): runs vm-parts, then boots real agent VMs; needs KVM (no TCG yet)' \
+		'  make vm-test-image-darwin-arm64  Linux: the agent test image of the macOS VM suite into dist/vm-test-darwin-arm64' \
+		'  make test-runtime-vm-mac  macOS VM suite (tests/runtime/vm/mac) on an Apple Silicon Mac; needs RUNFREE_VM_PARTS_DIR and RUNFREE_VM_TEST_IMAGE' \
 		'  make bench-vm             VM measurements (tests/runtime/vm/bench): the numbers behind the VM runtime limits (by hand; needs KVM and Docker; BENCH_FILE=<file>, BENCH_IDLE_EXIT=1)' \
 		'  make test-git             Git-dependent tests on every pinned Git (GIT=<version> one lane, GIT_TEST=<file> one file)' \
 		'  make test-git-build GIT=<version>  Build one pinned Git from source into the cache (needs cc and libcurl dev files)' \
@@ -405,6 +407,28 @@ test-runtime-vm: vm-parts
 	cd $(VM_CRATES) && $(CARGO) build --locked --examples
 	pnpm run build:bin
 	pnpm exec vitest run --project runtime-vm
+
+# The macOS half of the VM live suite (plan phase M, M1): on an Apple Silicon
+# Mac the runtime-vm project runs tests/runtime/vm/mac/*.vm-mac.test.ts
+# (vitest.config.ts); tests/runtime/vm/mac/coverage.ts names why each Linux
+# file waits. Nothing is built here: it takes
+#   RUNFREE_VM_PARTS_DIR   a complete darwin-arm64 parts folder
+#                          (<dir>/libexec/runfree/<version>): `make
+#                          vm-parts-darwin-arm64` on Linux, then
+#                          `pnpm exec tsx scripts/vm-parts-darwin-host.ts
+#                          add-helpers <dir> <version>` on the Mac
+#   RUNFREE_VM_TEST_IMAGE  `make vm-test-image-darwin-arm64` on Linux
+# and sets the macOS VM launcher's developer gate (RUNFREE_VZ_SPIKE=1).
+test-runtime-vm-mac:
+	@[ "$$(uname -s)/$$(uname -m)" = Darwin/arm64 ] || { echo "test-runtime-vm-mac runs on an Apple Silicon Mac; on Linux run make test-runtime-vm" >&2; exit 2; }
+	@[ -d "$${RUNFREE_VM_PARTS_DIR:-}" ] || { echo "set RUNFREE_VM_PARTS_DIR to a complete darwin-arm64 parts folder (<dir>/libexec/runfree/<version>)" >&2; exit 2; }
+	@[ -f "$${RUNFREE_VM_TEST_IMAGE:-}" ] || { echo "set RUNFREE_VM_TEST_IMAGE to the image make vm-test-image-darwin-arm64 made" >&2; exit 2; }
+	RUNFREE_VZ_SPIKE=1 pnpm exec vitest run --project runtime-vm
+
+# The agent test image of the macOS VM suite (Linux; mkfs.ext4): the Linux
+# suite's image without its x86-64 test tools. Test-only, never a part.
+vm-test-image-darwin-arm64:
+	pnpm exec tsx scripts/vm-test-image.ts dist/vm-test-darwin-arm64/agent-test.ext4
 
 # The VM measurement benches (VM runtime plan WP7.3; spec D18, O2, O3): the
 # numbers behind the proposed limits (proxy VM memory for large bodies,

@@ -42,6 +42,13 @@ const liveRuntimeTests = ["tests/runtime/**/*.live.test.ts"];
 // command line names it, so `pnpm test` never runs it.
 const VM_RUNTIME_PROJECT = "runtime-vm";
 const vmRuntimeTests = ["tests/runtime/vm/**/*.vm.test.ts"];
+// Its macOS half (plan phase M, M1; `make test-runtime-vm-mac`): on a Mac the
+// same project runs these files instead, against a darwin-arm64 parts folder;
+// tests/runtime/vm/mac/coverage.ts names why each Linux file is not one of them.
+const vmMacTests = ["tests/runtime/vm/mac/**/*.vm-mac.test.ts"];
+// RUNFREE_TEST_VM_SUITE_HOST=darwin globs the Mac files on any host: the test
+// inventory (scripts/check-test-inventory.ts) checks both halves from Linux.
+const vmProjectTests = (process.env.RUNFREE_TEST_VM_SUITE_HOST ?? process.platform) === "darwin" ? vmMacTests : vmRuntimeTests;
 const projectSelected = (name: string): boolean => process.argv.slice(2).some((arg, index, args) => arg === `--project=${name}` || (arg === "--project" && args[index + 1] === name));
 const vmRuntimeSelected = projectSelected(VM_RUNTIME_PROJECT);
 
@@ -109,6 +116,7 @@ const {
 const commonExclude = [
   ...liveRuntimeTests,
   ...vmRuntimeTests,
+  ...vmMacTests,
   ...benchVmTests,
   ...cliE2eTests,
   "projects/**",
@@ -179,8 +187,8 @@ const vmRuntimeProject: TestProjectConfiguration = {
   extends: true,
   test: {
     name: VM_RUNTIME_PROJECT,
-    include: vmRuntimeTests,
-    exclude: commonExclude.filter((pattern) => !vmRuntimeTests.includes(pattern)),
+    include: vmProjectTests,
+    exclude: commonExclude.filter((pattern) => !vmProjectTests.includes(pattern)),
     // One file at a time: each file boots 2 GiB guests (VM-AG-10), and the
     // leak check after each file must not see a sibling file's helpers.
     pool: "forks",

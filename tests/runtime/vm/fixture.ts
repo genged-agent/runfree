@@ -256,8 +256,10 @@ export type ImageOptions = Readonly<{ hostileInit?: boolean }>;
  * The agent image: an ext4 disk with the mount points init needs, a hostile
  * `/init` and `/sbin/init` (they print the marker if anything ever runs
  * them), and the static test tools under `/rftest`. Booted `snapshot=on`.
+ * `tools: []` leaves the tools out: the macOS suite's image (`make
+ * vm-test-image-darwin-arm64`), whose guest is arm64 and needs none.
  */
-export function makeAgentImage(file: string, work: string, size = "64M"): void {
+export function makeAgentImage(file: string, work: string, size = "64M", tools: readonly string[] = [PROBE, GUEST_MUX_OPEN, GUEST_BRIDGE_KILL]): void {
   const tree = path.join(work, "image-tree");
   fs.rmSync(tree, { recursive: true, force: true });
   for (const d of ["run", "proc", "sys", "dev", "tmp", "sbin", "rftest", "mnt", "home/agent"]) fs.mkdirSync(path.join(tree, d), { recursive: true });
@@ -273,7 +275,7 @@ export function makeAgentImage(file: string, work: string, size = "64M"): void {
   fs.writeFileSync(path.join(tree, "rftest/agent"), STAND_IN_AGENT, { mode: 0o755 });
   fs.mkdirSync(path.join(tree, "bin"));
   for (const applet of ["sh", "readlink", "tr", "cat", "sed", "head", "sleep"]) fs.symlinkSync(GUEST_BUSYBOX, path.join(tree, "bin", applet));
-  for (const tool of [PROBE, GUEST_MUX_OPEN, GUEST_BRIDGE_KILL]) {
+  for (const tool of tools) {
     if (!fs.existsSync(tool)) throw new Error(`${tool} is missing: run \`cargo build --locked --examples\` in packages/vm-runtime/crates (make test-runtime-vm does)`);
     fs.copyFileSync(tool, path.join(tree, "rftest", path.basename(tool)));
     fs.chmodSync(path.join(tree, "rftest", path.basename(tool)), 0o755);
