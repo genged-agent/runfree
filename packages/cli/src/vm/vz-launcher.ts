@@ -1,9 +1,9 @@
 // The macOS VM launcher, host side (VM runtime plan phase M, M0; spec §18,
-// D21, D29, D39, D40). A stub for the spike: it maps a VM spec to the exact
-// command line of the signed Swift helper `rf-vz`
-// (packages/vm-runtime/macos/) and starts it; nothing calls it yet, and it
-// refuses unless `assertVzSpikeHost` passes (macOS Apple Silicon, a developer
-// build, RUNFREE_VZ_SPIKE=1).
+// D21, D29, D39, D40). It maps a VM spec to the exact command line of the
+// signed Swift helper `rf-vz` (packages/vm-runtime/macos/) and starts it.
+// The agent VM starts through it on macOS (agent-vm.ts, M1); it refuses
+// unless `assertVzSpikeHost` passes (macOS Apple Silicon, a developer build,
+// RUNFREE_VZ_SPIKE=1).
 //
 //   projectd ─spawn─▶ rf-vz boot <exact argv>      (virtualization entitlement only, O9)
 //                       ├─ Virtualization.framework VM: Linux boot loader,

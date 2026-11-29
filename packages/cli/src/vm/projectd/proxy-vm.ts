@@ -565,6 +565,8 @@ export function prepareProxyFolder(dir: string, owner?: FolderOwner): void {
  * manifest before each boot, VM-AST-3) read-only, the OAuth disk read-write
  * with serial `rf-oauth`, `rf.role=proxy`, 1 GiB and 2 vCPUs, QEMU spawned by
  * projectd under `rfconfine run <projectd pid>` with an empty env.
+ * Linux only: on macOS `startQemu`'s host check refuses before any console
+ * file or process (M1 owes the dialer and a VM-MX-10 stand-in there; launcher.ts).
  */
 export function defaultProxyLaunch(o: Readonly<{ paths: ProjectdPaths; proxyDir: string; parts: () => VmParts; accel: () => VmAccelerator; children: ProjectdChildren; log(line: string): void }>): ProxyVmDeps["launch"] {
   return ({ consolePath, oauthDisk }) => {

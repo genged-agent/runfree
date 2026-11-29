@@ -38,6 +38,23 @@
 // If projectd dies instead, rfconfine's parent-death signal kills both
 // helpers, and the next daemon sweeps the folder at start (VM-PD-6).
 //
+// macOS (plan phase M, M1; spec §18, D39, O9): one helper, `rf-vz` through
+// `VzLauncher`, behind the developer spike gate (`assertVzSpikeHost`), so a
+// release build refuses before any side effect.
+//   shares     the framework's own virtiofs device, one tag, one folder per
+//              share, ro shares read-only (D31); no virtiofsd
+//   disk       `snapshot` becomes an APFS clone in scratch/ (vz-launcher.ts)
+//   attach     the boot proof and the muxes as above; no netns proof and no
+//              QMP. VM-CF-3's fact on macOS is that rf-vz's argv has no
+//              network or vsock device option (vzLauncherArgv; the guest
+//              sees only `lo`, spike M0); rf-vz itself runs unsandboxed (O9),
+//              the guest inside the framework's sandboxed VM process. No QMP
+//              (VM-MX-10): the agent's bridge is its PID 1, so a bridge crash
+//              panics the guest and the console watcher ends the VM.
+//   kill       SIGKILL to rf-vz (projectd's own child, no waiter); rf-vz
+//              follows its parent, so a dead projectd ends it too (D30), and
+//              the next daemon's sweep removes the folder (VM-PD-6).
+//
 // Single-file shares (VM-AG-5a), two forms:
 //   read-only   a copy made at launch in a folder holding only it. This matches
 //               Docker exactly: the host replaces those files by rename, which
@@ -57,19 +74,33 @@ import type { Duplex } from "node:stream";
 import { CliError } from "../errors.ts";
 import { canOpenKvmDevice, chooseAccelerator, type VmAccelerator } from "./accel.ts";
 import { type AgentVmShare, guestShareFile } from "./agent-vm-spec.ts";
-import { locateVmParts, type VmParts, type VmPartsManifest, verifyVmParts, VM_PART_AGENT_INITRD, VM_PART_KERNEL, VM_PART_RFCONFINE, VM_PART_VIRTIOFSD } from "./assets.ts";
+import {
+  locateVmParts,
+  type VerifiedVmPart,
+  type VmParts,
+  type VmPartsManifest,
+  verifyVmParts,
+  VM_PART_AGENT_INITRD,
+  VM_PART_KERNEL,
+  VM_PART_KERNEL_IMAGE,
+  VM_PART_RFCONFINE,
+  VM_PART_VIRTIOFSD,
+  VM_PART_VZ_LAUNCHER,
+} from "./assets.ts";
 import { type ConfineShare, type ConfineSide, QEMU_BINARY, qemuProfile, virtiofsdProfile } from "./confine.ts";
 import { type BootProof, DEFAULT_CONSOLE_FILE_DEPS } from "./console.ts";
 import { HostMux, type HostMuxOptions } from "./mux.ts";
 import { proveEmptyNetns } from "./netns-proof.ts";
 import { QmpEventClient, type QmpEvents } from "./qmp.ts";
 import { confinedHelperPid } from "./helper-pid.ts";
-import { assertVmHostSupported, CURRENT_VM_HOST, type VmHost } from "./host-support.ts";
+import { assertVmHostSupported, assertVzSpikeHost, CURRENT_VM_HOST, type VmHost } from "./host-support.ts";
+import { type VmLauncherKind, vmLauncherKind } from "./launcher.ts";
 import { VM_PARTS_MANIFEST } from "./parts-manifest.generated.ts";
 import { DEFAULT_QEMU_START_DEPS, MUX_PORT_DEVICE_IDS, muxSocketPath, qmpSocketPath, startQemu, virtioSerialTransportArgs } from "./qemu.ts";
 import { FILE_SHARES_FOLDER, SESSION_CONSOLE_FILE, SESSION_SCRATCH_FOLDER, type SessionFolder, SessionFolders } from "./session-folder.ts";
 import { sessionVmFolderName, VIRTIOFSD_FOLDER, VIRTIOFSD_SOCKET } from "./sockets.ts";
 import { virtiofsdArgv } from "./virtiofs.ts";
+import { DEFAULT_VZ_LAUNCHER_DEPS, VzLauncher, type VzLauncherDeps, type VzLaunchSpec, type VzShare, vzLauncherArgv, vzSessionDiskPath } from "./vz-launcher.ts";
 import type { ProjectdChildren } from "./projectd/children.ts";
 import type { AgentVmHandle, AgentVmLaunch } from "./projectd/sessions.ts";
 import { processAlive, type ProjectdPaths, projectdVmFolders } from "./projectd/state.ts";
@@ -114,6 +145,11 @@ export type LaunchedAgentVm = Readonly<{
   shares: readonly (ConfineShare & Readonly<{ target: string; kind: AgentVmShare["kind"]; file?: string }>)[];
   /** This boot's console: the first `[init]` line (VM-AG-4). */
   console(): Readonly<{ proof: BootProof; proofLine: string | undefined }>;
+  /**
+   * `vz` (macOS): one helper, rf-vz, with no rfconfine waiter; the attach then
+   * runs no netns proof and no QMP (see the header). Absent means `qemu`.
+   */
+  launcher?: VmLauncherKind;
   /** The rfconfine waiters; the helpers are their children (helper-pid.ts). */
   qemuWaiterPid: number;
   virtiofsdWaiterPid: number;
@@ -191,11 +227,14 @@ export function createAgentVmAttach(deps: AgentVmAttachDeps): AgentVmAttach {
     await until("the agent VM's boot proof", deadlines.proofMs, () => vm.console().proof !== "pending" || undefined);
     const { proof, proofLine } = vm.console();
     if (proof !== "locked") throw new CliError(`the agent VM kernel did not lock: first [init] line ${JSON.stringify(proofLine ?? "")}`);
-    // 2. Netns proof of both helpers (VM-CF-3), before any attach.
-    const qemuPid = await until("QEMU under rfconfine", deadlines.helperMs, () => deps.helperPid(vm.qemuWaiterPid, QEMU_BINARY));
-    const fsPid = await until("virtiofsd under rfconfine", deadlines.helperMs, () => deps.helperPid(vm.virtiofsdWaiterPid, vm.virtiofsdArgv0));
-    deps.proveNetns(qemuPid);
-    deps.proveNetns(fsPid);
+    // 2. Netns proof of both helpers (VM-CF-3), before any attach. On macOS
+    // there is no namespace to prove: rf-vz's argv has no network device (header).
+    if (vm.launcher !== "vz") {
+      const qemuPid = await until("QEMU under rfconfine", deadlines.helperMs, () => deps.helperPid(vm.qemuWaiterPid, QEMU_BINARY));
+      const fsPid = await until("virtiofsd under rfconfine", deadlines.helperMs, () => deps.helperPid(vm.virtiofsdWaiterPid, vm.virtiofsdArgv0));
+      deps.proveNetns(qemuPid);
+      deps.proveNetns(fsPid);
+    }
     if (launch.signal.aborted) throw new AgentVmLaunchAborted();
 
     // 3. The two muxes and QMP events. From here a failure closes them before it rejects.
@@ -229,7 +268,8 @@ export function createAgentVmAttach(deps: AgentVmAttachDeps): AgentVmAttach {
         if (violated) throw new Error("a mux violation during the sync");
         return synced || undefined;
       });
-      qmp = deps.qmp(qmpSocketPath(dir), {
+      // No QMP on macOS (VM-MX-10; header): the agent's bridge is PID 1.
+      if (vm.launcher !== "vz") qmp = deps.qmp(qmpSocketPath(dir), {
         onPortChange: (id, open) => {
           // Link loss only (VM-MX-11): never after a violation, never once closed.
           const mux = id === MUX_PORT_DEVICE_IDS["rf.ctl"] ? ctl : id === MUX_PORT_DEVICE_IDS["rf.net"] ? net : undefined;
@@ -239,7 +279,7 @@ export function createAgentVmAttach(deps: AgentVmAttachDeps): AgentVmAttach {
         },
         log: deps.log,
       });
-      qmp.start();
+      qmp?.start();
     } catch (error) {
       close();
       throw error;
@@ -282,6 +322,8 @@ export type AgentVmDeps = Readonly<{
   attach: AgentVmAttach;
   log(line: string): void;
   deadlines?: Partial<AgentVmDeadlines>;
+  /** macOS: rf-vz's launcher deps; `spawn` is projectd's tracked child spawn. Default `DEFAULT_VZ_LAUNCHER_DEPS`. */
+  vz?: Omit<VzLauncherDeps, "spawn">;
 }>;
 
 function refuse(message: string): never {
@@ -387,10 +429,16 @@ function copyFileShare(source: string, dir: string, name: string): void {
   }
 }
 
-type Helper = { readonly child: ChildProcess; readonly argv0: string; closed: boolean; why?: string; stderr: string };
+/** The agent VM on macOS (rf-vz): the QEMU sizes, the image disk, one tag of folders (D31). */
+function agentVzSpec(diskPath: string, mode: "rw" | "snapshot", dirs: VzShare["dirs"], dir: string): Omit<VzLaunchSpec, "kernel" | "initrd"> {
+  return { kernelArgs: [], memoryMiB: AGENT_VM_MEMORY_MIB, cpus: AGENT_VM_CPUS, disks: [{ path: diskPath, mode }], shares: [{ tag: AGENT_SHARE_TAG, dirs }], transport: { dir } };
+}
 
-function track(child: ChildProcess, argv0: string, label: string): Helper {
-  const helper: Helper = { child, argv0, closed: false, stderr: "" };
+/** `confined`: an rfconfine waiter whose child is the helper; rf-vz on macOS is projectd's own child. */
+type Helper = { readonly child: ChildProcess; readonly argv0: string; readonly confined: boolean; closed: boolean; why?: string; stderr: string };
+
+function track(child: ChildProcess, argv0: string, label: string, confined = true): Helper {
+  const helper: Helper = { child, argv0, confined, closed: false, stderr: "" };
   child.stderr?.on("data", (chunk: Buffer) => {
     if (helper.stderr.length < 16 * 1024) helper.stderr += chunk.toString("utf8");
   });
@@ -435,21 +483,34 @@ export class AgentVmLauncher {
     const { signal } = launch;
     // Refusals.
     if (signal.aborted) throw new AgentVmLaunchAborted();
-    assertVmHostSupported(d.host);
+    // macOS Apple Silicon takes rf-vz (Intel Macs refused); every other host is QEMU's check.
+    if (d.host.platform !== "darwin") assertVmHostSupported(d.host);
+    const kind: VmLauncherKind = d.host.platform === "darwin" ? vmLauncherKind(d.host) : "qemu";
+    const vzDeps = d.vz ?? DEFAULT_VZ_LAUNCHER_DEPS;
+    if (kind === "vz") assertVzSpikeHost(d.host, vzDeps.env, vzDeps.devSwitches);
     const parts = d.parts();
-    const [rfconfine, assetDir, kernel, initrd] = verifyVmParts(parts, [VM_PART_RFCONFINE, VM_PART_VIRTIOFSD, VM_PART_KERNEL, VM_PART_AGENT_INITRD]);
-    const accel = d.accel();
-    checkSources(disk, shares, d.uid);
-    assertRealStateFolder(d.paths);
     const volumes = path.join(d.paths.stateDir, VM_VOLUMES_FOLDER);
-    // Both helpers' profiles and QEMU's socket paths, checked against a stand-in
-    // folder of the same name length before the real one exists.
-    {
-      const planned = path.join(d.paths.vmDir, sessionVmFolderName(launch.slot, "000000"));
+    const planned = path.join(d.paths.vmDir, sessionVmFolderName(launch.slot, "000000"));
+    let qemuParts: Readonly<{ rfconfine: VerifiedVmPart<typeof VM_PART_RFCONFINE>; assetDir: VerifiedVmPart<typeof VM_PART_VIRTIOFSD>; accel: VmAccelerator }> | undefined;
+    if (kind === "qemu") {
+      const [rfconfine, assetDir, kernel, initrd] = verifyVmParts(parts, [VM_PART_RFCONFINE, VM_PART_VIRTIOFSD, VM_PART_KERNEL, VM_PART_AGENT_INITRD]);
+      const accel = d.accel();
+      checkSources(disk, shares, d.uid);
+      assertRealStateFolder(d.paths);
+      // Both helpers' profiles and QEMU's socket paths, checked against a stand-in
+      // folder of the same name length before the real one exists.
       const plannedSide: ConfineSide = { kind: "session", sessionDir: planned };
       virtiofsdProfile({ side: plannedSide, folders: projectdVmFolders(d.paths), assetDir, socketDir: path.join(planned, VIRTIOFSD_FOLDER), shares: shares.map((sh) => ({ name: sh.name, hostPath: shareHostPath(sh, planned, volumes), readOnly: sh.readOnly })) });
       qemuProfile({ side: plannedSide, folders: projectdVmFolders(d.paths), accel, bootFiles: [kernel, initrd], roDisks: [disk], socketDirs: [], serverSocketDir: planned, scratchDir: path.join(planned, SESSION_SCRATCH_FOLDER) });
       virtioSerialTransportArgs(planned);
+      qemuParts = { rfconfine, assetDir, accel };
+    } else {
+      const [launcherPath, kernel, initrd] = verifyVmParts(parts, [VM_PART_VZ_LAUNCHER, VM_PART_KERNEL_IMAGE, VM_PART_AGENT_INITRD]);
+      checkSources(disk, shares, d.uid);
+      assertRealStateFolder(d.paths);
+      // rf-vz's whole argv (socket paths within macOS's sun_path, share names, paths), against the stand-in folder.
+      const dirs = shares.map((sh) => ({ name: sh.name, path: shareHostPath(sh, planned, volumes), readOnly: sh.readOnly }));
+      vzLauncherArgv(launcherPath, { kernel, initrd, ...agentVzSpec(vzSessionDiskPath(path.join(planned, SESSION_SCRATCH_FOLDER), 0), "rw", dirs, planned) });
     }
 
     // Side effects.
@@ -491,63 +552,100 @@ export class AgentVmLauncher {
       d.folders.check(folder);
       aborted();
 
-      // virtiofsd first: QEMU connects to its socket at start.
-      const fsSocket = path.join(folder.path, VIRTIOFSD_SOCKET);
-      const fsProfile = virtiofsdProfile({ side, folders: projectdVmFolders(d.paths), assetDir, socketDir: path.join(folder.path, VIRTIOFSD_FOLDER), shares: served.map(({ name, hostPath, readOnly }) => ({ name, hostPath, readOnly })) });
-      const fsCommand = virtiofsdArgv({ assetDir, socketPath: fsSocket });
-      const virtiofsd = track(d.children.spawnConfined({ rfconfine, profile: fsProfile, command: fsCommand }), fsCommand[0] as string, "virtiofsd");
-      helpers.push(virtiofsd);
-      await this.#until("virtiofsd's socket", () => {
-        aborted();
-        if (virtiofsd.closed) throw new Error(virtiofsd.why ?? "virtiofsd exited");
-        return d.isSocket(fsSocket) || undefined;
-      });
-      aborted();
-
-      let qemuChild: ChildProcess | undefined;
-      const started = startQemu(
-        {
-          side,
-          folders: projectdVmFolders(d.paths),
-          assets: { parts, kernel: VM_PART_KERNEL, initrd: VM_PART_AGENT_INITRD, rfconfine: VM_PART_RFCONFINE },
-          consolePath: path.join(folder.path, SESSION_CONSOLE_FILE),
-          // virtiofsd's socket is in the session folder, QEMU's own transport folder.
-          socketDirs: [],
-          accel,
-          memoryMiB: AGENT_VM_MEMORY_MIB,
-          cpus: AGENT_VM_CPUS,
-          disks: [{ id: "image", path: disk, mode: "snapshot" }],
-          shares: [{ tag: AGENT_SHARE_TAG, socketPath: fsSocket }],
-          kernelArgs: [],
-          transport: { dir: folder.path },
-          // VM-AG-1 (M1): the snapshot layer on host disk, in this session's folder, not in a RAM tmpfs.
-          scratchDir: path.join(folder.path, SESSION_SCRATCH_FOLDER),
-        },
-        {
-          ...DEFAULT_QEMU_START_DEPS,
+      let vm: LaunchedAgentVm;
+      if (qemuParts === undefined) {
+        // macOS: rf-vz alone, as projectd's tracked child (D30).
+        let vzChild: ChildProcess | undefined;
+        const started = new VzLauncher({
+          ...vzDeps,
           host: d.host,
-          parentPid: d.parentPid,
-          consoleFile: DEFAULT_CONSOLE_FILE_DEPS,
           spawn: (argv) => {
-            qemuChild = d.children.spawnArgv(argv, ["ignore", "pipe", "pipe"]);
-            return qemuChild;
+            vzChild = d.children.spawnArgv(argv, ["ignore", "pipe", "pipe"]);
+            return vzChild;
           },
-        },
-      );
-      const qemu = track(qemuChild as ChildProcess, QEMU_BINARY, "QEMU");
-      helpers.push(qemu);
-      const exited = Promise.race([ended(qemu), ended(virtiofsd)]);
-      const vm: LaunchedAgentVm = Object.freeze({
-        folder,
-        side,
-        shares: Object.freeze(served),
-        console: () => ({ proof: started.console.proof, proofLine: started.console.proofLine }),
-        qemuWaiterPid: qemu.child.pid ?? -1,
-        virtiofsdWaiterPid: virtiofsd.child.pid ?? -1,
-        virtiofsdArgv0: virtiofsd.argv0,
-        exited,
-        kill: (why: string) => kill(why),
-      });
+        }).start({
+          parts,
+          kernel: VM_PART_KERNEL_IMAGE,
+          initrd: VM_PART_AGENT_INITRD,
+          consolePath: path.join(folder.path, SESSION_CONSOLE_FILE),
+          // VM-AG-1 (M1): the image's per-session APFS clone, in this session's folder.
+          scratchDir: path.join(folder.path, SESSION_SCRATCH_FOLDER),
+          ...agentVzSpec(disk, "snapshot", served.map(({ name, hostPath, readOnly }) => ({ name, path: hostPath, readOnly })), folder.path),
+        });
+        const rfVz = track(vzChild as ChildProcess, VM_PART_VZ_LAUNCHER, "rf-vz", false);
+        helpers.push(rfVz);
+        vm = Object.freeze({
+          folder,
+          side,
+          shares: Object.freeze(served),
+          console: () => ({ proof: started.console.proof, proofLine: started.console.proofLine }),
+          launcher: "vz",
+          qemuWaiterPid: -1,
+          virtiofsdWaiterPid: -1,
+          virtiofsdArgv0: "",
+          exited: ended(rfVz),
+          kill: (why: string) => kill(why),
+        });
+      } else {
+        const { rfconfine, assetDir, accel } = qemuParts;
+        // virtiofsd first: QEMU connects to its socket at start.
+        const fsSocket = path.join(folder.path, VIRTIOFSD_SOCKET);
+        const fsProfile = virtiofsdProfile({ side, folders: projectdVmFolders(d.paths), assetDir, socketDir: path.join(folder.path, VIRTIOFSD_FOLDER), shares: served.map(({ name, hostPath, readOnly }) => ({ name, hostPath, readOnly })) });
+        const fsCommand = virtiofsdArgv({ assetDir, socketPath: fsSocket });
+        const virtiofsd = track(d.children.spawnConfined({ rfconfine, profile: fsProfile, command: fsCommand }), fsCommand[0] as string, "virtiofsd");
+        helpers.push(virtiofsd);
+        await this.#until("virtiofsd's socket", () => {
+          aborted();
+          if (virtiofsd.closed) throw new Error(virtiofsd.why ?? "virtiofsd exited");
+          return d.isSocket(fsSocket) || undefined;
+        });
+        aborted();
+
+        let qemuChild: ChildProcess | undefined;
+        const started = startQemu(
+          {
+            side,
+            folders: projectdVmFolders(d.paths),
+            assets: { parts, kernel: VM_PART_KERNEL, initrd: VM_PART_AGENT_INITRD, rfconfine: VM_PART_RFCONFINE },
+            consolePath: path.join(folder.path, SESSION_CONSOLE_FILE),
+            // virtiofsd's socket is in the session folder, QEMU's own transport folder.
+            socketDirs: [],
+            accel,
+            memoryMiB: AGENT_VM_MEMORY_MIB,
+            cpus: AGENT_VM_CPUS,
+            disks: [{ id: "image", path: disk, mode: "snapshot" }],
+            shares: [{ tag: AGENT_SHARE_TAG, socketPath: fsSocket }],
+            kernelArgs: [],
+            transport: { dir: folder.path },
+            // VM-AG-1 (M1): the snapshot layer on host disk, in this session's folder, not in a RAM tmpfs.
+            scratchDir: path.join(folder.path, SESSION_SCRATCH_FOLDER),
+          },
+          {
+            ...DEFAULT_QEMU_START_DEPS,
+            host: d.host,
+            parentPid: d.parentPid,
+            consoleFile: DEFAULT_CONSOLE_FILE_DEPS,
+            spawn: (argv) => {
+              qemuChild = d.children.spawnArgv(argv, ["ignore", "pipe", "pipe"]);
+              return qemuChild;
+            },
+          },
+        );
+        const qemu = track(qemuChild as ChildProcess, QEMU_BINARY, "QEMU");
+        helpers.push(qemu);
+        const exited = Promise.race([ended(qemu), ended(virtiofsd)]);
+        vm = Object.freeze({
+          folder,
+          side,
+          shares: Object.freeze(served),
+          console: () => ({ proof: started.console.proof, proofLine: started.console.proofLine }),
+          qemuWaiterPid: qemu.child.pid ?? -1,
+          virtiofsdWaiterPid: virtiofsd.child.pid ?? -1,
+          virtiofsdArgv0: virtiofsd.argv0,
+          exited,
+          kill: (why: string) => kill(why),
+        });
+      }
       // The attach honours the signal too; the race keeps an abort from waiting on it either way.
       const attaching = d.attach(vm, launch);
       attaching.then(
@@ -565,7 +663,7 @@ export class AgentVmLauncher {
         openCtl: (service: number) => ready.openCtl(service),
         kill: () => kill(),
         // Killed or ended by itself: the folder is gone once this settles.
-        exited: exited.then(async (why) => {
+        exited: vm.exited.then(async (why) => {
           await kill();
           return stopReason ?? why;
         }),
@@ -589,7 +687,7 @@ export class AgentVmLauncher {
     for (const h of helpers) {
       if (h.closed) continue;
       // The helper is the waiter's child, with its own parent-death target (projectd): kill both.
-      const pid = h.child.pid === undefined ? undefined : d.helperPid(h.child.pid, h.argv0);
+      const pid = !h.confined || h.child.pid === undefined ? undefined : d.helperPid(h.child.pid, h.argv0);
       for (const p of [pid, h.child.pid]) if (p !== undefined) d.kill(p);
       // The waiter is watched by its close event; the helper, reparented once its waiter dies, by pid.
       if (pid !== undefined) pids.push(pid);

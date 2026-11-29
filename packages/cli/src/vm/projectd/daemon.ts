@@ -5,7 +5,7 @@
 // Start order: every refusal comes before any side effect.
 //
 //   socket budget (VM-PD-1a) ─▶ vm/ folder 0700 + owner (SEC-12)
-//     ─▶ this pid holds projectd.lock (/proc/locks)
+//     ─▶ this pid holds projectd.lock (/proc/locks on Linux, lsof on macOS)
 //     ─▶ nothing but a socket at projectd.sock
 //     ─── refusals above, side effects below ───
 //     ─▶ projectd.log ─▶ projectd.pid ─▶ sweep leftover s-* folders (VM-PD-6)

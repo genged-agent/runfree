@@ -26,7 +26,7 @@ import {
 } from "./agent-vm.ts";
 import type { AgentVmShare } from "./agent-vm-spec.ts";
 import { locateVmParts, parseVmPartsManifest } from "./assets.ts";
-import type { BootProof } from "./console.ts";
+import { type BootProof, DEFAULT_CONSOLE_FILE_DEPS } from "./console.ts";
 import type { HostMuxOptions } from "./mux.ts";
 import { proveEmptyNetns } from "./netns-proof.ts";
 import { ProjectdChildren } from "./projectd/children.ts";
@@ -68,12 +68,12 @@ class FakeChild extends EventEmitter {
   }
 }
 
-function setup(o: { attach?: AgentVmAttach; socketAppears?: boolean; host?: AgentVmDeps["host"] } = {}) {
+function setup(o: { attach?: AgentVmAttach; socketAppears?: boolean; host?: AgentVmDeps["host"]; darwin?: { spike?: boolean; vmDirName?: string } } = {}) {
   const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "rf-agent-vm-")));
   dirs.push(base);
   const prefix = path.join(base, "prefix");
   const assetsRoot = path.join(prefix, "libexec/runfree/0.7.0");
-  const partFiles: Record<string, string> = {
+  const partFiles: Record<string, string> = o.darwin !== undefined ? { Image: "K", "agent-initrd.cpio.gz": "i", "converter-initrd.cpio.gz": "ci", "proxy.squashfs": "px", "rf-vz": "z" } : {
     vmlinuz: "k",
     "agent-initrd.cpio.gz": "i",
     "converter-initrd.cpio.gz": "ci",
@@ -91,12 +91,12 @@ function setup(o: { attach?: AgentVmAttach; socketAppears?: boolean; host?: Agen
   }
   for (let p = assetsRoot; p !== base; p = path.dirname(p)) fs.chmodSync(p, 0o755);
   const manifest = parseVmPartsManifest(
-    { version: "0.7.0", target: "linux-x64", parts: Object.fromEntries(Object.entries(partFiles).map(([n, c]) => [n, createHash("sha256").update(c).digest("hex")])) },
+    { version: "0.7.0", target: o.darwin !== undefined ? "darwin-arm64" : "linux-x64", parts: Object.fromEntries(Object.entries(partFiles).map(([n, c]) => [n, createHash("sha256").update(c).digest("hex")])) },
     "test",
   );
 
   const stateDir = path.join(base, "state");
-  const vmDir = path.join(stateDir, "vm");
+  const vmDir = path.join(stateDir, o.darwin?.vmDirName ?? "vm");
   fs.mkdirSync(vmDir, { recursive: true, mode: 0o700 });
   fs.chmodSync(vmDir, 0o700);
   const paths = projectdPathsForVmDir(stateDir, vmDir);
@@ -118,6 +118,9 @@ function setup(o: { attach?: AgentVmAttach; socketAppears?: boolean; host?: Agen
   const launched: LaunchedAgentVm[] = [];
   /** Helper pids that ignore SIGKILL (stuck in the kernel). */
   const stuck = new Set<number>();
+  /** macOS: the session disk clones rf-vz was asked for, and the ones removed. */
+  const clones: string[][] = [];
+  const removedClones: string[] = [];
   const children = new ProjectdChildren({
     pid: 77,
     spawn: (command, args) => {
@@ -139,7 +142,8 @@ function setup(o: { attach?: AgentVmAttach; socketAppears?: boolean; host?: Agen
     helperPid: (waiter) => waiter + 1,
     kill: (pid) => {
       killed.push(pid);
-      spawned.find((c) => c.pid === pid)?.die("SIGKILL");
+      // A stuck pid ignores SIGKILL (for a fake helper, waiter + 1, only alive() reads it).
+      if (!stuck.has(pid)) spawned.find((c) => c.pid === pid)?.die("SIGKILL");
     },
     // A fake helper (waiter + 1) is gone once killed, unless it is stuck.
     alive: (pid) => stuck.has(pid),
@@ -157,6 +161,28 @@ function setup(o: { attach?: AgentVmAttach; socketAppears?: boolean; host?: Agen
       }),
     log: (l) => logs.push(l),
     deadlines: { socketMs: 200, exitMs: 500 },
+    ...(o.darwin === undefined
+      ? {}
+      : {
+          host: o.host ?? { platform: "darwin", arch: "arm64" },
+          vz: {
+            host: { platform: "darwin", arch: "arm64" },
+            env: o.darwin.spike === false ? {} : { RUNFREE_VZ_SPIKE: "1" },
+            devSwitches: true,
+            consoleFile: DEFAULT_CONSOLE_FILE_DEPS,
+            stopGraceMs: 10,
+            sessionDisk: {
+              clone: (launcher: string, source: string, target: string) => {
+                clones.push([path.basename(launcher), source, target]);
+                fs.writeFileSync(target, "clone", { mode: 0o600 });
+              },
+              remove: (target: string) => {
+                removedClones.push(target);
+                fs.rmSync(target, { force: true });
+              },
+            },
+          },
+        }),
   };
   const shares: AgentVmShare[] = [
     { name: "m0", kind: "dir", source: work, target: "/workspace", readOnly: false },
@@ -175,7 +201,7 @@ function setup(o: { attach?: AgentVmAttach; socketAppears?: boolean; host?: Agen
     signal: abort.signal,
   });
   const sessionEntries = () => fs.readdirSync(vmDir).filter((n) => n.startsWith("s-") || n.startsWith(".trash-"));
-  return { base, assetsRoot, stateDir, vmDir, work, disk, shares, deps, spawned, killed, logs, closed, stuck, launched, launch, abort, sessionEntries, launcher: new AgentVmLauncher(deps) };
+  return { base, assetsRoot, stateDir, vmDir, work, disk, shares, deps, spawned, killed, logs, closed, stuck, launched, clones, removedClones, launch, abort, sessionEntries, launcher: new AgentVmLauncher(deps) };
 }
 
 const FOLDER = "s-3-ababab";
@@ -328,9 +354,12 @@ describe("launch (D30, D31, VM-AG-5a, VM-AG-6, VM-AG-10)", () => {
     expect(s.sessionEntries()).toEqual([]);
   });
 
-  test("not Linux x86_64: refused before any folder or spawn", async () => {
-    const s = setup({ host: { platform: "darwin", arch: "arm64" } });
-    await expect(s.launcher.launch(s.launch())).rejects.toThrow(/Linux/);
+  test.each<[string, AgentVmDeps["host"], RegExp]>([
+    ["Linux arm64", { platform: "linux", arch: "arm64" }, /Linux x86_64 only/],
+    ["macOS Intel", { platform: "darwin", arch: "x64" }, /no VM launcher for darwin x64/],
+  ])("%s: refused before any folder or spawn", async (_name, host, message) => {
+    const s = setup({ host });
+    await expect(s.launcher.launch(s.launch())).rejects.toThrow(message);
     expect(s.spawned).toEqual([]);
     expect(s.sessionEntries()).toEqual([]);
   });
@@ -483,6 +512,89 @@ describe("abort (user decision 2026-11-24): the session ends while its VM starts
 
 type FakeMux = AgentMux & { options: HostMuxOptions; started: boolean; closed: boolean; resyncs: string[]; ready: () => void; fail: (e: Error) => void };
 
+describe("macOS: rf-vz through VzLauncher (plan phase M, M1; D39, O9)", () => {
+  test("one helper: rf-vz as projectd's child, the image as a clone in scratch/, every share a folder of the one tag (D31)", async () => {
+    const s = setup({ darwin: {} });
+    const handle = await s.launcher.launch(s.launch());
+    expect(s.spawned).toHaveLength(1);
+    const argv = (s.spawned[0] as FakeChild).argv;
+    const folder = path.join(s.vmDir, FOLDER);
+    // No rfconfine and no virtiofsd: the framework serves the shares.
+    expect(argv[0]).toBe(path.join(s.assetsRoot, "rf-vz"));
+    expect(argv.slice(1, 6)).toEqual(["boot", "--kernel", path.join(s.assetsRoot, "Image"), "--initrd", path.join(s.assetsRoot, "agent-initrd.cpio.gz")]);
+    const after = (flag: string) => argv.flatMap((a, i) => (a === flag ? [argv.slice(i + 1, i + (flag === "--share" ? 5 : flag === "--disk" ? 4 : 3))] : []));
+    expect(after("--port")).toEqual([
+      ["rf.ctl", path.join(folder, "ctl")],
+      ["rf.net", path.join(folder, "net")],
+    ]);
+    expect(after("--disk")).toEqual([["rw", "-", path.join(folder, "scratch", "disk-0.img")]]);
+    expect(after("--share")).toEqual([
+      ["share", "m0", "rw", s.work],
+      ["share", "m1", "ro", path.join(folder, "f", "m1")],
+      ["share", "m2", "rw", path.join(s.stateDir, "claude-json")],
+      ["share", "m3", "rw", path.join(s.stateDir, "vm-volumes", "runfree-0123456789ab_deps")],
+    ]);
+    expect(argv.join(" ")).not.toMatch(/rfconfine|virtiofsd|snapshot|qmp/);
+    expect(s.clones).toEqual([["rf-vz", s.disk, path.join(folder, "scratch", "disk-0.img")]]);
+    // The attach is told there is no waiter to prove (no netns, no QMP on macOS).
+    expect(s.launched[0]?.launcher).toBe("vz");
+    // Kill: SIGKILL to rf-vz itself, the clone and the folder gone.
+    await handle.kill();
+    expect(s.killed).toEqual([(s.spawned[0] as FakeChild).pid]);
+    expect(s.removedClones).toEqual([path.join(folder, "scratch", "disk-0.img")]);
+    expect(s.sessionEntries()).toEqual([]);
+  });
+
+  test.each<[string, Parameters<typeof setup>[0], RegExp]>([
+    ["a release build (no spike switch)", { darwin: { spike: false } }, /RUNFREE_VZ_SPIKE=1/],
+    ["a VM folder whose sockets exceed macOS's 103-byte sun_path", { darwin: { vmDirName: "v".repeat(90) } }, /unix socket limit on macOS/],
+  ])("%s: refused before any folder, clone or spawn", async (_name, o, message) => {
+    const s = setup(o);
+    await expect(s.launcher.launch(s.launch())).rejects.toThrow(message);
+    expect(s.spawned).toEqual([]);
+    expect(s.clones).toEqual([]);
+    expect(s.sessionEntries()).toEqual([]);
+  });
+
+  test("a failed attach: rf-vz is killed, its clone and the folder removed", async () => {
+    const s = setup({
+      darwin: {},
+      attach: async () => {
+        throw new Error("the agent VM kernel did not lock");
+      },
+    });
+    await expect(s.launcher.launch(s.launch())).rejects.toThrow(/did not lock/);
+    expect(s.spawned).toHaveLength(1);
+    expect((s.spawned[0] as FakeChild).signalCode).toBe("SIGKILL");
+    expect(s.removedClones).toHaveLength(1);
+    expect(s.sessionEntries()).toEqual([]);
+  });
+
+  test("rf-vz that ends by itself ends the session: exited names it, the folder goes", async () => {
+    const s = setup({ darwin: {} });
+    const handle = await s.launcher.launch(s.launch());
+    (s.spawned[0] as FakeChild).stderr.write("rf-vz: the guest stopped\n");
+    (s.spawned[0] as FakeChild).die(null, 1);
+    await expect(handle.exited).resolves.toMatch(/rf-vz exited \(code 1\): rf-vz: the guest stopped/);
+    expect(s.sessionEntries()).toEqual([]);
+  });
+
+  test("rf-vz that outlives its kill keeps its folder live until it is gone (as on Linux)", async () => {
+    const s = setup({ darwin: {} });
+    const handle = await s.launcher.launch(s.launch());
+    const child = s.spawned[0] as FakeChild;
+    s.stuck.add(child.pid); // SIGKILL has not ended it yet
+    const killed = handle.kill();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(s.sessionEntries()).toEqual([FOLDER]);
+    s.stuck.delete(child.pid);
+    child.die("SIGKILL");
+    await killed;
+    for (let i = 0; i < 100 && s.sessionEntries().length > 0; i++) await new Promise((r) => setTimeout(r, 10));
+    expect(s.sessionEntries()).toEqual([]);
+  });
+});
+
 function attachHarness(o: { proof?: BootProof; netns?: (pid: number) => void; muxNeverReady?: boolean } = {}) {
   const events: string[] = [];
   const muxes: FakeMux[] = [];
@@ -590,6 +702,20 @@ describe("attach (WP3.3, review S3)", () => {
     expect(h.events.at(-1)).toBe("open:rf.ctl");
     attached.close();
     expect(h.events.slice(-3)).toEqual(["qmp-close", "close:rf.ctl", "close:rf.net"]);
+  });
+
+  test("macOS (launcher vz): boot proof, then the muxes; no waiter pid, no netns proof, no QMP (header: no network device in rf-vz's argv; the bridge is PID 1)", async () => {
+    const h = attachHarness();
+    const attached = await h.attach({ ...h.vm, launcher: "vz" }, h.launch);
+    expect(h.events.filter((e) => !e.startsWith("log:"))).toEqual(["mux:rf.ctl", "mux:rf.net"]);
+    attached.close();
+    expect(h.events.slice(-2)).toEqual(["close:rf.ctl", "close:rf.net"]);
+  });
+
+  test("macOS (launcher vz): first [init] line not LOCKED is refused before any mux, as on Linux", async () => {
+    const h = attachHarness({ proof: "not-locked" });
+    await expect(h.attach({ ...h.vm, launcher: "vz" }, h.launch)).rejects.toThrow(/did not lock/);
+    expect(h.events.filter((e) => !e.startsWith("log:"))).toEqual([]);
   });
 
   test("first [init] line not LOCKED: refused before any netns proof or mux", async () => {

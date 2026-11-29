@@ -5,14 +5,20 @@
 //
 //   Linux  qemu  `startQemu` (qemu.ts): QEMU microvm under rfconfine
 //   macOS  vz    `VzLauncher` (vz-launcher.ts): the signed Swift helper
-//                `rf-vz` on Virtualization.framework, under App Sandbox
+//                `rf-vz` on Virtualization.framework (no App Sandbox, O9)
 //
 // Both give the host the same transport: the two muxed ports `rf.ctl` and
 // `rf.net` as unix sockets named `ctl` and `net` in the VM's folder
 // (VM-PD-1a, VM-MX-7), served by the launcher, with projectd their only
 // client (VM-MX-8); and the boot console as a byte stream the host reads the
-// boot proof from (`BootConsole`). Today the Linux callers still call
-// `startQemu` directly; phase M, M1 moves them behind this type.
+// boot proof from (`BootConsole`).
+//
+// Callers (M1, 2026-11-29): the agent VM (agent-vm.ts) starts through
+// `VzLauncher` on macOS and `startQemu` on Linux. The proxy VM
+// (projectd/proxy-vm.ts) and the converter VM still call `startQemu`, whose
+// host check refuses macOS before any console file or process: the proxy VM
+// on macOS waits for the dialer there and for a stand-in for QMP's
+// `VSERPORT_CHANGE` (VM-MX-10), the converter for the image pipeline.
 
 import { CliError } from "../errors.ts";
 import type { BootConsole } from "./console.ts";
