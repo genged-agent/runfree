@@ -629,10 +629,17 @@ vm_suite() {
     print_summary
     exit 1
   fi
-  if (cd "${repo}" && RUNFREE_VM_PARTS_DIR="${parts}" RUNFREE_VM_TEST_IMAGE="${B}/agent-test.ext4" make test-runtime-vm-mac) > "${W}/vitest-vm.log" 2>&1; then
-    note PASS M1-vm "make test-runtime-vm-mac: $(grep -E 'Tests ' "${W}/vitest-vm.log" | tail -n 1 | tr -s ' ')"
+  # The proxy files compare the proxy VM's `hello` with the label this bundle's build recorded.
+  if (cd "${repo}" && RUNFREE_VM_PARTS_DIR="${parts}" RUNFREE_VM_TEST_IMAGE="${B}/agent-test.ext4" RUNFREE_VM_PROXY_BUILD="$(cat "${B}/proxy-build")" make test-runtime-vm-mac) > "${W}/vitest-vm.log" 2>&1; then
+    note PASS M1-vm "make test-runtime-vm-mac: $(grep -E 'Test Files |Tests ' "${W}/vitest-vm.log" | tail -n 2 | tr -s ' ' | tr '\n' ' ')"
   else
-    note FAIL M1-vm "make test-runtime-vm-mac: $(grep -E 'Tests |×|Error' "${W}/vitest-vm.log" | head -n 4 | tr -s ' ' | tr '\n' ' ')"
+    note FAIL M1-vm "make test-runtime-vm-mac: $(grep -E 'Test Files |Tests ' "${W}/vitest-vm.log" | tail -n 2 | tr -s ' ' | tr '\n' ' ')"
+    # One line per failed test (the file and the test name), so the summary names what failed.
+    while IFS= read -r line; do note FAIL M1-vm "${line}"; done < <(grep -E '^ *(×|FAIL) ' "${W}/vitest-vm.log" | tr -s ' ' | head -n 20)
+  fi
+  # No helper outlives the suite: every rf-vz it started (from a fixture root, /private/tmp/rfvm-mac-*) is gone.
+  if pgrep -f "/rfvm-mac-" >/dev/null 2>&1; then
+    note FAIL M1-vm "a process of the suite is still running: $(pgrep -lf "/rfvm-mac-" | tr '\n' ' ')"
   fi
   # The parts copy and the image (about 200 MB); the logs stay.
   rm -rf "${W}/vm-parts" "${B}"

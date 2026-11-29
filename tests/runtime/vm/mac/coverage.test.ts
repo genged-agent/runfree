@@ -7,7 +7,7 @@ import path from "node:path";
 
 import { describe, expect, test } from "vitest";
 
-import { LINUX_VM_FILES_ON_MAC, MAC_AGENT_VM_FILE, MAC_CONVERT_FILE, MAC_DIALER_FILE } from "./coverage.ts";
+import { LINUX_VM_FILES_ON_MAC, MAC_AGENT_VM_FILE, MAC_CONVERT_FILE, MAC_DIALER_FILE, PORTED_ON_MAC } from "./coverage.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "../../../..");
 const VM_DIR = path.join(REPO_ROOT, "tests/runtime/vm");
@@ -24,9 +24,25 @@ describe("macOS VM suite coverage table", () => {
   });
 
   test("the Mac files it points to exist and are macOS suite files", () => {
-    for (const file of [MAC_AGENT_VM_FILE, MAC_DIALER_FILE, MAC_CONVERT_FILE]) {
+    for (const file of [MAC_AGENT_VM_FILE, MAC_DIALER_FILE, MAC_CONVERT_FILE, ...Object.values(PORTED_ON_MAC)]) {
       expect(fs.existsSync(path.join(REPO_ROOT, file)), file).toBe(true);
       expect(file).toMatch(/^tests\/runtime\/vm\/mac\/.+\.vm-mac\.test\.ts$/);
     }
+  });
+
+  test("a ported Linux file is a Linux VM live file, and its Mac file is named after it", () => {
+    for (const [linux, mac] of Object.entries(PORTED_ON_MAC)) {
+      expect(LINUX_VM_FILES_ON_MAC[linux], linux).toBeDefined();
+      expect(path.basename(mac, ".vm-mac.test.ts"), linux).toBe(path.basename(linux, ".vm.test.ts"));
+    }
+  });
+
+  test("every Mac suite file is either a port, a named Mac file, or the skipped list", () => {
+    const named = new Set([MAC_AGENT_VM_FILE, MAC_DIALER_FILE, MAC_CONVERT_FILE, ...Object.values(PORTED_ON_MAC), "tests/runtime/vm/mac/skipped-on-mac.vm-mac.test.ts"]);
+    const macFiles = fs
+      .readdirSync(path.join(VM_DIR, "mac"))
+      .filter((n) => n.endsWith(".vm-mac.test.ts"))
+      .map((n) => `tests/runtime/vm/mac/${n}`);
+    for (const file of macFiles) expect(named.has(file), file).toBe(true);
   });
 });
