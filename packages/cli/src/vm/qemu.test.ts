@@ -83,6 +83,10 @@ describe("qemuArgv (VM-CF-3, S12)", () => {
       "chardev=qmp,mode=control",
       "-device",
       "virtio-balloon-device,free-page-reporting=on",
+      "-object",
+      "rng-builtin,id=rng",
+      "-device",
+      "virtio-rng-device,rng=rng",
     ]);
   });
 
@@ -156,6 +160,7 @@ describe("qemuArgv (VM-CF-3, S12)", () => {
     ["a comma in a disk path", { disks: [{ id: "root", path: "/d/x.img,readonly=off", mode: "snapshot" }] }, /without commas/],
     ["a relative kernel", { kernel: "vmlinuz" }, /absolute path/],
     ["a repeated device id", { disks: [{ id: "root", path: "/d/a", mode: "ro" }, { id: "root", path: "/d/b", mode: "ro" }] }, /repeated device id/],
+    ["a disk id that takes the rng object's id", { disks: [{ id: "rng", path: "/d/a", mode: "ro" }] }, /repeated device id/],
     ["a bad share tag", { shares: [{ tag: "Work space", socketPath: "/s/fs.sock" }] }, /bad or repeated device id|bad share tag/],
     ["an unknown accelerator", { accel: "hvf" as never }, /unknown accelerator/],
     ["tiny memory", { memoryMiB: 1 }, /memory/],

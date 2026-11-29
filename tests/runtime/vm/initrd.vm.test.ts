@@ -25,7 +25,7 @@ afterAll(async () => {
 const lines = (text: string) => text.replace(/\r/g, "").split("\n");
 
 describe("boot proof (VM-AG-4, SEC-7)", () => {
-  test("the first console line of a boot is `[init] LOCKED`; the kernel is locked and no image init ever runs", async () => {
+  test("the first console line of a boot is `[init] LOCKED`; the kernel is locked, virtio-rng is its hwrng, and no image init ever runs", async () => {
     const vm = await fixture.boot();
     try {
       expect(vm.console.proof).toBe("locked");
@@ -34,6 +34,11 @@ describe("boot proof (VM-AG-4, SEC-7)", () => {
       const lock = await vm.sh("cat /proc/sys/kernel/modules_disabled /proc/sys/kernel/kexec_load_disabled /sys/kernel/security/lockdown", { uid: 0, gid: 0 });
       expect(lock.status).toBe(0);
       expect(lock.stdout.toString().split("\n").slice(0, 3)).toEqual(["1", "1", expect.stringContaining("[confidentiality]")]);
+      // Entropy (M1): the init loads the shipped virtio_rng module before the
+      // lock, and QEMU's virtio-rng device is the guest's current hwrng.
+      const rng = await vm.sh("grep -c '^virtio_rng ' /proc/modules; cat /sys/class/misc/hw_random/rng_current; head -c 32 /dev/hwrng | wc -c", { uid: 0, gid: 0 });
+      expect(rng.status).toBe(0);
+      expect(rng.stdout.toString().split("\n").map((l) => l.trim()).slice(0, 3)).toEqual(["1", expect.stringMatching(/^virtio_rng\.\d+$/), "32"]);
       // Readiness is a working exec (VM-AG-4); by now the image is mounted and
       // the guest ran its own init path, which is Runfree's, not the image's.
       expect(vm.consoleText()).not.toContain(HOSTILE_INIT_MARKER);

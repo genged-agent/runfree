@@ -4,8 +4,8 @@
 // What this proves: the arm64 guest image itself. The pinned Ubuntu arm64
 // kernel boots the Runfree initramfs, the init locks the kernel (first
 // `[init]` line LOCKED: module loading and kexec off, lockdown
-// confidentiality; the agent initramfs also loads the shipped virtiofs
-// module under lockdown), `vsockbridge` (aarch64 musl) finds its two
+// confidentiality; the agent initramfs also loads the shipped virtiofs and
+// virtio_rng modules under lockdown), `vsockbridge` (aarch64 musl) finds its two
 // virtio-serial ports by name, the host mux syncs over them, and exec runs.
 // The arm64 proxy image boots through the same initramfs (`rf.role=proxy`,
 // VM-PX-11) to the arm64 proxy binary's `vm-entry`, which answers the
@@ -201,6 +201,10 @@ export async function guestChecks(o: GuestCheckOptions): Promise<Check[]> {
     if (kind === "agent") {
       const fs9 = await run(`${bb} grep -c '^virtiofs ' /proc/modules; ${bb} grep -c virtiofs /proc/filesystems`);
       checks.push({ name: "agent: shipped virtiofs module loaded under lockdown", ok: fs9.status === 0 && fs9.out === "1\n1", detail: one(fs9.out) });
+      // The host's virtio-rng device feeds the guest: the shipped virtio_rng
+      // module (loaded before the lock) is the current hardware RNG.
+      const rng = await run(`${bb} grep -c '^virtio_rng ' /proc/modules; ${bb} cat /sys/class/misc/hw_random/rng_current; ${bb} ls /dev/hwrng`);
+      checks.push({ name: "agent: shipped virtio_rng module loaded; the host's virtio-rng device is the current hwrng", ok: rng.status === 0 && /^1\nvirtio_rng\.\d+\n\/dev\/hwrng$/.test(rng.out), detail: one(rng.out) });
     }
     if (kind === "proxy-like") {
       // `serial` has no trailing newline: one echo per file.

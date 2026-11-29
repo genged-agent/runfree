@@ -25,7 +25,7 @@
 # Output (`FROM scratch AS parts`), the folder `libexec/runfree/<version>/`:
 #   rfconfine                 static musl binary
 #   vmlinuz                   the Ubuntu kernel, unchanged
-#   agent-initrd.cpio.gz      init, busybox, virtiofs.ko, vsockbridge, agent-init.sh
+#   agent-initrd.cpio.gz      init, busybox, virtiofs.ko, virtio-rng.ko, vsockbridge, agent-init.sh
 #   converter-initrd.cpio.gz  init, busybox, vsockbridge (image converter, VM-IC-1)
 #   proxy.squashfs            the proxy VM's read-only root (VM-PX-1, D32): the
 #                             proxy binary, util-linux setpriv, busybox,
@@ -135,7 +135,8 @@ RUN --network=none set -eu \
  && mkdir -p "$T/bin" "$T/mods" "$T/rf" \
  && install -m 0755 /x/busybox/usr/bin/busybox "$T/bin/busybox" \
  && zstd -q -d "/x/kernelModules/lib/modules/${RUNFREE_VM_KERNEL_RELEASE}/kernel/fs/fuse/virtiofs.ko.zst" -o "$T/mods/virtiofs.ko" \
- && chmod 0644 "$T/mods/virtiofs.ko" \
+ && zstd -q -d "/x/kernelModules/lib/modules/${RUNFREE_VM_KERNEL_RELEASE}/kernel/drivers/char/hw_random/virtio-rng.ko.zst" -o "$T/mods/virtio-rng.ko" \
+ && chmod 0644 "$T/mods/virtiofs.ko" "$T/mods/virtio-rng.ko" \
  && install -m 0755 /rust/vsockbridge "$T/rf/vsockbridge" \
  && install -m 0755 /initramfs/agent/init "$T/init" \
  && install -m 0644 /initramfs/agent/agent-init.sh "$T/rf/agent-init.sh" \
@@ -329,7 +330,8 @@ RUN --network=none set -eu \
  && mkdir -p "$T/bin" "$T/mods" "$T/rf" \
  && install -m 0755 /x/busybox/usr/bin/busybox "$T/bin/busybox" \
  && zstd -q -d "/x/kernelModules/lib/modules/${RUNFREE_VM_KERNEL_RELEASE}/kernel/fs/fuse/virtiofs.ko.zst" -o "$T/mods/virtiofs.ko" \
- && chmod 0644 "$T/mods/virtiofs.ko" \
+ && zstd -q -d "/x/kernelModules/lib/modules/${RUNFREE_VM_KERNEL_RELEASE}/kernel/drivers/char/hw_random/virtio-rng.ko.zst" -o "$T/mods/virtio-rng.ko" \
+ && chmod 0644 "$T/mods/virtiofs.ko" "$T/mods/virtio-rng.ko" \
  && install -m 0755 /rust/vsockbridge "$T/rf/vsockbridge" \
  && install -m 0755 /initramfs/agent/init "$T/init" \
  && install -m 0644 /initramfs/agent/agent-init.sh "$T/rf/agent-init.sh" \

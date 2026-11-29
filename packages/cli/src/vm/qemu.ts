@@ -8,7 +8,8 @@
 // device with the two muxed ports `rf.ctl` and `rf.net`, and one QMP socket
 // for `VSERPORT_CHANGE` events (VM-MX-10), all `server=on,wait=off` unix
 // sockets named `ctl`, `net` and `qmp` in that VM's folder (VM-PD-1a,
-// `sockets.ts`). No other chardev, monitor or vsock.
+// `sockets.ts`). No other chardev, monitor or vsock. One virtio-rng device
+// (QEMU's builtin getrandom source) gives the guest host entropy.
 //
 // Kernel arguments from callers are checked: no `rftest=` value except the
 // fail-only `rftest=breaklock*` (S10), and no override of a fixed argument.
@@ -160,7 +161,7 @@ export function qemuArgv(o: QemuArgs): string[] {
   assertKernelArgs(o.kernelArgs);
   const ids = new Set<string>();
   const unique = (id: string): string => {
-    if (!NAME.test(id) || ids.has(id) || id === "mem") refuse(`bad or repeated device id ${JSON.stringify(id)}`);
+    if (!NAME.test(id) || ids.has(id) || id === "mem" || id === "rng") refuse(`bad or repeated device id ${JSON.stringify(id)}`);
     ids.add(id);
     return id;
   };
@@ -214,6 +215,12 @@ export function qemuArgv(o: QemuArgs): string[] {
     ...virtioSerialTransportArgs(o.transport.dir),
     "-device",
     "virtio-balloon-device,free-page-reporting=on",
+    // Host-to-guest entropy only (M1, spec §18): QEMU's own getrandom(2)
+    // source, no host file opened; the guest's virtio_rng feeds its pool.
+    "-object",
+    "rng-builtin,id=rng",
+    "-device",
+    "virtio-rng-device,rng=rng",
   ];
   assertNoNetwork(argv);
   return argv;

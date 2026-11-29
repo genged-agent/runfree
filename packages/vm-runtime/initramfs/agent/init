@@ -40,9 +40,15 @@ $B mount -t devtmpfs dev /dev || lockfail dev
 $B mount -t securityfs securityfs /sys/kernel/security || lockfail securityfs
 
 # virtio_console and virtio_mmio are built in to the pinned kernel; virtiofs
-# is a module (signed by Ubuntu, so lockdown accepts it).
+# and virtio_rng are modules (signed by Ubuntu, so lockdown accepts them).
+# virtio_rng feeds the guest's entropy pool from the host's virtio-rng
+# device (QEMU's builtin source, the framework's entropy device), before
+# the proxy or the agent needs random numbers.
 if [ ! -d /sys/module/virtiofs ]; then
   $B insmod /mods/virtiofs.ko || lockfail "insmod virtiofs"
+fi
+if [ ! -d /sys/module/virtio_rng ]; then
+  $B insmod /mods/virtio-rng.ko || lockfail "insmod virtio_rng"
 fi
 if $B grep -q 'rftest=breaklock' /proc/cmdline; then
   $B insmod /mods/missing.ko || lockfail "insmod missing"
