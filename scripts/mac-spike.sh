@@ -344,6 +344,8 @@ run() {
     fi
     PARTS_FOR_VARIANT="${B}/parts"
     DISK_FOR_VARIANT="${B}/blank.ext4"
+    # The copies (about 110 MB) live outside the work folder: remove them.
+    rm -rf "${C}/rfs"
   else
     note INFO M0-files "no App Sandbox container at ${C} after the strict probe; strict boot skipped"
   fi
