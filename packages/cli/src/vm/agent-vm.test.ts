@@ -354,6 +354,24 @@ describe("launch (D30, D31, VM-AG-5a, VM-AG-6, VM-AG-10)", () => {
     expect(s.sessionEntries()).toEqual([]);
   });
 
+  test.each([{ darwin: undefined }, { darwin: {} }])("a read-only file share whose source is reached through a parent link: refused before its copy folder is made (darwin: %o)", async (o) => {
+    const s = setup(o);
+    // The gitconfig through a link to its folder: O_NOFOLLOW sees only the last name, a plain file.
+    const link = path.join(s.base, "gitconfig-folder");
+    fs.symlinkSync(s.stateDir, link);
+    const shares = s.shares.map((sh) => (sh.name === "m1" ? { ...sh, source: path.join(link, "gitconfig") } : sh));
+    const copies: string[] = [];
+    const watch = (): void => {
+      for (const n of s.sessionEntries()) if (fs.existsSync(path.join(s.vmDir, n, "file-shares"))) copies.push(n);
+    };
+    await expect(s.launcher.launch(s.launch({ shares }))).rejects.toThrow(/the share source .*gitconfig is reached through a link/);
+    watch();
+    expect(copies).toEqual([]);
+    expect(s.spawned).toEqual([]);
+    expect(s.clones).toEqual([]);
+    expect(s.sessionEntries()).toEqual([]);
+  });
+
   test.each<[string, AgentVmDeps["host"], RegExp]>([
     ["Linux arm64", { platform: "linux", arch: "arm64" }, /Linux x86_64 only/],
     ["macOS Intel", { platform: "darwin", arch: "x64" }, /no VM launcher for darwin x64/],
@@ -599,6 +617,13 @@ describe("macOS: rf-vz through VzLauncher (plan phase M, M1; D39, O9)", () => {
       const s = setup({ darwin: {} });
       const launcher = new AgentVmLauncher({ ...s.deps, realpath: (p) => (p === s.work ? s.stateDir.toUpperCase() : p) });
       await refusedBeforeAnySideEffect(s, launcher, s.launch(), /would expose .* and its authority sockets/);
+    });
+
+    test.each(["proxy-ca/private", "control"])("a share at <state>/%s (not one of Runfree's own shares)", async (rel) => {
+      const s = setup({ darwin: {} });
+      const dir = path.join(s.stateDir, rel);
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      await refusedBeforeAnySideEffect(s, s.launcher, withWorkAt(s, dir), /is inside the state folder .* but is not one of Runfree's own shares/);
     });
 
     test("a share folder that cannot be resolved", async () => {

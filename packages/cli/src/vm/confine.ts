@@ -189,6 +189,32 @@ export function assertAuthoritySocketRule(profile: ConfineProfile, side: Confine
   const own = authorityRuleOwnFolder(side, folders);
   if (profile.scratch !== undefined && side.kind !== "session") refuse("only a session's QEMU takes a scratch folder");
   for (const p of [...listed(profile), ...(profile.scratch === undefined ? [] : [profile.scratch])]) assertPathOutsideAuthority(p, side, own, folders);
+  assertStateSharesAreRunfreeOwn(profile.shares.map((s) => s.hostPath), side, folders);
+}
+
+/**
+ * The state folder's own shares, relative to it: the agents' state folders,
+ * the read-write claude.json's own folder, the inbox and the CA's public half.
+ * `mounts/<name>` and `vm-volumes/<name>` are one level below their folder.
+ */
+const STATE_SHARES = new Set(["claude", "codex", "pi", "claude-json", "inbox", "proxy-ca/public"]);
+const STATE_SHARE_FOLDERS = new Set(["mounts", "vm-volumes"]);
+
+/**
+ * A share inside the state folder must be one of Runfree's own (above), or
+ * inside the session's own folder (a read-only file's copy): never
+ * `proxy-ca/private`, `control/`, `sessions/` or any other state file, even
+ * when the path text passed every other check (S1, VM-CF-2).
+ */
+export function assertStateSharesAreRunfreeOwn(sharePaths: readonly string[], side: ConfineSide, folders: VmFolders): void {
+  for (const p of sharePaths) {
+    if (!isSameOrInside(folders.stateDir, p)) continue;
+    if (side.kind === "session" && isSameOrInside(side.sessionDir, p)) continue;
+    const rel = p.slice(folders.stateDir.length + 1);
+    const parts = rel.split("/");
+    if (STATE_SHARES.has(rel) || (parts.length === 2 && STATE_SHARE_FOLDERS.has(parts[0] as string))) continue;
+    refuse(`${p} is inside the state folder ${folders.stateDir} but is not one of Runfree's own shares`);
+  }
 }
 
 /**

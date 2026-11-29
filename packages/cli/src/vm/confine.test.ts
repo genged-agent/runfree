@@ -7,6 +7,7 @@ import {
   assertAuthoritySocketRule,
   assertPathsOutsideAuthority,
   assertProfileShape,
+  assertStateSharesAreRunfreeOwn,
   type ConfineProfile,
   type ConfineShare,
   type ConfineSide,
@@ -67,7 +68,7 @@ function agentProfiles(): Record<string, ConfineProfile> {
 /** A share planner's output for one agent VM (VM-AG-5). */
 const AGENT_SHARES: readonly ConfineShare[] = [
   { name: "workspace", hostPath: "/home/u/src/project", readOnly: false },
-  { name: "claude", hostPath: `${STATE}/agent-state/claude`, readOnly: false },
+  { name: "claude", hostPath: `${STATE}/claude`, readOnly: false },
   // VM-AG-5a: a single file through a Runfree-owned folder holding only it.
   { name: "gitconfig", hostPath: `${SESSION}/file-gitconfig`, readOnly: true },
   { name: "inbox", hostPath: `${STATE}/inbox`, readOnly: true },
@@ -152,6 +153,23 @@ describe("authority-socket rule (S1, VM-CF-2)", () => {
       expect(() => assertAuthoritySocketRule({ ro: [p], rw: [], dev: [], shares: [] }, PROXY_SIDE, FOLDERS), p).toThrow();
     }
     expect(() => assertAuthoritySocketRule({ ro: [], rw: [`${FOLDERS.proxyDir}/vsock`], dev: [], shares: [] }, PROXY_SIDE, FOLDERS)).not.toThrow();
+  });
+
+  test("a share inside the state folder must be one of Runfree's own: proxy-ca/private, control/ and other state files are refused", () => {
+    const share = (hostPath: string): ConfineShare => ({ name: "m9", hostPath, readOnly: false });
+    const fsProfile = (hostPath: string) => () =>
+      virtiofsdProfile({ side: SESSION_SIDE, folders: FOLDERS, assetDir: `${ASSETS}/virtiofsd`, socketDir: `${SESSION}/fs`, shares: [share(hostPath)] });
+    for (const p of [`${STATE}/proxy-ca/private`, `${STATE}/proxy-ca`, `${STATE}/control`, `${STATE}/sessions`, `${STATE}/runtime`, `${STATE}/mounts`, `${STATE}/vm-volumes`, `${STATE}/mounts/a/b`, `${STATE}/claude/sub`, `${STATE}/gitconfig`]) {
+      expect(fsProfile(p), p).toThrow(/is inside the state folder .* but is not one of Runfree's own shares/);
+      expect(() => assertStateSharesAreRunfreeOwn([p], SESSION_SIDE, FOLDERS), p).toThrow(/not one of Runfree's own shares/);
+    }
+    for (const p of ["claude", "codex", "pi", "claude-json", "inbox", "proxy-ca/public", "mounts/project-codex-mask", "vm-volumes/runfree-0123456789ab_deps"].map((r) => `${STATE}/${r}`)) {
+      expect(fsProfile(p), p).not.toThrow();
+    }
+    // A read-only file's copy in the session's own folder, and anything outside the state folder.
+    expect(() => assertStateSharesAreRunfreeOwn([`${SESSION}/file-shares/m1`, "/home/u/work"], SESSION_SIDE, FOLDERS)).not.toThrow();
+    // Another session's folder is still refused by the vm/ rule.
+    expect(fsProfile(`${OTHER_SESSION}/file-shares/m1`)).toThrow(/outside the helper's own folder/);
   });
 
   test("the path-list form (macOS rf-vz, no profile) refuses exactly what a profile listing the same paths refuses", () => {

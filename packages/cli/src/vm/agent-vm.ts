@@ -89,7 +89,7 @@ import {
   VM_PART_VIRTIOFSD,
   VM_PART_VZ_LAUNCHER,
 } from "./assets.ts";
-import { assertPathsOutsideAuthority, type ConfineShare, type ConfineSide, QEMU_BINARY, qemuProfile, type VmFolders, virtiofsdProfile } from "./confine.ts";
+import { assertPathsOutsideAuthority, assertStateSharesAreRunfreeOwn, type ConfineShare, type ConfineSide, QEMU_BINARY, qemuProfile, type VmFolders, virtiofsdProfile } from "./confine.ts";
 import { type BootProof, DEFAULT_CONSOLE_FILE_DEPS } from "./console.ts";
 import { HostMux, type HostMuxOptions } from "./mux.ts";
 import { proveEmptyNetns } from "./netns-proof.ts";
@@ -435,11 +435,10 @@ function assertVzPathsOutsideAuthority(
     const p = hostPath(share);
     return share.kind === "volume" || (share.kind === "file" && share.readOnly) ? p : real(p);
   });
-  assertPathsOutsideAuthority(
-    [...paths, disk].map(fold),
-    { kind: "session", sessionDir: fold(sessionDir) },
-    { stateDir: fold(folders.stateDir), vmDir: fold(folders.vmDir), proxyDir: fold(folders.proxyDir) },
-  );
+  const side: ConfineSide = { kind: "session", sessionDir: fold(sessionDir) };
+  const folded: VmFolders = { stateDir: fold(folders.stateDir), vmDir: fold(folders.vmDir), proxyDir: fold(folders.proxyDir) };
+  assertPathsOutsideAuthority([...paths, disk].map(fold), side, folded);
+  assertStateSharesAreRunfreeOwn(paths.map(fold), side, folded);
 }
 
 /** A real folder of this user, made 0700 with one mkdir when absent; never repaired. */
@@ -462,6 +461,15 @@ function copyFileShare(source: string, dir: string, name: string): void {
     if (!opened.isFile() || opened.nlink !== 1 || opened.dev !== before.dev || opened.ino !== before.ino || opened.size > FILE_SHARE_MAX_BYTES) {
       refuse(`the share source ${source} changed while it was copied`);
     }
+    // O_NOFOLLOW covers the last name only: a link in a parent component is refused too.
+    let real: string;
+    try {
+      real = fs.realpathSync(source);
+    } catch (error) {
+      refuse(`cannot resolve the share source ${source}: ${(error as Error).message}`);
+    }
+    const target = fs.statSync(real);
+    if (real !== source || target.dev !== opened.dev || target.ino !== opened.ino) refuse(`the share source ${source} is reached through a link (its real path is ${real})`);
     const data = fs.readFileSync(fd);
     if (data.length > FILE_SHARE_MAX_BYTES) refuse(`the share source ${source} grew while it was copied`);
     fs.mkdirSync(dir, { mode: 0o700 });
