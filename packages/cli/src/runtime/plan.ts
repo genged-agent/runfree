@@ -47,6 +47,7 @@ import {
 } from "./env.ts";
 import {
   classifyGitRepository,
+  assertGitLayoutOutsideRunfreeRoots,
   gitLayoutPlanForShape,
   serializeGitLayoutPlan,
   type GitRepositoryShape,
@@ -209,6 +210,7 @@ export function createRuntimePlan(
   });
   const gitRepositoryShape = classifyGitRepository(context.projectRoot);
   const gitLayout = gitLayoutPlanForShape(context.projectRoot, gitRepositoryShape);
+  assertGitLayoutOutsideRunfreeRoots(gitLayout, context.env);
   const dependencyOverlays = dependencyOverlayPlan(context);
   const agentImage = planAgentImage(context);
   const agentImageTag = agentImage?.projectImage;
