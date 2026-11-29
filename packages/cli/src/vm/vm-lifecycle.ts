@@ -40,6 +40,7 @@
 // a later session's new share away from the tree being removed. A leftover
 // of an interrupted run is removed by the next destroy.
 
+import childProcess from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -934,6 +935,116 @@ export function residentBytes(pids: readonly number[]): number | undefined {
     } catch {
       // Gone meanwhile.
     }
+  }
+  return read === 0 ? undefined : total;
+}
+
+/** One fixed command (`/bin/ps` or `/usr/sbin/lsof`), C locale, bounded; injectable for tests. */
+export type ProcessTableRunner = (command: "/bin/ps" | "/usr/sbin/lsof", args: readonly string[]) => Readonly<{ status: number | null; stdout: string; stderr?: string }>;
+
+export const DEFAULT_PROCESS_TABLE_RUNNER: ProcessTableRunner = (command, args) => {
+  const r = childProcess.spawnSync(command, [...args], {
+    encoding: "utf8",
+    env: { LC_ALL: "C" },
+    stdio: ["ignore", "pipe", "pipe"],
+    timeout: 10_000,
+    maxBuffer: 32 * 1024 * 1024,
+  });
+  return {
+    status: r.error || r.signal ? null : r.status,
+    stdout: typeof r.stdout === "string" ? r.stdout : "",
+    stderr: typeof r.stderr === "string" ? r.stderr : "",
+  };
+};
+
+/** Virtualization.framework's per-VM process (an XPC service); it serves the VM's disks and virtiofs shares. */
+const VZ_VM_PROCESS = "/com.apple.Virtualization.VirtualMachine.xpc/";
+
+export type DarwinProcessTable = Readonly<{ run: ProcessTableRunner; self: number; uid: number }>;
+
+const DEFAULT_DARWIN_PROCESS_TABLE: DarwinProcessTable = Object.freeze({
+  run: DEFAULT_PROCESS_TABLE_RUNNER,
+  self: process.pid,
+  uid: typeof process.getuid === "function" ? process.getuid() : -1,
+});
+
+/**
+ * macOS (plan phase M, M1): this project's VM helpers, the counterpart of
+ * `projectVmHelperPids` without /proc. Two kinds of process count:
+ *
+ *   - every live process whose command line names a path in `vmDir`
+ *     (rf-vz boot names its socket and disk paths there; the dialer its
+ *     socket), as on Linux. `ps` joins argv with spaces, so this is a
+ *     substring match: a false match only keeps more, never less;
+ *   - every live Virtualization.framework VM process of this user that has a
+ *     file of this project's state folder open (`lsof -p`). That process,
+ *     not rf-vz, serves a VM's disks and virtiofs shares, and it can outlive
+ *     a killed rf-vz for a moment; its command line names nothing of ours.
+ *     Another app's VMs (Docker Desktop's) have none of our files open, so
+ *     they never count.
+ *
+ * Fail closed: undefined ("the process table could not be read") when `ps`
+ * or `lsof` fails, writes an error, or prints a line this cannot parse;
+ * destroy then keeps the overlays and says to run it again (removeOverlays).
+ */
+export function darwinProjectVmHelperPids(vmDir: string, table: DarwinProcessTable = DEFAULT_DARWIN_PROCESS_TABLE): number[] | undefined {
+  const prefix = `${vmDir}${path.sep}`;
+  const stateDir = `${path.dirname(vmDir)}${path.sep}`;
+  const ps = table.run("/bin/ps", ["-A", "-ww", "-o", "pid=,uid=,stat=,command="]);
+  if (ps.status !== 0 || (ps.stderr ?? "").trim() !== "") return undefined;
+  const found: number[] = [];
+  const vmProcesses: number[] = [];
+  let lines = 0;
+  for (const line of ps.stdout.split("\n")) {
+    if (line.trim() === "") continue;
+    const m = /^\s*([1-9]\d{0,9})\s+(\d{1,10})\s+(\S+)\s(.*)$/.exec(line);
+    if (m === null) return undefined;
+    lines += 1;
+    const pid = Number(m[1]);
+    if (pid === table.self || (m[3] as string).startsWith("Z")) continue;
+    const command = m[4] as string;
+    if (command.includes(prefix)) found.push(pid);
+    else if (Number(m[2]) === table.uid && command.includes(VZ_VM_PROCESS)) vmProcesses.push(pid);
+  }
+  // ps always lists at least itself.
+  if (lines === 0) return undefined;
+  for (const pid of vmProcesses) {
+    const open = openFileNames(table, pid);
+    if (open === undefined) return undefined;
+    if (open.some((name) => name.startsWith(stateDir))) found.push(pid);
+  }
+  return found;
+}
+
+/** `lsof -p` names of `pid`'s open files: [] when it has none or is gone, undefined when the answer is unclear. */
+function openFileNames(table: DarwinProcessTable, pid: number): string[] | undefined {
+  const r = table.run("/usr/sbin/lsof", ["-n", "-P", "-w", "-F", "n", "-p", String(pid)]);
+  const stderr = (r.stderr ?? "").trim();
+  if (r.status === 1 && r.stdout.trim() === "" && stderr === "") return [];
+  if (r.status !== 0 || stderr !== "") return undefined;
+  const names: string[] = [];
+  for (const line of r.stdout.split("\n")) {
+    if (line === "") continue;
+    if (line[0] === "n") names.push(line.slice(1));
+    else if (line[0] !== "p" && line[0] !== "f") return undefined;
+  }
+  return names;
+}
+
+/** macOS: the summed resident size of `pids` (`ps -o rss=`, in KiB); undefined when none could be read. A report only. */
+export function darwinResidentBytes(pids: readonly number[], run: ProcessTableRunner = DEFAULT_PROCESS_TABLE_RUNNER): number | undefined {
+  if (pids.length === 0) return undefined;
+  // ps exits 1 when some pid is gone; what it printed for the others still counts.
+  const r = run("/bin/ps", ["-o", "rss=", "-p", pids.join(",")]);
+  if ((r.status !== 0 && r.status !== 1) || (r.stderr ?? "").trim() !== "") return undefined;
+  let total = 0;
+  let read = 0;
+  for (const line of r.stdout.split("\n")) {
+    const kib = line.trim();
+    if (kib === "") continue;
+    if (!/^\d{1,12}$/.test(kib)) return undefined;
+    total += Number(kib) * 1024;
+    read += 1;
   }
   return read === 0 ? undefined : total;
 }

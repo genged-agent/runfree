@@ -27,6 +27,7 @@ export const PORTED_ON_MAC: Readonly<Record<string, string>> = Object.freeze({
   "tests/runtime/vm/host-services.vm.test.ts": "tests/runtime/vm/mac/host-services.vm-mac.test.ts",
   "tests/runtime/vm/ingress.vm.test.ts": "tests/runtime/vm/mac/ingress.vm-mac.test.ts",
   "tests/runtime/vm/initrd.vm.test.ts": "tests/runtime/vm/mac/initrd.vm-mac.test.ts",
+  "tests/runtime/vm/lifecycle.vm.test.ts": "tests/runtime/vm/mac/lifecycle.vm-mac.test.ts",
   "tests/runtime/vm/proxy-image.vm.test.ts": "tests/runtime/vm/mac/proxy-image.vm-mac.test.ts",
   "tests/runtime/vm/proxy-vm.vm.test.ts": "tests/runtime/vm/mac/proxy-vm.vm-mac.test.ts",
   "tests/runtime/vm/session-env.vm.test.ts": "tests/runtime/vm/mac/session-env.vm-mac.test.ts",
@@ -57,8 +58,7 @@ export const LINUX_VM_FILES_ON_MAC: Readonly<Record<string, string>> = Object.fr
   "tests/runtime/vm/host-services.vm.test.ts": `ported: ${PORTED_ON_MAC["tests/runtime/vm/host-services.vm.test.ts"]} (${LIVE_PROJECT_MAC})`,
   "tests/runtime/vm/ingress.vm.test.ts": `ported: ${PORTED_ON_MAC["tests/runtime/vm/ingress.vm.test.ts"]} (${LIVE_PROJECT_MAC}, real agent VMs through rf-vz on the darwin test image)`,
   "tests/runtime/vm/initrd.vm.test.ts": `ported: ${PORTED_ON_MAC["tests/runtime/vm/initrd.vm.test.ts"]} (the darwin-arm64 parts: Image, agent initramfs, rf-vz)`,
-  "tests/runtime/vm/lifecycle.vm.test.ts":
-    "the lifecycle operations it drives find the project's VM helpers by reading /proc (vm-lifecycle.ts projectVmHelperPids, residentBytes, agentRootDiskWrites), which macOS has not; their macOS form (ps and lsof) is product work owed in M1, so status, resources and destroy --force cannot pass on a Mac yet",
+  "tests/runtime/vm/lifecycle.vm.test.ts": `ported: ${PORTED_ON_MAC["tests/runtime/vm/lifecycle.vm.test.ts"]} (${LIVE_PROJECT_MAC}; the helper scan is darwinProjectVmHelperPids, ps plus lsof on the framework's VM processes, and resident size ps rss; macOS reports no agent root-disk writes)`,
   "tests/runtime/vm/mux.vm.test.ts": `opens guest mux streams with the guest_mux_open tool; ${X86_TOOLS}`,
   "tests/runtime/vm/projectd.vm.test.ts":
     "starts projectd as its own process under rfconfine lock (Linux) and proves the /proc/locks holder; on macOS the lock helper is rf-vz lock, proved by the real-rf-vz tests in lock.test.ts and scripts/mac-spike.sh (M1-lock); a separate projectd process on the Mac needs the darwin runfree binary of the cli-* port",

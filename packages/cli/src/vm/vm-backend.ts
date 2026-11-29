@@ -82,6 +82,8 @@ import { VM_PARTS_MANIFEST } from "./parts-manifest.generated.ts";
 import { connectProjectd, ensureProjectd, type ProjectdConnection, ProjectdHungError, type ProjectdReply, stopProjectd } from "./projectd/client.ts";
 import {
   agentRootDiskWrites,
+  darwinProjectVmHelperPids,
+  darwinResidentBytes,
   projectVmHelperPids,
   randomTrashHex,
   residentBytes,
@@ -204,9 +206,10 @@ const DEFAULT_LIFECYCLE_DEPS: VmLifecycleDeps = Object.freeze({
   stopDaemon: (paths, force) => stopProjectd(paths, { build: PROJECTD_BUILD, force }),
   lifecycleLock: (context) => tryAcquireProjectLifecycleLockWithRetry(context),
   lockBlocker: (context) => describeLifecycleLockBlocker(context),
-  // Linux reads /proc; any other host cannot prove the helpers gone yet (phase M).
-  helperPids: (vmDir) => (process.platform === "linux" ? projectVmHelperPids(vmDir) : undefined),
-  residentBytes,
+  // Linux reads /proc, macOS ps and lsof (M1); any other host cannot prove the helpers gone.
+  helperPids: (vmDir) => (process.platform === "linux" ? projectVmHelperPids(vmDir) : process.platform === "darwin" ? darwinProjectVmHelperPids(vmDir) : undefined),
+  residentBytes: (pids) => (process.platform === "darwin" ? darwinResidentBytes(pids) : residentBytes(pids)),
+  // macOS: an APFS clone's own (unshared) bytes are not readable through stat, so not reported (owed: ATTR_CMNEXT_PRIVATESIZE).
   rootDiskWrites: (vmDir, daemonPid) => (process.platform === "linux" ? agentRootDiskWrites(vmDir, daemonPid) : []),
   verbose: (context, name, on) => vmSetVerboseMarker(context, name, on),
   credentials: (context) => adminVmCredentialDeps(context),
