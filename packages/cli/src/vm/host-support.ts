@@ -1,8 +1,9 @@
 // Which hosts the VM backend runs on (VM runtime spec VM-SEL-4). The Linux
 // half is built for x86_64 only: the pinned guest kernel, `rfconfine` and the
-// `virtiofsd` asset are x86_64 builds. macOS on Apple Silicon is phase M and
-// not built yet, so it is refused here too. Every VM start calls this first,
-// before any file, socket or process exists.
+// `virtiofsd` asset are x86_64 builds. macOS on Apple Silicon is phase M: the
+// backend runs there only in a developer build with RUNFREE_VZ_SPIKE=1
+// (`assertVmBackendHost`). Every VM start calls a gate here first, before any
+// file, socket or process exists.
 
 import fs from "node:fs";
 import path from "node:path";
@@ -26,11 +27,12 @@ export function assertVmHostSupported(host: VmHost = CURRENT_VM_HOST): void {
 }
 
 /**
- * The macOS spike switch (plan phase M, M0): with it set to `1`, a developer
+ * The macOS spike switch (plan phase M): with it set to `1`, a developer
  * build lets the Virtualization.framework launcher (`VzLauncher`) start a VM
- * on macOS Apple Silicon. Nothing else of the VM backend runs on macOS
- * (`assertVmHostSupported` still refuses), and a release build refuses the
- * switch itself, like RUNFREE_BACKEND (VM-SEL-1, D26).
+ * on macOS Apple Silicon, and lets the VM backend run there
+ * (`assertVmBackendHost`). A release build refuses the switch itself, like
+ * RUNFREE_BACKEND (VM-SEL-1, D26), so a release build never runs the VM
+ * backend on macOS.
  */
 export const VZ_SPIKE_ENV = "RUNFREE_VZ_SPIKE";
 
@@ -48,6 +50,25 @@ export function assertVzSpikeHost(
   if (env[VZ_SPIKE_ENV] !== "1") {
     throw new CliError(`the macOS VM launcher is a phase M spike: set ${VZ_SPIKE_ENV}=1 in a developer build to use it`);
   }
+}
+
+/**
+ * The VM backend's host gate (`runfree` with RUNFREE_BACKEND=vm, and the
+ * hidden `runtime projectd`): Linux x86_64, or macOS Apple Silicon in a
+ * developer build with RUNFREE_VZ_SPIKE=1 (plan phase M, M1). Every other
+ * host, and macOS in a release build, is refused before any file, socket or
+ * process exists. QEMU's own check (`assertVmHostSupported`) stays Linux only.
+ */
+export function assertVmBackendHost(
+  host: VmHost = CURRENT_VM_HOST,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  devSwitches: boolean = DEV_SWITCHES_ENABLED,
+): void {
+  if (host.platform === "darwin") {
+    assertVzSpikeHost(host, env, devSwitches);
+    return;
+  }
+  assertVmHostSupported(host);
 }
 
 // ── Host prerequisites for `runfree doctor` (VM-AST-1, VM-SEL-4, D27) ───────

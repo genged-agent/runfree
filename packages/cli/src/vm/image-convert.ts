@@ -147,6 +147,8 @@ export type ImageConvertDeps = Readonly<{
   procStartTime(pid: number): string | undefined;
   /** Step 8; default `gcImageDisks`. */
   gc?(stateDir: string, keepImageId: string): void;
+  /** Default `process.platform`. */
+  platform?: NodeJS.Platform;
 }>;
 
 function nodeCapture(command: string, args: string[], options: childProcess.SpawnSyncOptions = {}): CaptureResult {
@@ -289,7 +291,8 @@ export type ImageConvertOptions = Readonly<{
   imageId: string;
   folders: VmFolders;
   parts: VmParts;
-  accel: VmAccelerator;
+  /** A function is called only when a converter VM boots (macOS refuses first, below). */
+  accel: VmAccelerator | (() => VmAccelerator);
   timeLimitMs?: number;
 }>;
 
@@ -310,6 +313,14 @@ export async function convertImage(o: ImageConvertOptions, deps: ImageConvertDep
   if (cachedDisk(target)) {
     const cachedConfig = readImageConfig(configFile, o.imageId);
     if (cachedConfig !== undefined) return { disk: target, converted: false, config: cachedConfig };
+  }
+  if ((deps.platform ?? process.platform) === "darwin") {
+    // Plan phase M, M1: the converter VM boots through QEMU and its output disk
+    // is formatted by the host's mkfs.ext4; neither exists on macOS yet. Refused
+    // before any reclaim, file, container or process.
+    refuse(
+      `converting the project image into a VM disk is not built for macOS yet (the converter VM and its ext4 output disk are Linux only). Unset RUNFREE_BACKEND or set RUNFREE_BACKEND=docker to use the Docker backend.`,
+    );
   }
   reclaimStaleConversions(o.folders, deps);
   reclaimConverterContainers(deps);
@@ -350,7 +361,7 @@ export async function convertImage(o: ImageConvertOptions, deps: ImageConvertDep
     const from = deps.docker.containerImage(containerId);
     if (from !== o.imageId) refuse(`the export container was created from ${JSON.stringify(from)}, not ${o.imageId}`);
     if (timedOut) return;
-    vm = await deps.bootConverter({ folders: o.folders, parts: o.parts, accel: o.accel, disk: temp, id, consolePath });
+    vm = await deps.bootConverter({ folders: o.folders, parts: o.parts, accel: typeof o.accel === "function" ? o.accel() : o.accel, disk: temp, id, consolePath });
     if (timedOut) return;
     exported = deps.docker.exportContainer(containerId);
     const r = await vm.extract(exported.stream);

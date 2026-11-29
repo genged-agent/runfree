@@ -202,6 +202,41 @@ describe("image config (VM-EX-5)", () => {
   });
 });
 
+describe("macOS (plan phase M, M1)", () => {
+  test("a conversion is refused before any reclaim, Docker call, file or VM; the message names the Docker backend", async () => {
+    calls = [];
+    await expect(convertImage(opts(), { ...deps(), platform: "darwin" })).rejects.toThrow(/not built for macOS yet.*RUNFREE_BACKEND=docker/);
+    expect(calls).toEqual([]);
+    expect(imagesEntries()).toEqual([]);
+  });
+
+  test("a cached disk is still used, and a lazy accelerator is never asked", async () => {
+    await convertImage(opts(), deps());
+    calls = [];
+    let asked = 0;
+    const accel = (): "kvm" => {
+      asked += 1;
+      return "kvm";
+    };
+    const r = await convertImage({ ...opts(), accel }, { ...deps(), platform: "darwin" });
+    expect(r.converted).toBe(false);
+    expect(calls).toEqual([]);
+    expect(asked).toBe(0);
+  });
+
+  test("on Linux a lazy accelerator is asked only when the converter boots", async () => {
+    let asked = 0;
+    const seen: string[] = [];
+    const accel = (): "kvm" => {
+      asked += 1;
+      return "kvm";
+    };
+    await convertImage({ ...opts(), accel }, deps({ boot: async (o) => void seen.push(o.accel) }));
+    expect(asked).toBe(1);
+    expect(seen).toEqual(["kvm"]);
+  });
+});
+
 describe("free disk (VM-IC-4)", () => {
   test("required = size × 2 + 1 GiB", () => {
     expect(requiredFreeBytes(SIZE)).toBe(SIZE * 2 + CONVERT_FREE_HEADROOM_BYTES);

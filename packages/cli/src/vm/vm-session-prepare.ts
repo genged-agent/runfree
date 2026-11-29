@@ -29,7 +29,7 @@ import { warn } from "../warnings.ts";
 import { canOpenKvmDevice, chooseAccelerator } from "./accel.ts";
 import { agentVmSharesForMounts } from "./agent-vm-spec.ts";
 import { locateVmParts } from "./assets.ts";
-import { assertVmHostSupported } from "./host-support.ts";
+import { assertVmBackendHost } from "./host-support.ts";
 import { convertImage } from "./image-convert.ts";
 import { VM_PARTS_MANIFEST } from "./parts-manifest.generated.ts";
 import { projectCaPaths } from "./projectd/proxy-authority.ts";
@@ -82,7 +82,9 @@ export async function convertVmAgentImage(context: RuntimeContext, imageId: stri
     imageId,
     folders: projectdVmFolders(paths),
     parts: locateVmParts(VM_PARTS_MANIFEST, process.execPath),
-    accel: chooseAccelerator({ env: {}, canOpenKvm: () => canOpenKvmDevice() }),
+    // Linux checks KVM before the cache lookup, as before; macOS has no KVM and
+    // refuses a conversion (convertImage), so a cached disk is all it can use.
+    accel: process.platform === "darwin" ? () => chooseAccelerator({ env: {}, canOpenKvm: () => canOpenKvmDevice() }) : chooseAccelerator({ env: {}, canOpenKvm: () => canOpenKvmDevice() }),
   });
 }
 
@@ -94,14 +96,14 @@ export async function convertVmAgentImage(context: RuntimeContext, imageId: stri
  * today's build; the conversion runs after it.
  */
 export async function buildVmAgentImage(context: RuntimeContext, io: RuntimeIO, options: Readonly<{ force: boolean; verbose?: boolean }>): Promise<string> {
-  assertVmHostSupported();
+  assertVmBackendHost();
   const plan = createRuntimePlan({ ...context, dependencyOverlayPlan: emptyDependencyOverlayPlan(context.projectRoot) }, { dockerSubnets: [], persistNetwork: false });
   return buildImage(plan, io, options.force, options.verbose).id;
 }
 
 export async function prepareVmSession(context: RuntimeContext, io: RuntimeIO, options: VmSessionPrepareOptions = {}): Promise<VmPreparedSession> {
   // Host checks first: a host that cannot run the VM backend refuses before any review or build.
-  assertVmHostSupported();
+  assertVmBackendHost();
   const hostGit = probeHostGitRelativeWorktrees(context, io);
   refuseGitLayoutUnusableByHostGit(context.projectRoot, hostGit);
   try {

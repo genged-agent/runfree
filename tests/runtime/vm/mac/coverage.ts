@@ -17,7 +17,9 @@ const QEMU_FIXTURE =
   "boots its VMs through the Linux VmFixture (dist/vm-parts linux-x64, QEMU and virtiofsd under rfconfine, x86-64 guest test tools in the image); its port to the macOS fixture is owed (M1)";
 const PROXY_VM =
   "needs the proxy VM on macOS with its dialer; both now start there (rf-vz, f669fee; the dialer under sandbox-exec, D41), but this file's port to the macOS fixture is owed (M1)";
-const BACKEND_GATE = `goes through the VM backend (RUNFREE_BACKEND=vm), whose host gate (assertVmHostSupported in vm-backend.ts and vm-session-prepare.ts) still refuses macOS; it also ${PROXY_VM}`;
+const CONVERTER =
+  "the image converter VM is Linux only: it boots through QEMU and the host formats its output disk with mkfs.ext4, which macOS lacks; convertImage refuses on macOS (M1)";
+const BACKEND_GATE = `goes through the VM backend (RUNFREE_BACKEND=vm), which a developer build with RUNFREE_VZ_SPIKE=1 now admits on macOS (assertVmBackendHost), but every session needs the project image as a VM disk and ${CONVERTER}; it also ${PROXY_VM}`;
 
 /** Linux VM live file → why it does not run on a Mac yet (or which Mac file covers its macOS half). */
 export const LINUX_VM_FILES_ON_MAC: Readonly<Record<string, string>> = Object.freeze({
@@ -30,7 +32,7 @@ export const LINUX_VM_FILES_ON_MAC: Readonly<Record<string, string>> = Object.fr
   "tests/runtime/vm/cli-host-service.vm.test.ts": BACKEND_GATE,
   "tests/runtime/vm/cli-upgrade.vm.test.ts": BACKEND_GATE,
   "tests/runtime/vm/confine.vm.test.ts": "Linux-only proofs: rfconfine (Landlock, seccomp, empty network namespace) around QEMU and virtiofsd; on macOS rf-vz runs unsandboxed (O9) and has no network or vsock option",
-  "tests/runtime/vm/convert.vm.test.ts": "the image converter VM is Linux-only (converter on macOS is not wired, f35688b)",
+  "tests/runtime/vm/convert.vm.test.ts": CONVERTER,
   "tests/runtime/vm/daemon.vm.test.ts": PROXY_VM,
   "tests/runtime/vm/dialer.vm.test.ts": `its checks are rfconfine's (--net host, namespaces, Landlock); the dialer under sandbox-exec and its Seatbelt profile's refusals run in ${MAC_DIALER_FILE}`,
   "tests/runtime/vm/egress.vm.test.ts": PROXY_VM,

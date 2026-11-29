@@ -17,6 +17,7 @@ import {
   ProjectdHungError,
   PROJECTD_ENV_ALLOWLIST,
   projectdDaemonArgv,
+  projectdDaemonEnvironment,
   projectdRequestSync,
   type StartDeps,
   stopProjectd,
@@ -400,5 +401,21 @@ describe("sync wrapper (D-3, S11)", () => {
     expect(() =>
       projectdRequestSync({ hash: HASH, self: { command: "/n", args: [] }, request: { op: "status" } }, () => ({ status: 1, stdout: "", stderr: "no project daemon runs", pid: 1, output: [], signal: null }) as SpawnSyncReturns<string>),
     ).toThrow(/no project daemon runs/);
+  });
+});
+
+describe("projectd environment: the macOS spike switch (plan phase M, M1)", () => {
+  const base = { HOME: "/h", PATH: "/usr/bin", GH_TOKEN: "rf-sentinel-token" };
+
+  test("a developer build passes RUNFREE_VZ_SPIKE=1 on, and nothing else beyond the allowlist", () => {
+    expect(projectdDaemonEnvironment({ ...base, RUNFREE_VZ_SPIKE: "1" }, true)).toEqual({ HOME: "/h", PATH: "/usr/bin", RUNFREE_VZ_SPIKE: "1" });
+  });
+
+  test.each([
+    ["a release build", { ...base, RUNFREE_VZ_SPIKE: "1" }, false],
+    ["another value", { ...base, RUNFREE_VZ_SPIKE: "true" }, true],
+    ["no switch", base, true],
+  ])("%s: the switch is not passed on", (_what, env, dev) => {
+    expect(projectdDaemonEnvironment(env, dev)).toEqual({ HOME: "/h", PATH: "/usr/bin" });
   });
 });

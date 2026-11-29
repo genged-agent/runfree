@@ -77,7 +77,7 @@ import { adminVmCredentialDeps, syncTokensSettlingSignals } from "../admin/admin
 import { describeLifecycleLockBlocker, tryAcquireProjectLifecycleLockWithRetry } from "../runtime/sessions.ts";
 import { locateVmParts, verifyVmParts } from "./assets.ts";
 import { pushVmToken, removeVmToken, type VmCredentialDeps } from "./credential-runtime.ts";
-import { assertVmHostSupported } from "./host-support.ts";
+import { assertVmBackendHost } from "./host-support.ts";
 import { VM_PARTS_MANIFEST } from "./parts-manifest.generated.ts";
 import { connectProjectd, ensureProjectd, type ProjectdConnection, ProjectdHungError, type ProjectdReply, stopProjectd } from "./projectd/client.ts";
 import {
@@ -172,7 +172,7 @@ async function connectRunningDaemon(context: RuntimeContext): Promise<VmDaemon |
 
 /** Connects to this project's daemon, starting it when none runs: host checks and verified parts before any spawn. */
 async function startDaemon(context: RuntimeContext): Promise<VmDaemon> {
-  assertVmHostSupported();
+  assertVmBackendHost();
   const paths = daemonPaths(context);
   // The lock helper part: rfconfine on Linux, rflock on macOS (lock.ts).
   const [lockHelper] = verifyVmParts(locateVmParts(VM_PARTS_MANIFEST, process.execPath), [projectdLockHelperPart(process.platform)]);
@@ -188,7 +188,7 @@ async function startDaemon(context: RuntimeContext): Promise<VmDaemon> {
 
 async function replaceDaemon(context: RuntimeContext, daemon: VmDaemon): Promise<VmDaemon> {
   daemon.close();
-  assertVmHostSupported();
+  assertVmBackendHost();
   // A daemon with sessions refuses to stop (no force): sessions that started
   // since `hello` keep it, and the change stays saved.
   await stopProjectd(daemonPaths(context), { build: PROJECTD_BUILD, force: false });

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
 
-import { type VmPrerequisiteDeps, vmHostPrerequisites, vmPrerequisiteLines, VM_SYSTEM_PATH } from "./host-support.ts";
+import { assertVmBackendHost, type VmPrerequisiteDeps, vmHostPrerequisites, vmPrerequisiteLines, VM_SYSTEM_PATH, VZ_SPIKE_ENV } from "./host-support.ts";
 
 const O = { qemuBinary: "/usr/bin/qemu-system-x86_64", accelEnv: "RUNFREE_VM_ACCEL", kvmDevice: "/dev/kvm" };
 
@@ -48,5 +48,34 @@ describe("VM host prerequisites for runfree doctor (VM-AST-1)", () => {
     expect(lines).toContain("  ok   host: Linux x86_64");
     expect(lines.find((l) => l.includes("kvm:"))).toMatch(/^ {2}FAIL kvm: /);
     expect(lines.join("\n")).not.toMatch(/\bdocker (run|exec|ps|rm|stop)\b/);
+  });
+});
+
+describe("VM backend host gate (assertVmBackendHost; VM-SEL-4, plan phase M M1)", () => {
+  const linux = { platform: "linux" as const, arch: "x64" };
+  const mac = { platform: "darwin" as const, arch: "arm64" };
+  const on = { [VZ_SPIKE_ENV]: "1" };
+
+  test("Linux x86_64 passes in a release and a developer build, with or without the macOS switch", () => {
+    for (const dev of [false, true]) {
+      expect(() => assertVmBackendHost(linux, {}, dev)).not.toThrow();
+      expect(() => assertVmBackendHost(linux, on, dev)).not.toThrow();
+    }
+  });
+
+  test("macOS Apple Silicon passes only in a developer build with RUNFREE_VZ_SPIKE=1", () => {
+    expect(() => assertVmBackendHost(mac, on, true)).not.toThrow();
+  });
+
+  test.each([
+    ["a release build with the switch", mac, on, false, /not part of this release build.*Unset RUNFREE_VZ_SPIKE/],
+    ["a release build without it", mac, {}, false, /not part of this release build of runfree$/],
+    ["a developer build without the switch", mac, {}, true, /set RUNFREE_VZ_SPIKE=1/],
+    ["a developer build with another value", mac, { [VZ_SPIKE_ENV]: "true" }, true, /set RUNFREE_VZ_SPIKE=1/],
+    ["an Intel Mac", { platform: "darwin" as const, arch: "x64" }, on, true, /macOS Apple Silicon only/],
+    ["Linux arm64", { platform: "linux" as const, arch: "arm64" }, on, true, /Linux x86_64 only/],
+    ["Windows", { platform: "win32" as const, arch: "x64" }, on, true, /Linux x86_64 only/],
+  ])("refuses %s", (_what, host, env, dev, message) => {
+    expect(() => assertVmBackendHost(host, env, dev)).toThrow(message);
   });
 });

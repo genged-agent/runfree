@@ -27,7 +27,9 @@ import {
   parseProjectdReply,
 } from "@runfree/runtime-contracts/projectd-api";
 
+import { DEV_SWITCHES_ENABLED } from "../../dev-switches.ts";
 import { CliError } from "../../errors.ts";
+import { VZ_SPIKE_ENV } from "../host-support.ts";
 import { forceStopProjectd, type ForceStopDeps, type ForceStopResult, PROJECTD_LOCK_BUSY_EXIT, projectdLockArgv } from "./lock.ts";
 import { ensureVmFolder, type ProjectdPaths } from "./state.ts";
 
@@ -304,9 +306,16 @@ export function projectdDaemonArgv(o: Pick<EnsureOptions, "paths" | "hash" | "rf
  */
 export const PROJECTD_ENV_ALLOWLIST: readonly string[] = Object.freeze(["HOME", "XDG_STATE_HOME", "PATH", "TMPDIR", "LANG", "LC_ALL", "TZ"]);
 
-export function projectdDaemonEnvironment(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+/**
+ * Plus the macOS spike switch (RUNFREE_VZ_SPIKE=1), in a developer build
+ * only and only when it is exactly `1`: the daemon's own launches pass the
+ * same gate as the CLI (`assertVmBackendHost`, `assertVzSpikeHost`). A
+ * release build never passes it on, and refuses it anyway.
+ */
+export function projectdDaemonEnvironment(env: NodeJS.ProcessEnv = process.env, devSwitches: boolean = DEV_SWITCHES_ENABLED): NodeJS.ProcessEnv {
   const out: NodeJS.ProcessEnv = {};
   for (const name of PROJECTD_ENV_ALLOWLIST) if (env[name] !== undefined) out[name] = env[name];
+  if (devSwitches && env[VZ_SPIKE_ENV] === "1") out[VZ_SPIKE_ENV] = "1";
   return out;
 }
 
