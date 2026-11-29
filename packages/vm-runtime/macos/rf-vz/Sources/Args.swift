@@ -8,7 +8,7 @@
 //              [--disk ro|rw SERIAL|- ABS]...
 //              [--share TAG NAME ro|rw ABS]...
 //              [--console-log ABS]
-//   rf-vz probe [--read ABS]... [--unix ABS]...     (M0 spike only, see Probe.swift)
+//   rf-vz probe [--read ABS]... [--unix ABS]...     (spike builds only, see Probe.swift)
 //
 // There is no option for a network device, a vsock device, another serial
 // port, or a pre-connected socket: the configuration has none (D21, D30).

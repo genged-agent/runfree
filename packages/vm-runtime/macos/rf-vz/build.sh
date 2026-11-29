@@ -8,6 +8,10 @@ set -euo pipefail
 #
 #   build.sh <out-dir> [<entitlements-plist>]
 #
+# RF_VZ_SPIKE=1 makes a spike build: it compiles with -D RF_VZ_SPIKE, which
+# adds the `probe` mode (Probe.swift, review S10). Any other value, or none,
+# makes the release build, which has no probe code at all.
+#
 # One `swiftc` call (no Package.swift: no dependency, nothing to resolve),
 # the Info.plist embedded (a bundle identifier for the signature and for the
 # spike's sandboxed variants), then
@@ -27,12 +31,20 @@ done
 plutil -lint "${entitlements}" >/dev/null
 plutil -lint "${here}/Info.plist" >/dev/null
 
+spike=()
+case "${RF_VZ_SPIKE:-}" in
+  1) spike=(-D RF_VZ_SPIKE) ;;
+  "" | 0) ;;
+  *) echo "build.sh: RF_VZ_SPIKE must be 1, 0 or unset" >&2; exit 2 ;;
+esac
+
 mkdir -p "${out}"
 swiftc -O -swift-version 5 -target arm64-apple-macos13.0 \
+  ${spike[@]+"${spike[@]}"} \
   -framework Virtualization \
   -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "${here}/Info.plist" \
   -o "${out}/rf-vz" "${here}"/Sources/*.swift
 codesign --force --sign - --identifier "${identifier}" --options runtime --entitlements "${entitlements}" "${out}/rf-vz"
 codesign --verify --strict "${out}/rf-vz"
-echo "built ${out}/rf-vz (ad-hoc signed, identifier ${identifier}); entitlements:"
+echo "built ${out}/rf-vz ($([ "${#spike[@]}" -gt 0 ] && echo "spike build, with probe" || echo "release build, no probe"); ad-hoc signed, identifier ${identifier}); entitlements:"
 codesign --display --entitlements - --xml "${out}/rf-vz" 2>/dev/null | plutil -p - || codesign --display --entitlements - "${out}/rf-vz"

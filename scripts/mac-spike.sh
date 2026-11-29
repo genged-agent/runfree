@@ -49,6 +49,9 @@ set -euo pipefail
 #               it leave the image unchanged, an existing target is refused,
 #               and a volume that is not APFS (an ExFAT disk image in the work
 #               folder) is refused with ENOTSUP
+#   M1-release  the release build of rf-vz (build.sh without RF_VZ_SPIKE=1)
+#               has no probe mode: `rf-vz probe` is refused as an unknown mode
+#               (review S10); every other variant here is a spike build
 #
 #   scripts/mac-spike.sh clone             on the Mac: only the M1-clone checks
 #                                          and the real-clone unit test (builds
@@ -120,12 +123,28 @@ vm_processes() {
 
 sign_variant() {
   # sign_variant <name> <entitlements plist>: builds rf-vz into $W/bin/<name>/
+  # A spike build (RF_VZ_SPIKE=1): it has the probe mode (review S10).
   local name="$1" plist="$2"
-  if "${repo}/packages/vm-runtime/macos/rf-vz/build.sh" "${W}/bin/${name}" "${plist}" > "${W}/bin-${name}.log" 2>&1; then
+  if RF_VZ_SPIKE=1 "${repo}/packages/vm-runtime/macos/rf-vz/build.sh" "${W}/bin/${name}" "${plist}" > "${W}/bin-${name}.log" 2>&1; then
     note PASS M0-sign "rf-vz built and ad-hoc signed (${name}): $(codesign --display --entitlements - "${W}/bin/${name}/rf-vz" 2>/dev/null | grep -o 'com\.apple\.security\.[a-z.-]*' | sort -u | tr '\n' ' ')"
   else
     note FAIL M0-sign "rf-vz build or sign failed (${name}); see ${W}/bin-${name}.log: $(tail -n 3 "${W}/bin-${name}.log" | tr '\n' ' ')"
     return 1
+  fi
+}
+
+release_check() {
+  # The release build (no RF_VZ_SPIKE): `probe` must be an unknown mode.
+  local out status=0
+  if ! "${repo}/packages/vm-runtime/macos/rf-vz/build.sh" "${W}/bin/release" > "${W}/bin-release.log" 2>&1; then
+    note FAIL M1-release "release build of rf-vz failed; see ${W}/bin-release.log: $(tail -n 3 "${W}/bin-release.log" | tr '\n' ' ')"
+    return 0
+  fi
+  out="$("${W}/bin/release/rf-vz" probe 2>&1)" || status=$?
+  if [ "${status}" -eq 125 ] && [ "${out}" = "rf-vz: unknown mode probe" ]; then
+    note PASS M1-release "release build refuses probe: exit 125, ${out}"
+  else
+    note FAIL M1-release "release build: rf-vz probe gave exit ${status}: $(printf '%s' "${out}" | head -n 2 | tr '\n' ' ')"
   fi
 }
 
@@ -305,6 +324,7 @@ run() {
   sign_variant strict "${W}/strict.plist" || true
   sign_variant files "${W}/files.plist" || true
   sign_variant hv "${W}/hv.plist" || true
+  release_check
   mkdir -p "${W}/vms"
 
   # App Sandbox and network.
@@ -537,6 +557,7 @@ clone_only() {
   note INFO M1-clone "repo $(git -C "${repo}" rev-parse --short HEAD); work ${W}"
   sign_variant plain "${repo}/packages/vm-runtime/macos/rf-vz/rf-vz.entitlements" || { print_summary; exit 1; }
   clone_checks "${W}/bin/plain/rf-vz" "${W}"
+  release_check
   if (cd "${repo}" && RUNFREE_TEST_RF_VZ="${W}/bin/plain/rf-vz" pnpm exec vitest run packages/cli/src/vm/vz-launcher.test.ts -t "a real APFS clone") > "${W}/vitest-clone.log" 2>&1 \
     && grep -Eq 'Tests +1 passed' "${W}/vitest-clone.log"; then
     note PASS M1-clone "unit test with the real rf-vz: $(grep -E 'Tests ' "${W}/vitest-clone.log" | tr -s ' ')"

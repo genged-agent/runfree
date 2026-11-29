@@ -1,5 +1,7 @@
-// `rf-vz probe` (plan phase M, M0 spike only; drop or gate before release,
-// review S10): reports what App Sandbox lets this signed helper do, from
+// `rf-vz probe` (plan phase M, M0 spike only; review S10): compiled only
+// into spike builds (`RF_VZ_SPIKE=1 build.sh`, which scripts/mac-spike.sh
+// sets); a release build has no probe code, so `rf-vz probe` is an unknown
+// mode there. It reports what App Sandbox lets this signed helper do, from
 // inside the helper itself, so the spike reads the real sandbox rather than
 // the entitlements file. Prints one `name=value` line each:
 //
@@ -14,6 +16,7 @@
 // It only tries what the helper's own code could do anyway; it opens no
 // guest and changes nothing it does not remove again.
 
+#if RF_VZ_SPIKE
 import Darwin
 import Foundation
 
@@ -111,3 +114,4 @@ private func unixConnect(_ p: String) -> String {
     let r = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
     return describe(r == 0)
 }
+#endif

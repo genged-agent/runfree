@@ -41,11 +41,13 @@ umask(0o077)
 signal(SIGPIPE, SIG_IGN)
 
 let argv = Array(CommandLine.arguments.dropFirst())
-guard let mode = argv.first else { fail("usage: rf-vz boot ... | rf-vz clone <source> <target> | rf-vz probe ...") }
+guard let mode = argv.first else { fail("usage: rf-vz boot ... | rf-vz clone <source> <target>") }
 switch mode {
 case "boot": break
 case "clone": clone(Array(argv.dropFirst()))
-case "probe": probe(Array(argv.dropFirst()))
+#if RF_VZ_SPIKE
+case "probe": probe(Array(argv.dropFirst())) // spike builds only (Probe.swift, S10)
+#endif
 default: fail("unknown mode \(mode)")
 }
 
