@@ -1,11 +1,25 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { Duplex, PassThrough } from "node:stream";
 
-import { describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test } from "vitest";
 
 import { hostServiceService, MUX_SERVICES } from "@runfree/runtime-contracts/vm-mux-frames";
 
 import { HostServices } from "./host-services.ts";
-import { DIALER_RESTART_MAX_MS, DIALER_RESTART_MIN_MS, type DialerHandle, type DialerLauncher, DialerSupervisor, ProxyNet, type SupervisorClock } from "./proxy-net.ts";
+import type { DialerClient } from "./dialer-process.ts";
+import {
+  DIALER_RESTART_MAX_MS,
+  DIALER_RESTART_MIN_MS,
+  type DialerHandle,
+  type DialerLauncher,
+  DialerSupervisor,
+  defaultDialerLauncher,
+  ProxyNet,
+  type SupervisorClock,
+} from "./proxy-net.ts";
+import { ensureVmFolder, projectdPathsForVmDir } from "./state.ts";
 
 type FakeDialer = DialerHandle & { calls: string[]; exit(code?: number): void; exitedFlag: boolean };
 
@@ -206,5 +220,65 @@ describe("the proxy VM rf.net mux options", () => {
     const s = guestStream(hostServiceService(6379));
     onOpen(s as never);
     expect(s.destroyed).toBe(true);
+  });
+});
+
+describe("the default dialer launcher on macOS: sandbox-exec, not rfconfine (D41)", () => {
+  const roots: string[] = [];
+  afterEach(() => {
+    for (const r of roots.splice(0)) fs.rmSync(r, { recursive: true, force: true });
+  });
+  const setup = () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "rf-dialer-launch-")));
+    roots.push(root);
+    const paths = projectdPathsForVmDir(path.join(root, "state"), path.join(root, "state", "vm"));
+    ensureVmFolder(paths);
+    const bin = path.join(root, "bin", "runfree");
+    fs.mkdirSync(path.dirname(bin));
+    fs.writeFileSync(bin, "", { mode: 0o755 });
+    return { paths, bin };
+  };
+  const handle = (): DialerHandle => ({ setAllowed: async () => 0, setAudit: async () => {}, stop: () => {}, kill: () => {}, exited: false }) as unknown as DialerHandle;
+
+  test("a start runs the dialer through sandbox-exec with the dialer profile; no VM parts are read", async () => {
+    const { paths, bin } = setup();
+    const seen: Parameters<typeof DialerClient.start>[0][] = [];
+    const launcher = defaultDialerLauncher(paths, bin, {
+      platform: "darwin",
+      sandboxExec: () => "/usr/bin/sandbox-exec",
+      start: async (o) => {
+        seen.push(o);
+        return handle() as unknown as DialerClient;
+      },
+    });
+    await launcher.start({ onExit: () => {}, onLog: () => {} });
+    const o = seen[0] as Parameters<typeof DialerClient.start>[0];
+    expect(o.confine).toMatchObject({ sandboxExec: "/usr/bin/sandbox-exec", profile: { helper: "dialer", net: "host", sock: [paths.dialerDir] } });
+    expect("rfconfine" in o.confine).toBe(false);
+    expect(o.command.slice(0, 3)).toEqual([bin, "runtime", "dialer"]);
+    expect(o.socketPath).toBe(paths.dialerSocket);
+    expect(fs.statSync(paths.dialerDir).mode & 0o777).toBe(0o700);
+  });
+
+  test("refusal then reclaim: no usable sandbox-exec refuses the start before any spawn; the next start checks again and runs", async () => {
+    const { paths, bin } = setup();
+    let present = false;
+    let starts = 0;
+    const launcher = defaultDialerLauncher(paths, bin, {
+      platform: "darwin",
+      sandboxExec: () => {
+        if (!present) throw new Error("refusing to start the dialer: /usr/bin/sandbox-exec is missing; the dialer runs only under the macOS sandbox");
+        return "/usr/bin/sandbox-exec";
+      },
+      start: async () => {
+        starts += 1;
+        return handle() as unknown as DialerClient;
+      },
+    });
+    await expect(launcher.start({ onExit: () => {}, onLog: () => {} })).rejects.toThrow(/sandbox-exec is missing/);
+    expect(starts).toBe(0);
+    present = true;
+    await launcher.start({ onExit: () => {}, onLog: () => {} });
+    expect(starts).toBe(1);
   });
 });

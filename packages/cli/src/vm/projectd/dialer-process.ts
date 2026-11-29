@@ -19,7 +19,10 @@
 // TCP bind, AF_INET TCP/UDP sockets only (no netlink), a root of only its
 // runtime and socket folder, an empty environment. So it reads no
 // `/etc/resolv.conf`: projectd passes the DNS servers (`--dns-server`), and
-// it reads its own addresses from `/proc/net/fib_trie`, not netlink.
+// it reads its own addresses from `/proc/net/fib_trie`, not netlink. On
+// macOS it runs under `sandbox-exec` with the Seatbelt profile built from the
+// same `dialerProfile` (seatbelt.ts, D41): the same ports, its own socket
+// only, an empty environment; its addresses come from getifaddrs.
 
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
@@ -34,6 +37,7 @@ import { MUX_SERVICES } from "@runfree/runtime-contracts/vm-mux-frames";
 
 import { type ConfineProfile, confineArgv } from "../confine.ts";
 import type { MuxStream } from "../mux.ts";
+import { dialerSeatbeltProfile, seatbeltArgv } from "../seatbelt.ts";
 import { DIALER_LIMITS, Dialer, type DialerDeps, type DialerEvent } from "./dialer.ts";
 import { spliceStreams } from "./relay.ts";
 
@@ -270,10 +274,15 @@ export type DialerClientOptions = Readonly<{
   command: readonly string[];
   socketPath: string;
   /**
-   * The dialer always runs under `rfconfine run` with `dialerProfile` (D28).
-   * `parentPid` defaults to this process: rfconfine kills the dialer with it.
+   * The dialer always runs confined with `dialerProfile` (D28): on Linux under
+   * `rfconfine run` (`parentPid` defaults to this process: rfconfine kills
+   * the dialer with it); on macOS under `sandbox-exec` with the Seatbelt
+   * profile built from it (seatbelt.ts, D41), where the dialer ends with
+   * projectd through its stdin closing.
    */
-  confine: Readonly<{ rfconfine: string; profile: ConfineProfile; parentPid?: number }>;
+  confine:
+    | Readonly<{ rfconfine: string; profile: ConfineProfile; parentPid?: number }>
+    | Readonly<{ sandboxExec: string; profile: ConfineProfile }>;
   spawn?: DialerSpawn;
   readyTimeoutMs?: number;
   /** The dialer exited; projectd fails dialer streams until it restarts one. */
@@ -301,9 +310,16 @@ export class DialerClient {
   static async start(options: DialerClientOptions): Promise<DialerClient> {
     const [dialerCmd] = options.command;
     if (dialerCmd === undefined || !path.isAbsolute(dialerCmd)) throw new Error(`dialer command must be an absolute path: ${JSON.stringify(dialerCmd ?? "")}`);
-    const { rfconfine, profile, parentPid = process.pid } = options.confine;
+    const { profile } = options.confine;
     if (profile.helper !== "dialer" || profile.net !== "host") throw new Error("the dialer runs only under the dialer profile (dialerProfile)");
-    const [cmd, ...args] = confineArgv({ rfconfine, parentPid, profile, command: options.command });
+    const [cmd, ...args] =
+      "sandboxExec" in options.confine
+        ? seatbeltArgv({
+            sandboxExec: options.confine.sandboxExec,
+            profile: dialerSeatbeltProfile({ profile, socketPath: options.socketPath, command: options.command }),
+            command: options.command,
+          })
+        : confineArgv({ rfconfine: options.confine.rfconfine, parentPid: options.confine.parentPid ?? process.pid, profile, command: options.command });
     const child = (options.spawn ?? defaultSpawn)(cmd as string, args);
     const client = new DialerClient(child, options.socketPath);
     const ready = new Promise<DialerReply>((resolve, reject) => client.#queue.push({ resolve, reject }));

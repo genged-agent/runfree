@@ -10,11 +10,13 @@
 
 /** The Mac file that covers the macOS half of the agent VM launch. */
 export const MAC_AGENT_VM_FILE = "tests/runtime/vm/mac/agent-vm.vm-mac.test.ts";
+/** The Mac file that covers the dialer under its macOS confinement (sandbox-exec, D41). */
+export const MAC_DIALER_FILE = "tests/runtime/vm/mac/dialer-seatbelt.vm-mac.test.ts";
 
 const QEMU_FIXTURE =
   "boots its VMs through the Linux VmFixture (dist/vm-parts linux-x64, QEMU and virtiofsd under rfconfine, x86-64 guest test tools in the image); its port to the macOS fixture is owed (M1)";
 const PROXY_VM =
-  "needs the proxy VM on macOS, which still refuses before any process: its dialer's confinement on macOS is undecided (D28 macOS option), so the dialer refuses there";
+  "needs the proxy VM on macOS with its dialer; both now start there (rf-vz, f669fee; the dialer under sandbox-exec, D41), but this file's port to the macOS fixture is owed (M1)";
 const BACKEND_GATE = `goes through the VM backend (RUNFREE_BACKEND=vm), whose host gate (assertVmHostSupported in vm-backend.ts and vm-session-prepare.ts) still refuses macOS; it also ${PROXY_VM}`;
 
 /** Linux VM live file → why it does not run on a Mac yet (or which Mac file covers its macOS half). */
@@ -30,7 +32,7 @@ export const LINUX_VM_FILES_ON_MAC: Readonly<Record<string, string>> = Object.fr
   "tests/runtime/vm/confine.vm.test.ts": "Linux-only proofs: rfconfine (Landlock, seccomp, empty network namespace) around QEMU and virtiofsd; on macOS rf-vz runs unsandboxed (O9) and has no network or vsock option",
   "tests/runtime/vm/convert.vm.test.ts": "the image converter VM is Linux-only (converter on macOS is not wired, f35688b)",
   "tests/runtime/vm/daemon.vm.test.ts": PROXY_VM,
-  "tests/runtime/vm/dialer.vm.test.ts": "the dialer runs under rfconfine run --net host; its macOS confinement is undecided (D28 macOS option)",
+  "tests/runtime/vm/dialer.vm.test.ts": `its checks are rfconfine's (--net host, namespaces, Landlock); the dialer under sandbox-exec and its Seatbelt profile's refusals run in ${MAC_DIALER_FILE}`,
   "tests/runtime/vm/egress.vm.test.ts": PROXY_VM,
   "tests/runtime/vm/exec.vm.test.ts": `${QEMU_FIXTURE}; exec over rf.ctl on macOS is checked in ${MAC_AGENT_VM_FILE}`,
   "tests/runtime/vm/host-services.vm.test.ts": PROXY_VM,

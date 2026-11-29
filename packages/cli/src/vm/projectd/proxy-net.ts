@@ -6,8 +6,8 @@
 //                   └ guest open 200000+P ─▶ HostServices (approved P only) ▶ host 127.0.0.1:P
 //
 // projectd owns one dialer process (DialerClient under `rfconfine run --net
-// host`, `dialerProfile`). When it exits, dialer streams fail closed (reset
-// before any connect) until a new one is ready; the supervisor restarts it
+// host`, `dialerProfile`; on macOS under sandbox-exec, seatbelt.ts). When it
+// exits, dialer streams fail closed (reset before any connect) until a new one is ready; the supervisor restarts it
 // with a backoff and, before it serves, replays the allowlist and the audit
 // window the old one had (a fresh dialer starts with an empty allowlist). The
 // proxy VM's rf.net mux (WP2.4) takes `muxOptions()`: the approved
@@ -22,6 +22,7 @@ import { MUX_SERVICES } from "@runfree/runtime-contracts/vm-mux-frames";
 import { locateVmParts, VM_PART_RFCONFINE, verifyVmParts } from "../assets.ts";
 import { dialerProfile } from "../confine.ts";
 import type { HostMuxOptions, MuxStream } from "../mux.ts";
+import { assertSandboxExec } from "../seatbelt.ts";
 import { VM_PARTS_MANIFEST } from "../parts-manifest.generated.ts";
 import { attachDialerStream, DialerClient, type DialerStreamConnect, dialerArgs, dialerDnsServers } from "./dialer-process.ts";
 import { HostServices } from "./host-services.ts";
@@ -229,20 +230,33 @@ export class ProxyNet {
  * manifest (VM-AST-3), checks `vm/dialer/` (0700, SEC-12) and reads the host's
  * IPv4 DNS servers. A build without VM parts (a dev run from source) cannot
  * start one: each start refuses, and dialer streams stay refused.
+ *
+ * On macOS the same `dialerProfile` becomes a Seatbelt profile run through
+ * `/usr/bin/sandbox-exec` (seatbelt.ts, D41); each start checks that it is
+ * the root-owned system binary. A refused start (no sandbox-exec, a path the
+ * profile cannot carry) leaves dialer streams refused; the supervisor's next
+ * start checks again.
  */
-export function defaultDialerLauncher(paths: ProjectdPaths, execPath: string = process.execPath): DialerLauncher {
+export function defaultDialerLauncher(
+  paths: ProjectdPaths,
+  execPath: string = process.execPath,
+  host: Readonly<{ platform?: NodeJS.Platform; sandboxExec?: () => string; start?: typeof DialerClient.start }> = {},
+): DialerLauncher {
+  const platform = host.platform ?? process.platform;
+  const start = host.start ?? ((o) => DialerClient.start(o));
   return Object.freeze({
     socketPath: paths.dialerSocket,
     async start(events: Parameters<DialerLauncher["start"]>[0]): Promise<DialerHandle> {
-      const [rfconfine] = verifyVmParts(locateVmParts(VM_PARTS_MANIFEST, execPath), [VM_PART_RFCONFINE]);
+      const confineWith = platform === "darwin" ? { sandboxExec: (host.sandboxExec ?? assertSandboxExec)() } : { rfconfine: verifyVmParts(locateVmParts(VM_PARTS_MANIFEST, execPath), [VM_PART_RFCONFINE])[0] as string };
       ensureDialerFolder(paths);
       const servers = dialerDnsServers(dns.getServers());
       if (servers.length === 0) throw new Error("this host has no IPv4 DNS server for the dialer");
-      const binary = fs.realpathSync(execPath);
-      return DialerClient.start({
+      const binary = platform === "darwin" ? fs.realpathSync.native(execPath) : fs.realpathSync(execPath);
+      const profile = dialerProfile({ folders: projectdVmFolders(paths), socketDir: paths.dialerDir, runtimePaths: [binary] });
+      return start({
         command: [binary, "runtime", "dialer", ...dialerArgs(paths.dialerSocket, servers)],
         socketPath: paths.dialerSocket,
-        confine: { rfconfine, profile: dialerProfile({ folders: projectdVmFolders(paths), socketDir: paths.dialerDir, runtimePaths: [binary] }) },
+        confine: { ...confineWith, profile },
         onExit: events.onExit,
         onLog: events.onLog,
       });

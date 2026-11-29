@@ -11,6 +11,7 @@ import { afterEach, describe, expect, test } from "vitest";
 import { MUX_SERVICES } from "@runfree/runtime-contracts/vm-mux-frames";
 
 import { type ConfineProfile, dialerProfile, type VmFolders } from "../confine.ts";
+import { dialerSeatbeltProfile } from "../seatbelt.ts";
 import type { DialerDeps } from "./dialer.ts";
 import {
   attachDialerStream,
@@ -318,5 +319,46 @@ describe("attachDialerStream", () => {
     const ok = Object.assign(new PassThrough(), { service: MUX_SERVICES.dialer, opener: "guest" as const });
     expect(attachDialerStream(ok, "/vm/proxy/dialer.sock", connect)).toBe(true);
     expect(connects).toEqual(["/vm/proxy/dialer.sock"]);
+  });
+});
+
+describe("the dialer on macOS: sandbox-exec with the Seatbelt profile (D41)", () => {
+  test("spawns sandbox-exec -p <profile built from dialerProfile> <dialer argv>, never bare and never rfconfine", async () => {
+    const { socketDir, profile } = dialerFolders();
+    const socketPath = path.join(socketDir, "dialer.sock");
+    const spawned: string[][] = [];
+    const command = ["/opt/runfree/runfree", "runtime", "dialer", ...dialerArgs(socketPath, ["192.0.2.53"])];
+    const client = await DialerClient.start({
+      command,
+      socketPath,
+      confine: { sandboxExec: "/usr/bin/sandbox-exec", profile },
+      spawn: (cmd, args) => {
+        spawned.push([cmd, ...args]);
+        return inProcessChild(socketPath, smokeDeps(1, []));
+      },
+    });
+    const argv = spawned[0] as string[];
+    expect(argv.slice(0, 2)).toEqual(["/usr/bin/sandbox-exec", "-p"]);
+    expect(argv[2]).toBe(dialerSeatbeltProfile({ profile, socketPath, command }));
+    expect(argv[2]).toContain(`(local unix-socket (path-literal "${socketPath}"))`);
+    expect(argv.slice(3)).toEqual(command);
+    expect(argv.join(" ")).not.toContain("rfconfine");
+    client.stop();
+  });
+
+  test("a profile the builder refuses (socket outside its folder, a command outside the runtime, not the dialer profile) refuses before any spawn", async () => {
+    const { socketDir, profile } = dialerFolders();
+    let spawns = 0;
+    const spawn = () => {
+      spawns += 1;
+      return new EventEmitter() as unknown as ChildProcess;
+    };
+    const confine = { sandboxExec: "/usr/bin/sandbox-exec", profile };
+    await expect(DialerClient.start({ command: ["/opt/runfree/runfree"], socketPath: path.join(socketDir, "other.sock"), confine, spawn })).rejects.toThrow(/dialer socket must be/);
+    await expect(DialerClient.start({ command: ["/opt/other/runfree"], socketPath: path.join(socketDir, "dialer.sock"), confine, spawn })).rejects.toThrow(/runtime paths/);
+    await expect(
+      DialerClient.start({ command: ["/opt/runfree/runfree"], socketPath: path.join(socketDir, "dialer.sock"), confine: { ...confine, profile: { ...profile, net: "none" } }, spawn }),
+    ).rejects.toThrow(/dialer profile/);
+    expect(spawns).toBe(0);
   });
 });

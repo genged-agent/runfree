@@ -17,9 +17,9 @@
 // (projectd/proxy-vm.ts) start through `VzLauncher` on macOS and
 // `startQemu` on Linux. Neither needs QMP's `VSERPORT_CHANGE` (VM-MX-10) on
 // macOS: in both guests a bridge exit ends the VM (agent: the bridge is PID
-// 1; proxy: vm-entry, PID 1, powers off). The proxy VM on macOS still waits
-// for the dialer (rfconfine), which refuses there before any VM process; its
-// OAuth disk is the verified blank ext4 part there. The converter VM still calls
+// 1; proxy: vm-entry, PID 1, powers off). The proxy VM's dialer runs under
+// sandbox-exec on macOS (seatbelt.ts, D41); its OAuth disk is the verified
+// blank ext4 part there. The converter VM still calls
 // `startQemu`, whose host check refuses macOS (the image pipeline).
 
 import { CliError } from "../errors.ts";

@@ -38,8 +38,8 @@
 //                console watcher kills it (panic), and the helper-died path
 //                runs, as on Linux
 // The OAuth disk on macOS gets the bytes of the verified blank ext4 part
-// (no mkfs.ext4 there; oauth-disk.ts). Still Linux only (fail closed, before
-// any VM process): the dialer, which starts under rfconfine (proxy-net.ts).
+// (no mkfs.ext4 there; oauth-disk.ts). The dialer runs under sandbox-exec
+// there (proxy-net.ts, seatbelt.ts, D41).
 //
 // Lifecycle steps (boot, restart, policy change, token push, stop) run one at
 // a time. The daemon keeps no token: after any boot the CLI re-reads its

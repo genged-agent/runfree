@@ -7,7 +7,7 @@ import path from "node:path";
 
 import { describe, expect, test } from "vitest";
 
-import { LINUX_VM_FILES_ON_MAC, MAC_AGENT_VM_FILE } from "./coverage.ts";
+import { LINUX_VM_FILES_ON_MAC, MAC_AGENT_VM_FILE, MAC_DIALER_FILE } from "./coverage.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "../../../..");
 const VM_DIR = path.join(REPO_ROOT, "tests/runtime/vm");
@@ -23,8 +23,10 @@ describe("macOS VM suite coverage table", () => {
     for (const [file, reason] of Object.entries(LINUX_VM_FILES_ON_MAC)) expect(reason.length, file).toBeGreaterThan(20);
   });
 
-  test("the Mac file it points to exists and is a macOS suite file", () => {
-    expect(fs.existsSync(path.join(REPO_ROOT, MAC_AGENT_VM_FILE))).toBe(true);
-    expect(MAC_AGENT_VM_FILE).toMatch(/^tests\/runtime\/vm\/mac\/.+\.vm-mac\.test\.ts$/);
+  test("the Mac files it points to exist and are macOS suite files", () => {
+    for (const file of [MAC_AGENT_VM_FILE, MAC_DIALER_FILE]) {
+      expect(fs.existsSync(path.join(REPO_ROOT, file)), file).toBe(true);
+      expect(file).toMatch(/^tests\/runtime\/vm\/mac\/.+\.vm-mac\.test\.ts$/);
+    }
   });
 });
