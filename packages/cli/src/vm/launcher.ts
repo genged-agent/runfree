@@ -13,12 +13,14 @@
 // client (VM-MX-8); and the boot console as a byte stream the host reads the
 // boot proof from (`BootConsole`).
 //
-// Callers (M1, 2026-11-29): the agent VM (agent-vm.ts) starts through
-// `VzLauncher` on macOS and `startQemu` on Linux. The proxy VM
-// (projectd/proxy-vm.ts) and the converter VM still call `startQemu`, whose
-// host check refuses macOS before any console file or process: the proxy VM
-// on macOS waits for the dialer there and for a stand-in for QMP's
-// `VSERPORT_CHANGE` (VM-MX-10), the converter for the image pipeline.
+// Callers (M1, 2026-11-29): the agent VM (agent-vm.ts) and the proxy VM
+// (projectd/proxy-vm.ts) start through `VzLauncher` on macOS and
+// `startQemu` on Linux. Neither needs QMP's `VSERPORT_CHANGE` (VM-MX-10) on
+// macOS: in both guests a bridge exit ends the VM (agent: the bridge is PID
+// 1; proxy: vm-entry, PID 1, powers off). The proxy VM on macOS still waits
+// for the dialer (rfconfine) and the OAuth disk (host mkfs.ext4), which
+// refuse there before any VM process. The converter VM still calls
+// `startQemu`, whose host check refuses macOS (the image pipeline).
 
 import { CliError } from "../errors.ts";
 import type { BootConsole } from "./console.ts";

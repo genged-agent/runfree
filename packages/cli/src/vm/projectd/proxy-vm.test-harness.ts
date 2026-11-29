@@ -54,7 +54,7 @@ export type FakeProxyVm = {
  * launched VM answers control requests like vm-entry's receiver: the status
  * file names the active generation once started.
  */
-export type FakeWorldOptions = { proofs?: BootProof[]; netnsFails?: number[]; noCa?: boolean; consoleAtBoot?: Record<number, string> };
+export type FakeWorldOptions = { proofs?: BootProof[]; netnsFails?: number[]; noCa?: boolean; consoleAtBoot?: Record<number, string>; launcher?: "vz" };
 
 export function fakeProxyWorld(o: FakeWorldOptions = {}) {
   const events: string[] = [];
@@ -91,7 +91,8 @@ export function fakeProxyWorld(o: FakeWorldOptions = {}) {
       }
     });
     return {
-      waiterPid: 1000 + n,
+      ...(o.launcher === undefined ? {} : { launcher: o.launcher }),
+      waiterPid: o.launcher === "vz" ? -1 : 1000 + n,
       get proof() {
         return vm.proof;
       },
@@ -198,7 +199,10 @@ export function fakeProxyWorld(o: FakeWorldOptions = {}) {
     },
     prepareFolder: () => events.push("prepareFolder") && undefined,
     launch,
-    helperPid: (waiter) => waiter + 1,
+    helperPid: (waiter) => {
+      if (waiter < 0) throw new Error("no rfconfine waiter to look up");
+      return waiter + 1;
+    },
     proveNetns: (pid) => {
       events.push(`netns ${pid}`);
       if (o.netnsFails?.includes(pid - 1001)) throw new Error(`the network namespace of helper process ${pid} is not empty (interface "eth0")`);

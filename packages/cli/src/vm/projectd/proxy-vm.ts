@@ -24,6 +24,23 @@
 // boot. A boot that failed because the OAuth disk would not mount moves the
 // disk aside and boots once more with a fresh one (oauth-disk.ts).
 //
+// macOS (plan phase M, M1; spec §18, D39, O9): the same steps through
+// `rf-vz` (`VzLauncher`), behind the developer spike gate, so a release build
+// refuses before any side effect. rf-vz is projectd's own child (no rfconfine
+// waiter), the kernel is the arm64 `Image`, and the attach skips two steps:
+//   netns proof  VM-CF-3's fact on macOS is that rf-vz's argv has no network
+//                or vsock device option (vzLauncherArgv; the guest sees only
+//                `lo`, spike M0)
+//   QMP events   none on the framework (VM-MX-10). Not needed here: vm-entry
+//                is the guest's PID 1 and powers the VM off when the bridge
+//                exits (packages/proxy/src/vm-entry.ts), and its own death
+//                panics the guest; either way rf-vz exits (power-off) or the
+//                console watcher kills it (panic), and the helper-died path
+//                runs, as on Linux
+// Still Linux only (fail closed, before any VM process): the dialer, which
+// starts under rfconfine (proxy-net.ts), and the OAuth disk, which the host
+// formats with mkfs.ext4 (oauth-disk.ts).
+//
 // Lifecycle steps (boot, restart, policy change, token push, stop) run one at
 // a time. The daemon keeps no token: after any boot the CLI re-reads its
 // sources and calls `setToken` again, as today's sync does.
@@ -39,15 +56,18 @@ import { MUX_SERVICES } from "@runfree/runtime-contracts/vm-mux-frames";
 
 import { CliError } from "../../errors.ts";
 import { canOpenKvmDevice, chooseAccelerator, type VmAccelerator } from "../accel.ts";
-import { locateVmParts, type VmParts, type VmPartsManifest, verifyVmParts, VM_PART_AGENT_INITRD, VM_PART_KERNEL, VM_PART_PROXY_IMAGE, VM_PART_RFCONFINE } from "../assets.ts";
+import { locateVmParts, type VmParts, type VmPartsManifest, verifyVmParts, VM_PART_AGENT_INITRD, VM_PART_KERNEL, VM_PART_KERNEL_IMAGE, VM_PART_PROXY_IMAGE, VM_PART_RFCONFINE } from "../assets.ts";
 import { QEMU_BINARY } from "../confine.ts";
 import { type BootProof, DEFAULT_CONSOLE_FILE_DEPS } from "../console.ts";
 import { confinedHelperPid } from "../helper-pid.ts";
 import { HostMux, type HostMuxOptions } from "../mux.ts";
 import { proveEmptyNetns } from "../netns-proof.ts";
 import { VM_PARTS_MANIFEST } from "../parts-manifest.generated.ts";
+import { CURRENT_VM_HOST, type VmHost } from "../host-support.ts";
+import { type VmLauncherKind, vmLauncherKind } from "../launcher.ts";
 import { DEFAULT_QEMU_START_DEPS, MUX_PORT_DEVICE_IDS, muxSocketPath, PROXY_VM_KERNEL_ARG, qmpSocketPath, startQemu } from "../qemu.ts";
 import { QmpEventClient, type QmpEvents } from "../qmp.ts";
+import { DEFAULT_VZ_LAUNCHER_DEPS, VzLauncher, type VzLauncherDeps } from "../vz-launcher.ts";
 import { ProxyControlClient } from "./control-client.ts";
 import type { ProxyEventLog } from "./event-log.ts";
 import { OAUTH_MOUNT_FAILED_EVENT, OAuthDisk } from "./oauth-disk.ts";
@@ -86,8 +106,11 @@ export class ProxyVmError extends Error {
   }
 }
 
-/** One launched QEMU, as the lifecycle sees it. */
+/** One launched QEMU (or rf-vz on macOS), as the lifecycle sees it. */
 export type LaunchedQemu = Readonly<{
+  /** `vz` (macOS rf-vz): no rfconfine waiter, so no netns proof and no QMP (header). Absent means `qemu`. */
+  launcher?: VmLauncherKind;
+  /** The rfconfine waiter's pid; -1 for rf-vz. */
   waiterPid: number;
   readonly proof: BootProof;
   readonly proofLine: string | undefined;
@@ -375,9 +398,12 @@ export class ProxyVm {
     // 1. Kernel lock: the first `[init]` line of this boot's stream.
     await this.#until(boot, "the proxy VM's boot proof", this.#deadlines.proofMs, () => qemu.proof !== "pending" || undefined);
     if (qemu.proof !== "locked") throw new Error(`the proxy VM kernel did not lock: first [init] line ${JSON.stringify(qemu.proofLine ?? "")}`);
-    // 2. Netns proof of QEMU itself (VM-CF-3), before any attach.
-    const pid = await this.#until(boot, "QEMU under rfconfine", this.#deadlines.helperMs, () => d.helperPid(qemu.waiterPid));
-    d.proveNetns(pid);
+    // 2. Netns proof of QEMU itself (VM-CF-3), before any attach. macOS: rf-vz's
+    // argv has no network device (header).
+    if (qemu.launcher !== "vz") {
+      const pid = await this.#until(boot, "QEMU under rfconfine", this.#deadlines.helperMs, () => d.helperPid(qemu.waiterPid));
+      d.proveNetns(pid);
+    }
 
     // 3. The two muxes (projectd is their only client, VM-MX-8) and QMP events (VM-MX-10).
     const onViolation = (error: Error): void => {
@@ -390,17 +416,20 @@ export class ProxyVm {
     boot.net.start();
     const muxes = Promise.all([boot.ctl.whenReady(), boot.net.whenReady()]);
     await this.#race(boot, "the proxy VM's rf.ctl and rf.net mux sync", this.#deadlines.muxMs, muxes);
-    const qmp = d.qmp(qmpSocketPath(o.proxyDir), {
-      onPortChange: (id, open) => {
-        const mux = id === MUX_PORT_DEVICE_IDS["rf.ctl"] ? boot.ctl : id === MUX_PORT_DEVICE_IDS["rf.net"] ? boot.net : undefined;
-        if (mux === undefined || boot.tearingDown) return;
-        o.log(`proxy VM serial port ${id} ${open ? "opened" : "closed"} by the guest: re-sync`);
-        mux.resync(`guest ${open ? "opened" : "closed"} ${id}`);
-      },
-      log: o.log,
-    });
-    boot.qmp = qmp;
-    qmp.start();
+    // No QMP on macOS (VM-MX-10; header): a bridge exit powers the guest off.
+    if (qemu.launcher !== "vz") {
+      const qmp = d.qmp(qmpSocketPath(o.proxyDir), {
+        onPortChange: (id, open) => {
+          const mux = id === MUX_PORT_DEVICE_IDS["rf.ctl"] ? boot.ctl : id === MUX_PORT_DEVICE_IDS["rf.net"] ? boot.net : undefined;
+          if (mux === undefined || boot.tearingDown) return;
+          o.log(`proxy VM serial port ${id} ${open ? "opened" : "closed"} by the guest: re-sync`);
+          mux.resync(`guest ${open ? "opened" : "closed"} ${id}`);
+        },
+        log: o.log,
+      });
+      boot.qmp = qmp;
+      qmp.start();
+    }
 
     // 4. Control: who is there.
     const ctl = boot.ctl;
@@ -565,11 +594,25 @@ export function prepareProxyFolder(dir: string, owner?: FolderOwner): void {
  * manifest before each boot, VM-AST-3) read-only, the OAuth disk read-write
  * with serial `rf-oauth`, `rf.role=proxy`, 1 GiB and 2 vCPUs, QEMU spawned by
  * projectd under `rfconfine run <projectd pid>` with an empty env.
- * Linux only: on macOS `startQemu`'s host check refuses before any console
- * file or process (M1 owes the dialer and a VM-MX-10 stand-in there; launcher.ts).
+ * macOS: the same disks, sizes and role through rf-vz (`vzProxyLaunch`).
  */
-export function defaultProxyLaunch(o: Readonly<{ paths: ProjectdPaths; proxyDir: string; parts: () => VmParts; accel: () => VmAccelerator; children: ProjectdChildren; log(line: string): void }>): ProxyVmDeps["launch"] {
+export type ProxyLaunchOptions = Readonly<{
+  paths: ProjectdPaths;
+  proxyDir: string;
+  parts: () => VmParts;
+  accel: () => VmAccelerator;
+  children: ProjectdChildren;
+  log(line: string): void;
+  /** Defaults to this host; darwin takes rf-vz. */
+  host?: VmHost;
+  /** macOS: rf-vz's launcher deps; `spawn` is projectd's tracked child spawn. Default `DEFAULT_VZ_LAUNCHER_DEPS`. */
+  vz?: Omit<VzLauncherDeps, "spawn" | "host">;
+}>;
+
+export function defaultProxyLaunch(o: ProxyLaunchOptions): ProxyVmDeps["launch"] {
   return ({ consolePath, oauthDisk }) => {
+    const host = o.host ?? CURRENT_VM_HOST;
+    if (host.platform === "darwin") return vzProxyLaunch(o, host, { consolePath, oauthDisk });
     const parts = o.parts();
     const [image] = verifyVmParts(parts, [VM_PART_PROXY_IMAGE]);
     let child: ChildProcess | undefined;
@@ -637,13 +680,80 @@ export function defaultProxyLaunch(o: Readonly<{ paths: ProjectdPaths; proxyDir:
 }
 
 /**
+ * macOS: rf-vz through `VzLauncher` (spike gate, part hashes and the whole
+ * argv, sun_path included, before any console file or process): the arm64
+ * `Image`, the proxy image read-only, the OAuth disk read-write with serial
+ * `rf-oauth`, `rf.role=proxy`, 1 GiB and 2 vCPUs; rf-vz is projectd's own
+ * tracked child with an empty env, and the kill is SIGKILL to it. Intel Macs
+ * are refused (`vmLauncherKind`).
+ */
+function vzProxyLaunch(o: ProxyLaunchOptions, host: VmHost, launch: Readonly<{ consolePath: string; oauthDisk: string }>): LaunchedQemu {
+  vmLauncherKind(host);
+  const parts = o.parts();
+  const [image] = verifyVmParts(parts, [VM_PART_PROXY_IMAGE]);
+  let child: ChildProcess | undefined;
+  let stderr = "";
+  const started = new VzLauncher({
+    ...DEFAULT_VZ_LAUNCHER_DEPS,
+    ...o.vz,
+    host,
+    spawn: (argv) => {
+      child = o.children.spawnArgv(argv, ["ignore", "pipe", "pipe"]);
+      child.stderr?.on("data", (chunk: Buffer) => {
+        if (stderr.length < 16 * 1024) stderr += chunk.toString("utf8");
+      });
+      return child;
+    },
+  }).start({
+    parts,
+    kernel: VM_PART_KERNEL_IMAGE,
+    initrd: VM_PART_AGENT_INITRD,
+    consolePath: launch.consolePath,
+    kernelArgs: [PROXY_VM_KERNEL_ARG],
+    memoryMiB: PROXY_VM_MEMORY_MIB,
+    cpus: PROXY_VM_CPUS,
+    disks: [
+      { path: image, mode: "ro" },
+      { path: launch.oauthDisk, mode: "rw", serial: "rf-oauth" },
+    ],
+    shares: [],
+    transport: { dir: o.proxyDir },
+  });
+  const rfVz = child as ChildProcess;
+  const exited = new Promise<string>((resolve) => {
+    rfVz.once("close", (code, signal) => resolve(`rf-vz exited (${signal ?? `code ${code}`})${stderr.trim() ? `: ${stderr.trim().slice(0, 300)}` : ""}`));
+  });
+  return {
+    launcher: "vz",
+    waiterPid: -1,
+    get proof() {
+      return started.console.proof;
+    },
+    get proofLine() {
+      return started.console.proofLine;
+    },
+    onConsole: (listener) => {
+      rfVz.stdout?.on("data", listener);
+    },
+    exited,
+    kill: () => {
+      try {
+        rfVz.kill("SIGKILL");
+      } catch {
+        // Gone already.
+      }
+    },
+  };
+}
+
+/**
  * Production side effects of the proxy VM lifecycle: parts located next to
  * the installed runfree and hashed before each boot, the project's CA and
  * saved generation, the OAuth disk, rfconfine'd QEMU, the real netns proof,
  * muxes and QMP. The daemon runs with an allowlisted env (review R3), so
  * `RUNFREE_VM_ACCEL` never reaches it: KVM only (D27).
  */
-export function defaultProxyVmDeps(o: Readonly<{ paths: ProjectdPaths; uid: number; children: ProjectdChildren; log(line: string): void; execPath?: string; manifest?: VmPartsManifest | null }>): ProxyVmDeps {
+export function defaultProxyVmDeps(o: Readonly<{ paths: ProjectdPaths; uid: number; children: ProjectdChildren; log(line: string): void; execPath?: string; manifest?: VmPartsManifest | null; host?: VmHost }>): ProxyVmDeps {
   const proxyDir = projectdVmFolders(o.paths).proxyDir;
   const oauth = new OAuthDisk(o.paths.stateDir);
   const execPath = o.execPath ?? process.execPath;
@@ -660,6 +770,7 @@ export function defaultProxyVmDeps(o: Readonly<{ paths: ProjectdPaths; uid: numb
       accel: () => chooseAccelerator({ env: {}, canOpenKvm: () => canOpenKvmDevice() }),
       children: o.children,
       log: o.log,
+      ...(o.host === undefined ? {} : { host: o.host }),
     }),
     helperPid: (waiter) => confinedHelperPid(waiter, QEMU_BINARY),
     proveNetns: (pid) => proveEmptyNetns(pid),

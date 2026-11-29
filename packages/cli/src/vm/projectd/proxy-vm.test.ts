@@ -125,6 +125,17 @@ describe("helper died (spec §15): sessions end with a message, then a fresh boo
     expect(w.died).toHaveLength(1);
   });
 
+  test("macOS (rf-vz): no netns proof and no QMP (no waiter, no QMP on the framework); its exit takes the same path", async () => {
+    const w = world({ launcher: "vz" });
+    await w.proxy.ensureReady();
+    expect(w.events.slice(5, 9)).toEqual(["launch 1", "mux rf.ctl", "mux rf.net", "hello"]);
+    expect(w.events.some((e) => e.startsWith("netns"))).toBe(false);
+    expect(w.qmp()).toBeUndefined();
+    w.vms[0]?.end("rf-vz exited (code 0)");
+    await waitFor(() => w.proxy.status().boots === 2 && w.proxy.status().state === "ready");
+    expect(w.died).toEqual(["the proxy VM stopped: rf-vz exited (code 0)"]);
+  });
+
   test("QMP VSERPORT_CHANGE re-syncs the named port's mux only (VM-MX-10)", async () => {
     const w = world();
     await w.proxy.ensureReady();
