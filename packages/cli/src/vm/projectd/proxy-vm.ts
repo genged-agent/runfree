@@ -26,7 +26,10 @@
 //
 // macOS (plan phase M, M1; spec §18, D39, O9): the same steps through
 // `rf-vz` (`VzLauncher`), behind the developer spike gate, so a release build
-// refuses before any side effect. rf-vz is projectd's own child (no rfconfine
+// refuses before any console file or process; as on Linux, where QEMU's host
+// check runs at the same point, the proxy folder and the OAuth disk are made
+// first (#bootSteps). The backend gate (assertVmHostSupported in vm-backend.ts)
+// refuses macOS before projectd starts. rf-vz is projectd's own child (no rfconfine
 // waiter), the kernel is the arm64 `Image`, and the attach skips two steps:
 //   netns proof  VM-CF-3's fact on macOS is that rf-vz's argv has no network
 //                or vsock device option (vzLauncherArgv; the guest sees only
