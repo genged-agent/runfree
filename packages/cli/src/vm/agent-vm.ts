@@ -39,8 +39,10 @@
 // helpers, and the next daemon sweeps the folder at start (VM-PD-6).
 //
 // macOS (plan phase M, M1; spec §18, D39, O9): one helper, `rf-vz` through
-// `VzLauncher`, behind the developer spike gate (`assertVzSpikeHost`), so a
-// release build refuses before any side effect.
+// `VzLauncher`, behind the developer spike gate (`assertVzSpikeHost`, the
+// launch's first check), so a release build refuses before any folder, clone
+// or process. VM-CF-2 has no helper profile to check here, so the same rule
+// runs over rf-vz's shares and session disk (assertVzPathsOutsideAuthority).
 //   shares     the framework's own virtiofs device, one tag, one folder per
 //              share, ro shares read-only (D31); no virtiofsd
 //   disk       `snapshot` becomes an APFS clone in scratch/ (vz-launcher.ts)
@@ -87,7 +89,7 @@ import {
   VM_PART_VIRTIOFSD,
   VM_PART_VZ_LAUNCHER,
 } from "./assets.ts";
-import { type ConfineShare, type ConfineSide, QEMU_BINARY, qemuProfile, virtiofsdProfile } from "./confine.ts";
+import { assertPathsOutsideAuthority, type ConfineShare, type ConfineSide, QEMU_BINARY, qemuProfile, type VmFolders, virtiofsdProfile } from "./confine.ts";
 import { type BootProof, DEFAULT_CONSOLE_FILE_DEPS } from "./console.ts";
 import { HostMux, type HostMuxOptions } from "./mux.ts";
 import { proveEmptyNetns } from "./netns-proof.ts";
@@ -324,6 +326,8 @@ export type AgentVmDeps = Readonly<{
   deadlines?: Partial<AgentVmDeadlines>;
   /** macOS: rf-vz's launcher deps; `spawn` is projectd's tracked child spawn. Default `DEFAULT_VZ_LAUNCHER_DEPS`. */
   vz?: Omit<VzLauncherDeps, "spawn">;
+  /** macOS: a share source's real path for the authority-socket rule. Default `fs.realpathSync.native` (realpath(3)). */
+  realpath?: (file: string) => string;
 }>;
 
 function refuse(message: string): never {
@@ -398,6 +402,44 @@ function assertRealStateFolder(paths: ProjectdPaths): void {
     }
     if (real !== dir) refuse(`${dir} is reached through a link (its real path is ${real}); set XDG_STATE_HOME to a folder without links`);
   }
+}
+
+/**
+ * The authority-socket rule (S1, VM-CF-2) on macOS. rf-vz has no confinement
+ * profile, so the rule runs over what it serves the guest: every share's host
+ * folder and the session disk's clone. A share whose source the caller names
+ * (a folder, or a read-write file's own folder) is taken at its real path
+ * (realpath(3): a link above it is followed); a volume folder or a read-only
+ * file's copy is built here from the state or session folder, already real.
+ * APFS is case- and normalization-insensitive by default, so both sides are
+ * compared folded (NFD, lower case): on a case-sensitive volume that refuses
+ * more, never less.
+ */
+function assertVzPathsOutsideAuthority(
+  shares: readonly AgentVmShare[],
+  hostPath: (share: AgentVmShare) => string,
+  disk: string,
+  sessionDir: string,
+  folders: VmFolders,
+  realpath: (file: string) => string,
+): void {
+  const fold = (p: string): string => p.normalize("NFD").toLowerCase();
+  const real = (p: string): string => {
+    try {
+      return realpath(p);
+    } catch (error) {
+      return refuse(`cannot resolve the share folder ${p}: ${(error as Error).message}`);
+    }
+  };
+  const paths = shares.map((share): string => {
+    const p = hostPath(share);
+    return share.kind === "volume" || (share.kind === "file" && share.readOnly) ? p : real(p);
+  });
+  assertPathsOutsideAuthority(
+    [...paths, disk].map(fold),
+    { kind: "session", sessionDir: fold(sessionDir) },
+    { stateDir: fold(folders.stateDir), vmDir: fold(folders.vmDir), proxyDir: fold(folders.proxyDir) },
+  );
 }
 
 /** A real folder of this user, made 0700 with one mkdir when absent; never repaired. */
@@ -510,7 +552,10 @@ export class AgentVmLauncher {
       assertRealStateFolder(d.paths);
       // rf-vz's whole argv (socket paths within macOS's sun_path, share names, paths), against the stand-in folder.
       const dirs = shares.map((sh) => ({ name: sh.name, path: shareHostPath(sh, planned, volumes), readOnly: sh.readOnly }));
-      vzLauncherArgv(launcherPath, { kernel, initrd, ...agentVzSpec(vzSessionDiskPath(path.join(planned, SESSION_SCRATCH_FOLDER), 0), "rw", dirs, planned) });
+      const clone = vzSessionDiskPath(path.join(planned, SESSION_SCRATCH_FOLDER), 0);
+      vzLauncherArgv(launcherPath, { kernel, initrd, ...agentVzSpec(clone, "rw", dirs, planned) });
+      // VM-CF-2: what QEMU's and virtiofsd's profiles check on Linux.
+      assertVzPathsOutsideAuthority(shares, (sh) => shareHostPath(sh, planned, volumes), clone, planned, projectdVmFolders(d.paths), d.realpath ?? fs.realpathSync.native);
     }
 
     // Side effects.

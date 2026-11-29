@@ -186,6 +186,24 @@ export function assertProfileShape(profile: ConfineProfile): void {
 
 /** The authority-socket rule (S1, VM-CF-2) for one helper's profile. */
 export function assertAuthoritySocketRule(profile: ConfineProfile, side: ConfineSide, folders: VmFolders): void {
+  const own = authorityRuleOwnFolder(side, folders);
+  if (profile.scratch !== undefined && side.kind !== "session") refuse("only a session's QEMU takes a scratch folder");
+  for (const p of [...listed(profile), ...(profile.scratch === undefined ? [] : [profile.scratch])]) assertPathOutsideAuthority(p, side, own, folders);
+}
+
+/**
+ * The authority-socket rule (S1, VM-CF-2) over a plain path list: what a
+ * helper without a confinement profile serves (macOS: rf-vz's shares and
+ * session disk). The same folder checks and per-path refusals as
+ * `assertAuthoritySocketRule`, which is built from the same two parts.
+ */
+export function assertPathsOutsideAuthority(paths: readonly string[], side: ConfineSide, folders: VmFolders): void {
+  const own = authorityRuleOwnFolder(side, folders);
+  for (const p of paths) assertPathOutsideAuthority(p, side, own, folders);
+}
+
+/** The rule's folder checks; returns the helper's own folder. */
+function authorityRuleOwnFolder(side: ConfineSide, folders: VmFolders): string {
   for (const dir of [folders.stateDir, folders.vmDir, folders.proxyDir]) {
     if (!isNormalizedAbsolute(dir)) refuse(`project folder must be absolute and normalized: ${JSON.stringify(dir)}`);
   }
@@ -200,18 +218,20 @@ export function assertAuthoritySocketRule(profile: ConfineProfile, side: Confine
   if (side.kind !== "proxy" && (isSameOrInside(folders.proxyDir, own) || isSameOrInside(own, folders.proxyDir))) {
     refuse(`a ${side.kind} folder must not be inside or above the proxy folder: ${own}`);
   }
-  if (profile.scratch !== undefined && side.kind !== "session") refuse("only a session's QEMU takes a scratch folder");
-  for (const p of [...listed(profile), ...(profile.scratch === undefined ? [] : [profile.scratch])]) {
-    if (!isNormalizedAbsolute(p)) refuse(`listed path must be absolute and normalized: ${JSON.stringify(p)}`);
-    for (const authority of [folders.stateDir, folders.vmDir, folders.proxyDir]) {
-      if (!isSameOrInside(p, authority)) continue;
-      // The proxy's own helpers may list the proxy folder itself, never a parent.
-      if (side.kind === "proxy" && authority === folders.proxyDir && p === folders.proxyDir) continue;
-      refuse(`${p} would expose ${authority} and its authority sockets to a helper`);
-    }
-    if (isSameOrInside(folders.vmDir, p) && !isSameOrInside(own, p)) {
-      refuse(`${p} is inside ${folders.vmDir} but outside the helper's own folder ${own}`);
-    }
+  return own;
+}
+
+/** The rule for one path the helper sees. */
+function assertPathOutsideAuthority(p: string, side: ConfineSide, own: string, folders: VmFolders): void {
+  if (!isNormalizedAbsolute(p)) refuse(`listed path must be absolute and normalized: ${JSON.stringify(p)}`);
+  for (const authority of [folders.stateDir, folders.vmDir, folders.proxyDir]) {
+    if (!isSameOrInside(p, authority)) continue;
+    // The proxy's own helpers may list the proxy folder itself, never a parent.
+    if (side.kind === "proxy" && authority === folders.proxyDir && p === folders.proxyDir) continue;
+    refuse(`${p} would expose ${authority} and its authority sockets to a helper`);
+  }
+  if (isSameOrInside(folders.vmDir, p) && !isSameOrInside(own, p)) {
+    refuse(`${p} is inside ${folders.vmDir} but outside the helper's own folder ${own}`);
   }
 }
 

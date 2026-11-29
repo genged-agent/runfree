@@ -556,6 +556,71 @@ describe("macOS: rf-vz through VzLauncher (plan phase M, M1; D39, O9)", () => {
     expect(s.sessionEntries()).toEqual([]);
   });
 
+  // VM-CF-2 (S1): rf-vz has no confinement profile, so the rule runs over its shares and disk.
+  describe("the authority-socket rule over rf-vz's shares (VM-CF-2)", () => {
+    const refusedBeforeAnySideEffect = async (s: ReturnType<typeof setup>, launcher: AgentVmLauncher, launch: AgentVmLaunch, message: RegExp) => {
+      await expect(launcher.launch(launch)).rejects.toThrow(message);
+      expect(s.spawned).toEqual([]);
+      expect(s.clones).toEqual([]);
+      expect(s.sessionEntries()).toEqual([]);
+      // No volume folder made either.
+      expect(fs.existsSync(path.join(s.stateDir, "vm-volumes"))).toBe(false);
+    };
+    const withWorkAt = (s: ReturnType<typeof setup>, source: string): AgentVmLaunch =>
+      s.launch({ shares: s.shares.map((sh) => (sh.name === "m0" ? { ...sh, source } : sh)) });
+
+    test("a share that is the state folder", async () => {
+      const s = setup({ darwin: {} });
+      await refusedBeforeAnySideEffect(s, s.launcher, withWorkAt(s, s.stateDir), /would expose .*state and its authority sockets/);
+    });
+
+    test("a share above the state folder", async () => {
+      const s = setup({ darwin: {} });
+      await refusedBeforeAnySideEffect(s, s.launcher, withWorkAt(s, s.base), /would expose .* and its authority sockets/);
+    });
+
+    test("a share inside the VM folder but outside the session's own folder", async () => {
+      const s = setup({ darwin: {} });
+      const other = path.join(s.vmDir, "s-9-cdcdcd");
+      fs.mkdirSync(other, { mode: 0o700 });
+      await expect(s.launcher.launch(withWorkAt(s, other))).rejects.toThrow(/is inside .* but outside the helper's own folder/);
+      expect(s.spawned).toEqual([]);
+      expect(s.clones).toEqual([]);
+      expect(fs.readdirSync(s.vmDir).filter((n) => n.startsWith("s-") && n !== "s-9-cdcdcd")).toEqual([]);
+    });
+
+    test("a share whose real path is the state folder's parent (a link above it): realpath(3), not the text", async () => {
+      const s = setup({ darwin: {} });
+      const launcher = new AgentVmLauncher({ ...s.deps, realpath: (p) => (p === s.work ? s.base : p) });
+      await refusedBeforeAnySideEffect(s, launcher, s.launch(), /would expose .* and its authority sockets/);
+    });
+
+    test("APFS ignores case: a share that names the state folder in other letters", async () => {
+      const s = setup({ darwin: {} });
+      const launcher = new AgentVmLauncher({ ...s.deps, realpath: (p) => (p === s.work ? s.stateDir.toUpperCase() : p) });
+      await refusedBeforeAnySideEffect(s, launcher, s.launch(), /would expose .* and its authority sockets/);
+    });
+
+    test("a share folder that cannot be resolved", async () => {
+      const s = setup({ darwin: {} });
+      const launcher = new AgentVmLauncher({
+        ...s.deps,
+        realpath: (p) => {
+          if (p === s.work) throw new Error("ENOENT: gone");
+          return p;
+        },
+      });
+      await refusedBeforeAnySideEffect(s, launcher, s.launch(), /cannot resolve the share folder .*ENOENT: gone/);
+    });
+
+    test("the default shares pass: the work folder, a volume, a read-only copy and a read-write file's own folder below the state folder", async () => {
+      const s = setup({ darwin: {} });
+      const vm = await s.launcher.launch(s.launch());
+      expect(s.spawned).toHaveLength(1);
+      await vm.kill();
+    });
+  });
+
   test("a failed attach: rf-vz is killed, its clone and the folder removed", async () => {
     const s = setup({
       darwin: {},

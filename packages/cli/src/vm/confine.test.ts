@@ -5,6 +5,7 @@ import { describe, expect, test } from "vitest";
 
 import {
   assertAuthoritySocketRule,
+  assertPathsOutsideAuthority,
   assertProfileShape,
   type ConfineProfile,
   type ConfineShare,
@@ -151,6 +152,35 @@ describe("authority-socket rule (S1, VM-CF-2)", () => {
       expect(() => assertAuthoritySocketRule({ ro: [p], rw: [], dev: [], shares: [] }, PROXY_SIDE, FOLDERS), p).toThrow();
     }
     expect(() => assertAuthoritySocketRule({ ro: [], rw: [`${FOLDERS.proxyDir}/vsock`], dev: [], shares: [] }, PROXY_SIDE, FOLDERS)).not.toThrow();
+  });
+
+  test("the path-list form (macOS rf-vz, no profile) refuses exactly what a profile listing the same paths refuses", () => {
+    const candidates = [...authorityAndParents(), `${OTHER_SESSION}/x`, `${FOLDERS.vmDir}/projectd.sock`, `${FOLDERS.proxyDir}/p`, `${SESSION}/scratch/disk-0.img`, `${SESSION}/file-shares/m1`, `${STATE}/vm-volumes/v`, "/home/u/work", "rel/path", "/a/../b"];
+    for (const side of [SESSION_SIDE, PROXY_SIDE]) {
+      for (const p of candidates) {
+        const viaProfile = (() => {
+          try {
+            assertAuthoritySocketRule({ ro: [p], rw: [], dev: [], shares: [] }, side, FOLDERS);
+            return "ok";
+          } catch (error) {
+            return (error as Error).message;
+          }
+        })();
+        const viaPaths = (() => {
+          try {
+            assertPathsOutsideAuthority([p], side, FOLDERS);
+            return "ok";
+          } catch (error) {
+            return (error as Error).message;
+          }
+        })();
+        expect(viaPaths, `${side.kind} ${p}`).toBe(viaProfile);
+      }
+    }
+    // The session's own folder and paths outside every authority folder pass.
+    expect(() => assertPathsOutsideAuthority([`${SESSION}/scratch/disk-0.img`, "/home/u/work", `${STATE}/vm-volumes/v`], SESSION_SIDE, FOLDERS)).not.toThrow();
+    // The folder checks run even with no path.
+    expect(() => assertPathsOutsideAuthority([], { kind: "session", sessionDir: OTHER_SESSION.replace("/vm/", "/") }, FOLDERS)).toThrow(/must be inside/);
   });
 });
 
