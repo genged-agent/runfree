@@ -25,17 +25,29 @@
 // macOS (plan phase M seam: "lock.ts hides flock"): `rfconfine` is Linux
 // only, so the darwin lock helper is the `rflock` part (crates/rflock), with
 // the same argv and the same contract (exit 75 when busy, a holder that dies
-// with the daemon, a close-on-exec lock fd). macOS has no `/proc/locks`, so
-// `holdsProjectdLock` answers false there: the daemon refuses to start and
-// `stop --force` never signals anything until phase M, M1 adds a macOS
-// holder check. The darwin VM backend is not reachable before then anyway
+// with the daemon, a close-on-exec lock fd). macOS has no `/proc/locks`, and
+// flock(2) records no owner pid, so the check there (M1) is who has the lock
+// file open, from `lsof`:
+//
+//   daemon pid D (rflock exec'd it)      no fd on the lock (close-on-exec)
+//     └─ holder H, command rflock        the fd that holds the flock
+//
+//   D holds the lock  <=>  lsof lists H with the lock file open, parent D,
+//                          command rflock
+//
+// The daemon's helpers have no fd on the lock (close-on-exec), so no other
+// child of D is listed. Anything `lsof` does not answer cleanly is "unknown":
+// not a holder for the check, and not "released" while `stop --force` waits.
+// When D dies, H is reparented before it exits, so the wait watches H's pid,
+// not H's parent. The darwin VM backend is not reachable yet anyway
 // (host-support.ts refuses darwin).
 
+import childProcess from "node:child_process";
 import fs from "node:fs";
 
 import { CliError } from "../../errors.ts";
 import { isNormalizedAbsolute } from "../confine.ts";
-import { DEFAULT_PROC_READER, type PidRecord, type ProcReader, procStartTime, readPidFile } from "./state.ts";
+import { DEFAULT_PROC_READER, type KillProbe, type PidRecord, type ProcReader, procStartTime, readPidFile } from "./state.ts";
 
 /** rfconfine lock mode: the lock is held by another instance. */
 export const PROJECTD_LOCK_BUSY_EXIT = 75;
@@ -81,11 +93,77 @@ export function parseProcLocks(text: string): ProcLock[] {
   return locks;
 }
 
-export type LockDeps = ProcReader & Readonly<{ lockInode(lockFile: string): string | undefined; platform?: NodeJS.Platform }>;
+/** `lsof` on one file: `/usr/sbin/lsof -n -P -w -F pcR -- FILE` (injectable for tests). */
+export type LsofRunner = (file: string) => Readonly<{ status: number | null; stdout: string; stderr?: string }>;
+
+export const DEFAULT_LSOF_RUNNER: LsofRunner = (file) => {
+  // Absolute path, fixed argv, C locale. `-w` drops warnings about other
+  // file systems, so stderr carries only real errors; `--` ends the options.
+  const r = childProcess.spawnSync("/usr/sbin/lsof", ["-n", "-P", "-w", "-F", "pcR", "--", file], {
+    encoding: "utf8",
+    env: { LC_ALL: "C" },
+    stdio: ["ignore", "pipe", "pipe"],
+    timeout: 10_000,
+  });
+  return {
+    status: r.error || r.signal ? null : r.status,
+    stdout: typeof r.stdout === "string" ? r.stdout : "",
+    stderr: typeof r.stderr === "string" ? r.stderr : "",
+  };
+};
+
+export type LsofHolder = Readonly<{ pid: number; ppid: number; command: string }>;
+
+/**
+ * The processes `lsof -F pcR` lists with the file open, or undefined when the
+ * answer is not clean: a failed or killed run, any stderr, a process block
+ * without a numeric pid, parent and command. Exit 1 with no output at all is
+ * "nobody has it open" (lsof's answer for a file no process has open).
+ */
+export function parseLsofHolders(r: ReturnType<LsofRunner>): LsofHolder[] | undefined {
+  const stderr = (r.stderr ?? "").trim();
+  if (r.status === 1 && r.stdout.trim() === "" && stderr === "") return [];
+  if (r.status !== 0 || stderr !== "") return undefined;
+  const blocks: { pid: number; ppid?: number; command?: string }[] = [];
+  const num = (v: string): number | undefined => (/^[1-9]\d{0,9}$/.test(v) ? Number(v) : undefined);
+  for (const line of r.stdout.split("\n")) {
+    if (line === "") continue;
+    const field = line[0];
+    const value = line.slice(1);
+    if (field === "p") {
+      const pid = num(value);
+      if (pid === undefined) return undefined;
+      blocks.push({ pid });
+      continue;
+    }
+    const current = blocks.at(-1);
+    if (current === undefined) return undefined;
+    if (field === "R") {
+      const ppid = num(value);
+      if (ppid === undefined) return undefined;
+      current.ppid = ppid;
+    } else if (field === "c") {
+      current.command = value;
+    }
+    // Other fields (the `f` fd lines lsof always adds) say nothing more here.
+  }
+  if (blocks.length === 0) return undefined;
+  const holders: LsofHolder[] = [];
+  for (const b of blocks) {
+    if (b.ppid === undefined || b.command === undefined) return undefined;
+    holders.push({ pid: b.pid, ppid: b.ppid, command: b.command });
+  }
+  return holders;
+}
+
+export type LockDeps = ProcReader &
+  KillProbe &
+  Readonly<{ lockInode(lockFile: string): string | undefined; platform?: NodeJS.Platform; lsof?: LsofRunner }>;
 
 export const DEFAULT_LOCK_DEPS: LockDeps = Object.freeze({
   ...DEFAULT_PROC_READER,
   platform: process.platform,
+  lsof: DEFAULT_LSOF_RUNNER,
   lockInode: (lockFile: string) => {
     try {
       const stat = fs.lstatSync(lockFile, { bigint: true });
@@ -96,25 +174,63 @@ export const DEFAULT_LOCK_DEPS: LockDeps = Object.freeze({
   },
 });
 
+/** The lock helper's command name on macOS (the `rflock` part, crates/rflock). */
+const DARWIN_LOCK_HOLDER_COMMAND = "rflock";
+
 /**
- * True when `/proc/locks` shows `pid` holding a FLOCK on `lockFile`'s inode.
- * Linux only: false on any other host, so nothing is ever treated as the
- * verified holder there (fail closed; see the header for macOS).
+ * The pids that hold `lockFile` for `daemon`. Linux: `daemon` itself, when
+ * `/proc/locks` lists its FLOCK on the file's inode. macOS: the `rflock`
+ * children of `daemon` that lsof lists with the file open. [] when none do
+ * or the lock file is gone (not a regular file); undefined when the host
+ * cannot tell (an unreadable `/proc/locks`, an unclean lsof answer, another
+ * platform).
  */
-export function holdsProjectdLock(lockFile: string, pid: number, deps: LockDeps = DEFAULT_LOCK_DEPS): boolean {
-  if ((deps.platform ?? "linux") !== "linux") return false;
+function lockHolderPids(lockFile: string, daemon: number, deps: LockDeps): number[] | undefined {
+  const platform = deps.platform ?? "linux";
+  if (platform !== "linux" && platform !== "darwin") return undefined;
   const inode = deps.lockInode(lockFile);
-  if (inode === undefined) return false;
+  if (inode === undefined) return [];
+  if (platform === "darwin") {
+    const holders = parseLsofHolders((deps.lsof ?? DEFAULT_LSOF_RUNNER)(lockFile));
+    return holders?.filter((h) => h.ppid === daemon && h.command === DARWIN_LOCK_HOLDER_COMMAND).map((h) => h.pid);
+  }
   let text: string;
   try {
     text = deps.readFile("/proc/locks");
   } catch {
-    return false;
+    return undefined;
   }
-  return parseProcLocks(text).some((l) => l.kind === "FLOCK" && l.pid === pid && l.inode === inode);
+  return parseProcLocks(text).some((l) => l.kind === "FLOCK" && l.pid === daemon && l.inode === inode) ? [daemon] : [];
 }
 
-export type HolderCheck = Readonly<{ ok: true; record: PidRecord }> | Readonly<{ ok: false; reason: string }>;
+/**
+ * After the kill: none of `holders` holds `lockFile` any more, from a clean
+ * answer only. macOS looks for the holder's pid whatever its parent: once the
+ * daemon dies the holder is reparented before it exits.
+ */
+function lockReleased(lockFile: string, daemon: number, holders: readonly number[], deps: LockDeps): boolean {
+  if ((deps.platform ?? "linux") === "darwin") {
+    if (deps.lockInode(lockFile) === undefined) return true;
+    const open = parseLsofHolders((deps.lsof ?? DEFAULT_LSOF_RUNNER)(lockFile));
+    return open !== undefined && !open.some((h) => holders.includes(h.pid));
+  }
+  return lockHolderPids(lockFile, daemon, deps)?.length === 0;
+}
+
+/**
+ * True when `pid` holds the projectd lock on `lockFile`: on Linux a FLOCK by
+ * `pid` in `/proc/locks` on the file's inode; on macOS an `rflock` child of
+ * `pid` that lsof lists with the file open (see the header). False on any
+ * other host and whenever the host cannot tell (fail closed).
+ */
+export function holdsProjectdLock(lockFile: string, pid: number, deps: LockDeps = DEFAULT_LOCK_DEPS): boolean {
+  return (lockHolderPids(lockFile, pid, deps)?.length ?? 0) > 0;
+}
+
+export type HolderCheck =
+  /** `holders`: the pids that hold the lock for it (Linux: the daemon; macOS: its rflock holder). */
+  | Readonly<{ ok: true; record: PidRecord; holders: readonly number[] }>
+  | Readonly<{ ok: false; reason: string }>;
 
 /** The S9 check: the recorded pid, its start time, and its hold on the lock. */
 export function verifyProjectdHolder(
@@ -128,10 +244,14 @@ export function verifyProjectdHolder(
   if (start !== record.startTime) {
     return { ok: false, reason: `process ${record.pid} started at a different time than the recorded daemon, so it is another process` };
   }
-  if (!holdsProjectdLock(files.lock, record.pid, deps)) {
+  const holders = lockHolderPids(files.lock, record.pid, deps);
+  if (holders === undefined) {
+    return { ok: false, reason: `cannot tell on this host whether process ${record.pid} holds ${files.lock}, so nothing is signalled` };
+  }
+  if (holders.length === 0) {
     return { ok: false, reason: `process ${record.pid} does not hold ${files.lock}, so it is not the project daemon` };
   }
-  return { ok: true, record };
+  return { ok: true, record, holders };
 }
 
 export type ForceStopDeps = Parameters<typeof verifyProjectdHolder>[1] & Readonly<{
@@ -165,7 +285,7 @@ export async function forceStopProjectd(
   const until = Date.now() + deadlineMs;
   for (;;) {
     const gone = procStartTime(pid, deps) !== startTime;
-    if (gone && !holdsProjectdLock(files.lock, pid, deps)) return { killed: true, pid };
+    if (gone && lockReleased(files.lock, pid, check.holders, deps)) return { killed: true, pid };
     if (Date.now() >= until) throw new CliError(`the project daemon (pid ${pid}) was sent SIGKILL but did not exit within ${deadlineMs / 1000} s`);
     await deps.sleep(20);
   }
