@@ -19,8 +19,13 @@ export const MAC_CONVERT_FILE = "tests/runtime/vm/mac/convert.vm-mac.test.ts";
 
 /** Linux VM live file → the Mac file that runs its assertions through rf-vz (MacVmFixture). */
 export const PORTED_ON_MAC: Readonly<Record<string, string>> = Object.freeze({
+  "tests/runtime/vm/agent-egress.vm.test.ts": "tests/runtime/vm/mac/agent-egress.vm-mac.test.ts",
   "tests/runtime/vm/claude-json.vm.test.ts": "tests/runtime/vm/mac/claude-json.vm-mac.test.ts",
+  "tests/runtime/vm/daemon.vm.test.ts": "tests/runtime/vm/mac/daemon.vm-mac.test.ts",
+  "tests/runtime/vm/egress.vm.test.ts": "tests/runtime/vm/mac/egress.vm-mac.test.ts",
   "tests/runtime/vm/exec.vm.test.ts": "tests/runtime/vm/mac/exec.vm-mac.test.ts",
+  "tests/runtime/vm/host-services.vm.test.ts": "tests/runtime/vm/mac/host-services.vm-mac.test.ts",
+  "tests/runtime/vm/ingress.vm.test.ts": "tests/runtime/vm/mac/ingress.vm-mac.test.ts",
   "tests/runtime/vm/initrd.vm.test.ts": "tests/runtime/vm/mac/initrd.vm-mac.test.ts",
   "tests/runtime/vm/proxy-image.vm.test.ts": "tests/runtime/vm/mac/proxy-image.vm-mac.test.ts",
   "tests/runtime/vm/proxy-vm.vm.test.ts": "tests/runtime/vm/mac/proxy-vm.vm-mac.test.ts",
@@ -28,15 +33,14 @@ export const PORTED_ON_MAC: Readonly<Record<string, string>> = Object.freeze({
   "tests/runtime/vm/sessions.vm.test.ts": "tests/runtime/vm/mac/sessions.vm-mac.test.ts",
 });
 
-const LIVE_PROJECT =
-  "runs through LiveProject (projectd-live.ts), which installs linux-x64 parts and runs its test dialer (dialer-upstream.harness.ts: a fixed DNS table and a route to a local TLS upstream) under rfconfine run --net host; a macOS LiveProject (the darwin-arm64 parts, the harness under the dialer's Seatbelt profile, D41) is owed (M1)";
+const LIVE_PROJECT_MAC = "through MacLiveProject (mac-live-project.ts: the darwin-arm64 parts, the proxy VM through rf-vz, the dialer harness under its Seatbelt profile, D41)";
 const CLI_LIVE =
   "runs the compiled CLI (dist/runfree with its compiled-in parts manifest, cli-live.ts) with RUNFREE_BACKEND=vm; on macOS that needs a darwin-arm64 runfree built on the Mac against the darwin parts manifest (vm-parts-manifest.ts module ... darwin-arm64, then pnpm run build:bin), and it reaches the internet through the dialer; owed (M1)";
 const X86_TOOLS = "the darwin test image (make vm-test-image-darwin-arm64) carries none of the x86-64 cargo test tools (guest_mux_open, guest_bridge_kill, probe); an aarch64 build of them is owed (M1)";
 
 /** Linux VM live file → why it does not run on a Mac (or which Mac file covers it). */
 export const LINUX_VM_FILES_ON_MAC: Readonly<Record<string, string>> = Object.freeze({
-  "tests/runtime/vm/agent-egress.vm.test.ts": LIVE_PROJECT,
+  "tests/runtime/vm/agent-egress.vm.test.ts": `ported: ${PORTED_ON_MAC["tests/runtime/vm/agent-egress.vm.test.ts"]} (the real-image and D37 describes ${LIVE_PROJECT_MAC}, with the converter and agent VMs through rf-vz; they reach the internet and Docker, so they run only with RUNFREE_VM_MAC_REAL=1; SEC-1 needs the guest_mux_open tool: ${X86_TOOLS})`,
   "tests/runtime/vm/agent-vm.vm.test.ts": `its checks are QEMU's (argv, netns proof of QEMU and virtiofsd under rfconfine); the macOS launch, attach, exec and teardown run in ${MAC_AGENT_VM_FILE}`,
   "tests/runtime/vm/bridge-crash.vm.test.ts": `kills the guest bridge with the guest_bridge_kill tool and checks the QMP port events (VM-MX-10); macOS has no QMP, and ${X86_TOOLS}`,
   "tests/runtime/vm/claude-json.vm.test.ts": `ported: ${PORTED_ON_MAC["tests/runtime/vm/claude-json.vm.test.ts"]}`,
@@ -46,14 +50,15 @@ export const LINUX_VM_FILES_ON_MAC: Readonly<Record<string, string>> = Object.fr
   "tests/runtime/vm/cli-upgrade.vm.test.ts": CLI_LIVE,
   "tests/runtime/vm/confine.vm.test.ts": "Linux-only proofs: rfconfine (Landlock, seccomp, empty network namespace) around QEMU and virtiofsd; on macOS rf-vz runs unsandboxed (O9) and has no network or vsock option",
   "tests/runtime/vm/convert.vm.test.ts": `its conversions run through Docker and QEMU under rfconfine with the host's mkfs.ext4; on macOS the converter VM boots through rf-vz and formats its own disk (rf.format=1), checked in ${MAC_CONVERT_FILE}; the Docker-export half comes with the cli-* port`,
-  "tests/runtime/vm/daemon.vm.test.ts": LIVE_PROJECT,
+  "tests/runtime/vm/daemon.vm.test.ts": `ported: ${PORTED_ON_MAC["tests/runtime/vm/daemon.vm.test.ts"]} (VM-PD-7 under rf-vz lock with the lsof holder check; VM-PD-8 and VM-PX-8 ${LIVE_PROJECT_MAC})`,
   "tests/runtime/vm/dialer.vm.test.ts": `its checks are rfconfine's (--net host, namespaces, Landlock); the dialer under sandbox-exec and its Seatbelt profile's refusals run in ${MAC_DIALER_FILE}`,
-  "tests/runtime/vm/egress.vm.test.ts": LIVE_PROJECT,
+  "tests/runtime/vm/egress.vm.test.ts": `ported: ${PORTED_ON_MAC["tests/runtime/vm/egress.vm.test.ts"]} (${LIVE_PROJECT_MAC}; the test upstream on 127.0.0.1:443)`,
   "tests/runtime/vm/exec.vm.test.ts": `ported: ${PORTED_ON_MAC["tests/runtime/vm/exec.vm.test.ts"]}`,
-  "tests/runtime/vm/host-services.vm.test.ts": LIVE_PROJECT,
-  "tests/runtime/vm/ingress.vm.test.ts": LIVE_PROJECT,
+  "tests/runtime/vm/host-services.vm.test.ts": `ported: ${PORTED_ON_MAC["tests/runtime/vm/host-services.vm.test.ts"]} (${LIVE_PROJECT_MAC})`,
+  "tests/runtime/vm/ingress.vm.test.ts": `ported: ${PORTED_ON_MAC["tests/runtime/vm/ingress.vm.test.ts"]} (${LIVE_PROJECT_MAC}, real agent VMs through rf-vz on the darwin test image)`,
   "tests/runtime/vm/initrd.vm.test.ts": `ported: ${PORTED_ON_MAC["tests/runtime/vm/initrd.vm.test.ts"]} (the darwin-arm64 parts: Image, agent initramfs, rf-vz)`,
-  "tests/runtime/vm/lifecycle.vm.test.ts": LIVE_PROJECT,
+  "tests/runtime/vm/lifecycle.vm.test.ts":
+    "the lifecycle operations it drives find the project's VM helpers by reading /proc (vm-lifecycle.ts projectVmHelperPids, residentBytes, agentRootDiskWrites), which macOS has not; their macOS form (ps and lsof) is product work owed in M1, so status, resources and destroy --force cannot pass on a Mac yet",
   "tests/runtime/vm/mux.vm.test.ts": `opens guest mux streams with the guest_mux_open tool; ${X86_TOOLS}`,
   "tests/runtime/vm/projectd.vm.test.ts":
     "starts projectd as its own process under rfconfine lock (Linux) and proves the /proc/locks holder; on macOS the lock helper is rf-vz lock, proved by the real-rf-vz tests in lock.test.ts and scripts/mac-spike.sh (M1-lock); a separate projectd process on the Mac needs the darwin runfree binary of the cli-* port",
