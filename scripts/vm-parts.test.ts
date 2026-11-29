@@ -38,7 +38,9 @@ import {
   readDebDataMember,
   readZipMember,
   VM_SHIPPED_PACKAGE_ROLES,
+  parseProxyBuildLabel,
   parseSha256Sums,
+  PROXY_BUILD_FILE,
   parseVmPartInputs,
   recordVmPartsFolder,
   renderManifestModule,
@@ -664,18 +666,34 @@ describe("darwin-arm64 guest parts (plan phase M, M0; spec §18, D22)", () => {
     }
   });
 
-  test("a darwin-arm64 parts folder records under its own target", () => {
+  test("a darwin-arm64 parts folder records under its own target; the Linux build's folder lacks only the Mac helpers", () => {
     const dir = tmp();
     for (const [n, c] of Object.entries({ Image: "k", "agent-initrd.cpio.gz": "a", "converter-initrd.cpio.gz": "c", "proxy.squashfs": "p" })) fs.writeFileSync(path.join(dir, n), c);
-    const m = recordVmPartsFolder(dir, "0.7.0", "darwin-arm64");
+    const guest = { withoutHostBuilt: true } as const;
+    const m = recordVmPartsFolder(dir, "0.7.0", "darwin-arm64", guest);
     expect(m.target).toBe("darwin-arm64");
     fs.writeFileSync(path.join(dir, "SHA256SUMS"), renderSha256Sums(m));
-    expect(checkVmPartsFolder(dir, "0.7.0", "darwin-arm64").parts).toEqual(m.parts);
-    // The same folder is not a linux-x64 parts folder.
+    expect(checkVmPartsFolder(dir, "0.7.0", "darwin-arm64", guest).parts).toEqual(m.parts);
+    // Not yet a complete darwin-arm64 folder, and not a linux-x64 one.
+    expect(() => checkVmPartsFolder(dir, "0.7.0", "darwin-arm64")).toThrow(/missing required part rf-vz/);
     expect(() => checkVmPartsFolder(dir, "0.7.0")).toThrow(/missing required part rfconfine/);
+    // With the helpers it is complete.
+    fs.writeFileSync(path.join(dir, "rf-vz"), "vz");
+    fs.writeFileSync(path.join(dir, "rflock"), "lock");
+    fs.writeFileSync(path.join(dir, "SHA256SUMS"), renderSha256Sums(recordVmPartsFolder(dir, "0.7.0", "darwin-arm64")));
+    expect(Object.keys(checkVmPartsFolder(dir, "0.7.0", "darwin-arm64").parts)).toEqual(expect.arrayContaining(["rf-vz", "rflock"]));
     fs.rmSync(path.join(dir, "proxy.squashfs"));
     fs.rmSync(path.join(dir, "SHA256SUMS"));
-    expect(() => recordVmPartsFolder(dir, "0.7.0", "darwin-arm64")).toThrow(/missing required part proxy.squashfs/);
+    expect(() => recordVmPartsFolder(dir, "0.7.0", "darwin-arm64", guest)).toThrow(/missing required part proxy.squashfs/);
+  });
+
+  test("a proxy build label file is exactly sha256:<64 hex> and a newline", () => {
+    const label = `sha256:${"a".repeat(64)}`;
+    expect(PROXY_BUILD_FILE).toBe("proxy-build");
+    expect(parseProxyBuildLabel(`${label}\n`, "proxy-build")).toBe(label);
+    for (const bad of [label, `${label}\n\n`, `sha256:${"A".repeat(64)}\n`, `sha256:${"a".repeat(63)}\n`, `sha512:${"a".repeat(64)}\n`, ` ${label}\n`]) {
+      expect(() => parseProxyBuildLabel(bad, "proxy-build")).toThrow(/not a proxy build label/);
+    }
   });
 });
 

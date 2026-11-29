@@ -30,9 +30,11 @@
 // --target darwin-arm64 (plan phase M, M0; spec §18, D22) builds the arm64 guest
 // parts instead, from `vm.darwinArm64` in the lock: the
 // `parts-darwin-arm64` stage, into dist/vm-parts-darwin-arm64/ by default.
-// It never writes the compiled-in manifest module (that module belongs to
-// the binary of the running target; `vm-parts-manifest.ts module --target
-// darwin-arm64` writes it for a darwin build). Its proxy binary is the same
+// It never writes the compiled-in manifest module: its folder still lacks
+// the Mac-built rf-vz and rflock, which scripts/vm-parts-darwin-host.ts adds
+// on a Mac before `vm-parts-manifest.ts module <folder> <version>
+// darwin-arm64 --proxy-build <label>` writes it. Both builds write the proxy
+// binary's label to `proxy-build` beside `libexec/`. Its proxy binary is the same
 // proxy-build stage compiled for linux-arm64 (`proxyBinaryDockerfileLinuxArm64`)
 // against the Bun linux-aarch64 runtime pinned in `vm.darwinArm64.bun`,
 // checked by SHA-256 before its zip is written anywhere.
@@ -48,6 +50,7 @@ import {
   assertOfflineDockerfile,
   type BunRuntime,
   DARWIN_ARM64_BUN_ZIP_MEMBER,
+  PROXY_BUILD_FILE,
   checkDarwinArm64KernelConfig,
   checkKernelConfig,
   DARWIN_ARM64_DEB_ROLES,
@@ -428,6 +431,8 @@ async function main(argv: readonly string[]): Promise<number> {
     // OLD-2 (plan S4): the proxy this CLI contains, compared with the proxy
     // VM's `hello` build label before a policy change applies.
     if (writeModule) fs.writeFileSync(MANIFEST_MODULE_PATH, renderManifestModule({ ...first.manifest, proxyBuild: `sha256:${first.proxyBinarySha256}` }));
+    // The same label for release packaging (RUNFREE_VM_PROXY_BUILD), beside libexec/.
+    fs.writeFileSync(path.join(out, PROXY_BUILD_FILE), `sha256:${first.proxyBinarySha256}\n`, { mode: 0o644 });
     console.log(`VM parts for ${version} in ${dest}:\n${sizeReport(dest, first.manifest)}`);
     console.log(`proxy binary in ${VM_PART_PROXY_IMAGE}: sha256:${first.proxyBinarySha256} (the Docker proxy image carries the same, D2)`);
     if (writeModule) console.log(`compiled-in manifest written: ${path.relative(repoRoot, MANIFEST_MODULE_PATH)} (do not commit; \`make vm-parts-clean\` restores it)`);
@@ -468,7 +473,8 @@ async function buildDarwinArm64(out: string, reproducible: boolean, version: str
     if (result.error) throw result.error;
     if (result.status !== 0) throw new Error(`docker build of the darwin-arm64 VM parts failed (exit ${result.status})`);
     childProcess.execFileSync("chmod", ["-R", "go-w", dir]);
-    const manifest = recordVmPartsFolder(dir, version, "darwin-arm64");
+    // rf-vz and rflock are added on a Mac (scripts/vm-parts-darwin-host.ts).
+    const manifest = recordVmPartsFolder(dir, version, "darwin-arm64", { withoutHostBuilt: true });
     fs.writeFileSync(path.join(dir, "SHA256SUMS"), renderSha256Sums(manifest), { mode: 0o644 });
     return { dir, manifest, proxyBinarySha256 };
   };
@@ -491,9 +497,11 @@ async function buildDarwinArm64(out: string, reproducible: boolean, version: str
     fs.chmodSync(first.dir, 0o755);
     fs.renameSync(first.dir, dest);
     fs.rmSync(old, { recursive: true, force: true });
+    // The label the macOS step compiles in (`vm-parts-manifest.ts module ... --proxy-build`).
+    fs.writeFileSync(path.join(out, PROXY_BUILD_FILE), `sha256:${first.proxyBinarySha256}\n`, { mode: 0o644 });
     console.log(`darwin-arm64 VM parts for ${version} in ${dest}:\n${sizeReport(dest, first.manifest)}`);
-    console.log(`arm64 proxy binary in ${VM_PART_PROXY_IMAGE}: sha256:${first.proxyBinarySha256} (the proxyBuild label a darwin-arm64 manifest carries)`);
-    console.log("compiled-in manifest not written (it belongs to the binary of the running target); the Mac spike reads SHA256SUMS");
+    console.log(`arm64 proxy binary in ${VM_PART_PROXY_IMAGE}: sha256:${first.proxyBinarySha256} (the proxyBuild label a darwin-arm64 manifest carries; also in ${path.join(out, PROXY_BUILD_FILE)})`);
+    console.log("compiled-in manifest not written: a Mac adds rf-vz and rflock first (scripts/vm-parts-darwin-host.ts)");
     return 0;
   } finally {
     fs.rmSync(work, { recursive: true, force: true });

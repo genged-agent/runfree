@@ -19,6 +19,7 @@ import {
   VM_PART_RFLOCK,
   VM_PART_VIRTIOFSD,
   VM_PART_VZ_LAUNCHER,
+  VM_HOST_BUILT_PARTS_BY_TARGET,
   VM_REQUIRED_PARTS_BY_TARGET,
   type VmPartsFs,
   type VmPartsManifest,
@@ -255,22 +256,32 @@ describe("VM parts manifest shape", () => {
     expect(() => parseVmPartsManifest(m, "parts-manifest.json")).toThrow(message);
   });
 
-  test("darwin-arm64 (plan phase M): the guest parts and the arm64 proxy image are required; no rfconfine or virtiofsd; the Mac helpers may be listed", () => {
-    const darwin = {
+  test("darwin-arm64 (plan phase M): the guest parts, the arm64 proxy image and the Mac helpers are required; no rfconfine or virtiofsd", () => {
+    const guest = {
       Image: sha("arm64 kernel"),
       "agent-initrd.cpio.gz": sha("a"),
       "converter-initrd.cpio.gz": sha("c"),
       "proxy.squashfs": sha("p"),
       "licenses/linux-image.copyright": sha("l"),
     };
-    expect(VM_REQUIRED_PARTS_BY_TARGET["darwin-arm64"]).toEqual([VM_PART_KERNEL_IMAGE, VM_PART_AGENT_INITRD, VM_PART_CONVERTER_INITRD, VM_PART_PROXY_IMAGE]);
+    const darwin: Record<string, string> = { ...guest, [VM_PART_VZ_LAUNCHER]: sha("vz"), [VM_PART_RFLOCK]: sha("lock") };
+    expect(VM_REQUIRED_PARTS_BY_TARGET["darwin-arm64"]).toEqual([VM_PART_KERNEL_IMAGE, VM_PART_AGENT_INITRD, VM_PART_CONVERTER_INITRD, VM_PART_PROXY_IMAGE, VM_PART_VZ_LAUNCHER, VM_PART_RFLOCK]);
+    expect(VM_HOST_BUILT_PARTS_BY_TARGET).toEqual({ "linux-x64": [], "darwin-arm64": [VM_PART_VZ_LAUNCHER, VM_PART_RFLOCK] });
     const m = parseVmPartsManifest({ version: VERSION, target: "darwin-arm64", parts: darwin }, "darwin");
     expect(m.target).toBe("darwin-arm64");
-    const withHelpers = { ...darwin, [VM_PART_VZ_LAUNCHER]: sha("vz"), [VM_PART_RFLOCK]: sha("lock") };
-    expect(Object.keys(parseVmPartsManifest({ version: VERSION, target: "darwin-arm64", parts: withHelpers }, "darwin").parts)).toContain(VM_PART_VZ_LAUNCHER);
-    const { Image: _kernel, ...noKernel } = darwin;
-    expect(() => parseVmPartsManifest({ version: VERSION, target: "darwin-arm64", parts: noKernel }, "darwin")).toThrow(/missing required part Image/);
-    const { "proxy.squashfs": _proxy, ...noProxy } = darwin;
-    expect(() => parseVmPartsManifest({ version: VERSION, target: "darwin-arm64", parts: noProxy }, "darwin")).toThrow(/missing required part proxy.squashfs/);
+    expect(Object.keys(m.parts)).toEqual(expect.arrayContaining([VM_PART_VZ_LAUNCHER, VM_PART_RFLOCK]));
+    for (const helper of [VM_PART_VZ_LAUNCHER, VM_PART_RFLOCK]) {
+      const { [helper]: _gone, ...without } = darwin;
+      expect(() => parseVmPartsManifest({ version: VERSION, target: "darwin-arm64", parts: without }, "darwin")).toThrow(new RegExp(`missing required part ${helper}`));
+    }
+    // The Linux build's folder, before a Mac adds the helpers: only with withoutHostBuilt, which waives nothing else.
+    expect(Object.keys(parseVmPartsManifest({ version: VERSION, target: "darwin-arm64", parts: guest }, "darwin", { withoutHostBuilt: true }).parts)).not.toContain(VM_PART_VZ_LAUNCHER);
+    const { Image: _kernel, ...noKernel } = guest;
+    expect(() => parseVmPartsManifest({ version: VERSION, target: "darwin-arm64", parts: noKernel }, "darwin", { withoutHostBuilt: true })).toThrow(/missing required part Image/);
+    const { "proxy.squashfs": _proxy, ...noProxy } = guest;
+    expect(() => parseVmPartsManifest({ version: VERSION, target: "darwin-arm64", parts: noProxy }, "darwin", { withoutHostBuilt: true })).toThrow(/missing required part proxy.squashfs/);
+    // linux-x64 has no host-built parts: the option waives nothing there.
+    const { rfconfine: _rfconfine, ...noConfine } = good().parts;
+    expect(() => parseVmPartsManifest({ ...good(), parts: noConfine }, "linux", { withoutHostBuilt: true })).toThrow(/missing required part rfconfine/);
   });
 });

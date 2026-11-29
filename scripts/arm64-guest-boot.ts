@@ -457,7 +457,8 @@ async function main(argv: readonly string[]): Promise<number> {
     return 2;
   }
   // The folder must match its SHA256SUMS before anything boots.
-  checkVmPartsFolder(parts, version, "darwin-arm64");
+  // The Linux build's folder: rf-vz and rflock come later, on a Mac.
+  checkVmPartsFolder(parts, version, "darwin-arm64", { withoutHostBuilt: true });
   // A short folder: socket paths stay far below sun_path.
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "rf-a64-"));
   const checks: Check[] = [];

@@ -529,6 +529,8 @@ describe("macOS code-signing identifier", () => {
 // (bin/runfree, and VM parts on linux-x64). The tests above run with it off,
 // today's layout, unchanged.
 const ON = { RUNFREE_VM_RELEASE_LAYOUT: "1" };
+/** The proxy build label packaging compiles in beside the manifest (OLD-2). */
+const PROXY_BUILD = `sha256:${"c".repeat(64)}`;
 
 describe("release packaging scripts with the cutover layout on (D33)", () => {
   test("package script writes bin/runfree and archives it first", () => {
@@ -563,6 +565,7 @@ describe("release packaging scripts with the cutover layout on (D33)", () => {
       RUNFREE_SKIP_CHECKSUM: "1",
       RUNFREE_FAKE_REAL_SHA: "1",
       RUNFREE_VM_PARTS_DIR: parts,
+      RUNFREE_VM_PROXY_BUILD: PROXY_BUILD,
     });
 
     expect(result.status, result.stderr).toBe(0);
@@ -580,6 +583,8 @@ describe("release packaging scripts with the cutover layout on (D33)", () => {
 
   test.each([
     ["no parts folder", () => ({}), /linux-x64 ships VM parts: set RUNFREE_VM_PARTS_DIR/],
+    ["no proxy build label", () => ({ RUNFREE_VM_PARTS_DIR: vmPartsFolder(), RUNFREE_VM_PROXY_BUILD: "" }), /linux-x64 ships VM parts: set RUNFREE_VM_PROXY_BUILD/],
+    ["a malformed proxy build label", () => ({ RUNFREE_VM_PARTS_DIR: vmPartsFolder(), RUNFREE_VM_PROXY_BUILD: `${PROXY_BUILD}\nx` }), /set RUNFREE_VM_PROXY_BUILD/],
     ["a changed part", () => {
       const parts = vmPartsFolder();
       fs.writeFileSync(path.join(parts, "vmlinuz"), "kernel!");
@@ -638,11 +643,13 @@ esac
         RUNFREE_SKIP_CHECKSUM: "1",
         RUNFREE_FAKE_REAL_SHA: "1",
         RUNFREE_VM_PARTS_DIR: vmPartsFolder(),
+        RUNFREE_VM_PROXY_BUILD: PROXY_BUILD,
       });
       expect(result.status, result.stderr).toBe(0);
       const compiled = fs.readFileSync(fakeLog, "utf8").split("\n").filter((l) => l.startsWith("compiled with"));
+      // The target's own manifest, with the proxy build label beside it (OLD-2).
       expect(compiled).toEqual([
-        expect.stringMatching(/vm-parts-manifest\.ts module .*vm-parts\/libexec\/runfree\/0\.1\.0 0\.1\.0$/),
+        expect.stringMatching(new RegExp(`vm-parts-manifest\\.ts module .*vm-parts/libexec/runfree/0\\.1\\.0 0\\.1\\.0 linux-x64 --proxy-build ${PROXY_BUILD}$`)),
         expect.stringMatching(/vm-parts-manifest\.ts module-empty$/),
       ]);
       expect(fs.readFileSync(module, "utf8")).toBe(before);

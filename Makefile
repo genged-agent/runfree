@@ -373,9 +373,11 @@ vm-parts-clean:
 # vsockbridge, and the arm64 proxy image (the proxy cross-compiled with
 # `--target=bun-linux-arm64` against the pinned Bun linux-aarch64 runtime),
 # from `vm.darwinArm64` in the lock, on the same pinned amd64 builder (no
-# emulation). Never writes the compiled-in manifest module: that belongs to
-# the binary of the running target. The Mac-built helpers (rf-vz, rflock)
-# are not made here; scripts/mac-spike.sh builds them on the Mac.
+# emulation), plus the proxy binary's label in dist/vm-parts-darwin-arm64/proxy-build.
+# Never writes the compiled-in manifest module: the Mac-built helpers
+# (rf-vz, rflock) are not made here; on a Mac,
+# `pnpm exec tsx scripts/vm-parts-darwin-host.ts add-helpers <folder> <version>`
+# adds them (the release lane's vm-parts-darwin-host job).
 vm-parts-darwin-arm64:
 	pnpm exec tsx scripts/build-vm-parts.ts --target darwin-arm64
 

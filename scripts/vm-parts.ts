@@ -20,6 +20,7 @@ import {
   parseVmPartsManifest,
   VM_PARTS_SUMS,
   VM_PARTS_TARGET,
+  type VmPartsCheckOptions,
   type VmPartsManifest,
   type VmPartsTarget,
 } from "../packages/cli/src/vm/assets.ts";
@@ -182,6 +183,19 @@ export function parseVmPartInputs(lock: unknown): VmPartInputs {
 // linux-x64 inputs: they run on the builder, never in a guest.
 
 export const DARWIN_ARM64_KEY = "darwinArm64";
+/**
+ * Beside a parts build's `libexec/` (not a part): the build label of the
+ * proxy binary in its proxy image, which packaging compiles in as
+ * `proxyBuild` (OLD-2; `vm-parts-manifest.ts module ... --proxy-build`).
+ */
+export const PROXY_BUILD_FILE = "proxy-build";
+
+/** `sha256:<64 hex>` and a newline, nothing else. */
+export function parseProxyBuildLabel(text: string, label: string): string {
+  const match = /^(sha256:[0-9a-f]{64})\n$/.exec(text);
+  if (match === null) throw new Error(`${label}: not a proxy build label (sha256:<64 hex> and a newline)`);
+  return match[1] as string;
+}
 export const VM_UBUNTU_PORTS_ARCHIVE = "https://ports.ubuntu.com/ubuntu-ports";
 export const DARWIN_ARM64_RUST_TARGET = "aarch64-unknown-linux-musl";
 /**
@@ -409,7 +423,7 @@ export function sha256File(file: string): string {
  * special files and names outside the part-name rule; `SHA256SUMS` is the
  * listing, not a part.
  */
-export function recordVmPartsFolder(dir: string, version: string, target: VmPartsTarget = VM_PARTS_TARGET): VmPartsManifest {
+export function recordVmPartsFolder(dir: string, version: string, target: VmPartsTarget = VM_PARTS_TARGET, options: VmPartsCheckOptions = {}): VmPartsManifest {
   const parts: Record<string, string> = {};
   const visit = (rel: string): void => {
     const abs = rel === "" ? dir : path.join(dir, rel);
@@ -427,7 +441,7 @@ export function recordVmPartsFolder(dir: string, version: string, target: VmPart
     }
   };
   visit("");
-  return parseVmPartsManifest({ version, target, parts }, `VM parts folder ${dir}`);
+  return parseVmPartsManifest({ version, target, parts }, `VM parts folder ${dir}`, options);
 }
 
 /** `sha256sum` format, sorted by name. */
@@ -435,7 +449,7 @@ export function renderSha256Sums(manifest: VmPartsManifest): string {
   return Object.entries(manifest.parts).map(([name, sha]) => `${sha}  ${name}\n`).join("");
 }
 
-export function parseSha256Sums(text: string, version: string, label: string, target: VmPartsTarget = VM_PARTS_TARGET): VmPartsManifest {
+export function parseSha256Sums(text: string, version: string, label: string, target: VmPartsTarget = VM_PARTS_TARGET, options: VmPartsCheckOptions = {}): VmPartsManifest {
   const parts: Record<string, string> = {};
   const lines = text.split("\n");
   if (lines.pop() !== "") throw new Error(`${label}: must end with a newline`);
@@ -446,7 +460,7 @@ export function parseSha256Sums(text: string, version: string, label: string, ta
     if (parts[name] !== undefined) throw new Error(`${label}: ${name} is listed twice`);
     parts[name] = sha;
   }
-  return parseVmPartsManifest({ version, target, parts }, label);
+  return parseVmPartsManifest({ version, target, parts }, label, options);
 }
 
 /**
@@ -454,12 +468,12 @@ export function parseSha256Sums(text: string, version: string, label: string, ta
  * the same hashes. Returns the manifest. Release staging and
  * `make vm-parts` call it before the manifest is compiled in.
  */
-export function checkVmPartsFolder(dir: string, version: string, target: VmPartsTarget = VM_PARTS_TARGET): VmPartsManifest {
+export function checkVmPartsFolder(dir: string, version: string, target: VmPartsTarget = VM_PARTS_TARGET, options: VmPartsCheckOptions = {}): VmPartsManifest {
   const sumsPath = path.join(dir, VM_PARTS_SUMS);
   const sumsStat = fs.lstatSync(sumsPath, { throwIfNoEntry: false });
   if (sumsStat === undefined || !sumsStat.isFile()) throw new Error(`VM parts folder ${dir} has no ${VM_PARTS_SUMS} file`);
-  const listed = parseSha256Sums(fs.readFileSync(sumsPath, "utf8"), version, sumsPath, target);
-  const actual = recordVmPartsFolder(dir, version, target);
+  const listed = parseSha256Sums(fs.readFileSync(sumsPath, "utf8"), version, sumsPath, target, options);
+  const actual = recordVmPartsFolder(dir, version, target, options);
   const drift: string[] = [];
   for (const [name, sha] of Object.entries(listed.parts)) {
     if (actual.parts[name] === undefined) drift.push(`missing ${name}`);

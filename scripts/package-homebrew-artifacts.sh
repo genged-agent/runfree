@@ -86,6 +86,13 @@ for target in "${targets[@]}"; do
       exit 1
     }
     "${script_dir}/stage-release-archive.sh" check-vm-parts "${RUNFREE_VM_PARTS_DIR}"
+    # The proxy binary inside the parts' proxy image (OLD-2): the parts build
+    # writes it to proxy-build beside libexec/. Without it no running proxy
+    # counts as this build's, so every policy change would refuse.
+    [[ "${RUNFREE_VM_PROXY_BUILD:-}" =~ ^sha256:[0-9a-f]{64}$ ]] || {
+      printf '%s ships VM parts: set RUNFREE_VM_PROXY_BUILD to the sha256:<hex> label in proxy-build beside the parts build'"'"'s libexec/\n' "${target}" >&2
+      exit 1
+    }
   fi
 done
 
@@ -113,7 +120,7 @@ for target in "${targets[@]}"; do
   mkdir -p "$(dirname "${binary}")"
 
   if "${script_dir}/stage-release-archive.sh" has-vm-parts "${target}"; then
-    pnpm --dir "${repo_root}" exec tsx scripts/vm-parts-manifest.ts module "${RUNFREE_VM_PARTS_DIR}" "${version}"
+    pnpm --dir "${repo_root}" exec tsx scripts/vm-parts-manifest.ts module "${RUNFREE_VM_PARTS_DIR}" "${version}" "${target}" --proxy-build "${RUNFREE_VM_PROXY_BUILD}"
   else
     pnpm --dir "${repo_root}" exec tsx scripts/vm-parts-manifest.ts module-empty
   fi

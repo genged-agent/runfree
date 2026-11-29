@@ -60,9 +60,9 @@ export type VmPartsTarget = (typeof VM_PARTS_TARGETS)[number];
 export const VM_PART_KERNEL_IMAGE = "Image";
 /**
  * darwin-arm64 host helpers, built and signed on a Mac (phase M): the Swift
- * Virtualization.framework launcher and the `flock(2)` lock helper. Not
- * required yet: the Linux parts build cannot make them, and the M0 spike
- * adds them by hand; M1 makes them required once a macOS job builds them.
+ * Virtualization.framework launcher and the `flock(2)` lock helper. Required
+ * in a darwin-arm64 manifest; the Linux parts build cannot make them, so a
+ * macOS step adds them to its guest parts (scripts/vm-parts-darwin-host.ts).
  */
 export const VM_PART_VZ_LAUNCHER = "rf-vz";
 export const VM_PART_RFLOCK = "rflock";
@@ -77,14 +77,27 @@ export const VM_REQUIRED_PARTS: readonly string[] = Object.freeze([
   "virtiofsd/usr/libexec/virtiofsd",
 ]);
 /**
- * The required parts of each target. darwin-arm64 has no `rfconfine` (App
- * Sandbox replaces it, plan phase M seam) and no `virtiofsd` (the framework
- * serves virtiofs itself); its proxy image carries the arm64 proxy binary.
+ * Parts of each target built on that target's own host, not by the Linux
+ * parts build: a parts folder fresh from that build lacks them
+ * (`withoutHostBuilt`), the manifest compiled into a binary never does.
+ */
+export const VM_HOST_BUILT_PARTS_BY_TARGET: Readonly<Record<VmPartsTarget, readonly string[]>> = Object.freeze({
+  "linux-x64": Object.freeze([]),
+  "darwin-arm64": Object.freeze([VM_PART_VZ_LAUNCHER, VM_PART_RFLOCK]),
+});
+/**
+ * The required parts of each target. darwin-arm64 has no `rfconfine` (no
+ * sandbox for rf-vz, spec O9) and no `virtiofsd` (the framework serves
+ * virtiofs itself); its proxy image carries the arm64 proxy binary, and its
+ * host helpers come from the macOS step.
  */
 export const VM_REQUIRED_PARTS_BY_TARGET: Readonly<Record<VmPartsTarget, readonly string[]>> = Object.freeze({
   "linux-x64": VM_REQUIRED_PARTS,
-  "darwin-arm64": Object.freeze([VM_PART_KERNEL_IMAGE, VM_PART_AGENT_INITRD, VM_PART_CONVERTER_INITRD, VM_PART_PROXY_IMAGE]),
+  "darwin-arm64": Object.freeze([VM_PART_KERNEL_IMAGE, VM_PART_AGENT_INITRD, VM_PART_CONVERTER_INITRD, VM_PART_PROXY_IMAGE, ...VM_HOST_BUILT_PARTS_BY_TARGET["darwin-arm64"]]),
 });
+
+/** `withoutHostBuilt`: the folder of the Linux parts build, before the target host adds its helpers. */
+export type VmPartsCheckOptions = Readonly<{ withoutHostBuilt?: boolean }>;
 
 export function isVmPartsTarget(value: unknown): value is VmPartsTarget {
   return typeof value === "string" && (VM_PARTS_TARGETS as readonly string[]).includes(value);
@@ -148,7 +161,7 @@ export function isVmPartName(name: string): boolean {
  * Checks a manifest's shape; used by the code generator and by tests. Throws
  * with `label` naming the source.
  */
-export function parseVmPartsManifest(raw: unknown, label: string): VmPartsManifest {
+export function parseVmPartsManifest(raw: unknown, label: string, options: VmPartsCheckOptions = {}): VmPartsManifest {
   const bad = (why: string): never => {
     throw new Error(`${label}: ${why}`);
   };
@@ -170,7 +183,8 @@ export function parseVmPartsManifest(raw: unknown, label: string): VmPartsManife
     if (names.some((other) => other.startsWith(`${name}/`))) bad(`part ${name} is also a folder`);
     parts[name] = sha as string;
   }
-  for (const required of VM_REQUIRED_PARTS_BY_TARGET[target]) if (parts[required] === undefined) bad(`missing required part ${required}`);
+  const pending = options.withoutHostBuilt === true ? VM_HOST_BUILT_PARTS_BY_TARGET[target] : [];
+  for (const required of VM_REQUIRED_PARTS_BY_TARGET[target]) if (parts[required] === undefined && !pending.includes(required)) bad(`missing required part ${required}`);
   if (target === VM_PARTS_TARGET && !Object.keys(parts).some((n) => n.startsWith("virtiofsd/lib/x86_64-linux-gnu/"))) bad("virtiofsd has no libraries");
   return { version: m.version as string, target, ...(m.proxyBuild === undefined ? {} : { proxyBuild: m.proxyBuild as string }), parts: Object.fromEntries(Object.entries(parts).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) };
 }
