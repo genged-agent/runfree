@@ -28,6 +28,22 @@ func fail(_ message: String, code: Int32 = exitRefused) -> Never {
 let unixSocketPathMax = 103
 
 /// Absolute and normalized: no `.`, `..`, empty components, trailing `/`, NUL or newline.
+/// A share folder is its own real path (realpath(3) follows a link in any
+/// component, which `VZSharedDirectory(url:)` would too) and a folder of this
+/// user; otherwise exit 125 before the VM is configured. What is left is the
+/// check-to-use race (spec §18 residual): a same-user process swapping a
+/// component between this check and the framework opening the folder.
+func requireRealOwnFolder(_ p: String) {
+    guard let r = realpath(p, nil) else { fail("share \(p): \(String(cString: strerror(errno)))") }
+    let real = String(cString: r)
+    free(r)
+    guard real == p else { fail("share \(p) is reached through a link (its real path is \(real))") }
+    var st = stat()
+    guard lstat(p, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR, st.st_uid == getuid() else {
+        fail("share \(p) is not a folder of this user")
+    }
+}
+
 func isPlainAbsolute(_ p: String) -> Bool {
     guard p.count > 1, p.hasPrefix("/"), !p.contains("\0"), !p.contains("\n"), !p.contains("\r") else { return false }
     return p.dropFirst().split(separator: "/", omittingEmptySubsequences: false).allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." }

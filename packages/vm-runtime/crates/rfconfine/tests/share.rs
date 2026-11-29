@@ -121,6 +121,26 @@ fn a_share_swapped_to_a_symlink_after_the_host_checked_it_is_refused() {
 }
 
 #[test]
+fn a_share_reached_through_a_link_in_a_parent_component_is_refused() {
+    // `<d>/up` is a link to a folder holding the real share; the share path's
+    // last name is a plain folder, so only a whole-path check sees the link
+    // (openat2 RESOLVE_NO_SYMLINKS, root.rs).
+    let d = tmp("share-parent-link");
+    let real = d.join("real");
+    std::fs::create_dir_all(real.join("ws")).unwrap();
+    std::fs::write(real.join("ws").join("secret"), "s").unwrap();
+    symlink(&real, d.join("up")).unwrap();
+    let through = d.join("up").join("ws");
+    assert!(std::fs::symlink_metadata(&through).unwrap().is_dir());
+    let o = run_probe(&["--share-ro", "ws", &s(&through)], &["read", "/share/ws/secret"]);
+    assert_refused(&o, "no symbolic links");
+    // The same folder by its real path is served.
+    let o = run_probe(&["--share-ro", "ws", &s(&real.join("ws"))], &["read", "/share/ws/secret"]);
+    assert_eq!(o.status.code(), Some(0), "stdout={} stderr={}", stdout(&o), stderr(&o));
+    assert_eq!(stdout(&o).trim(), "read=ok s");
+}
+
+#[test]
 fn a_share_of_a_regular_file_is_refused() {
     let d = tmp("share-file");
     std::fs::write(d.join("gitconfig"), "").unwrap();

@@ -124,6 +124,7 @@ for tag in tags {
     }
     var dirs: [String: VZSharedDirectory] = [:]
     for s in args.shares where s.tag == tag {
+        requireRealOwnFolder(s.path)
         dirs[s.name] = VZSharedDirectory(url: URL(fileURLWithPath: s.path, isDirectory: true), readOnly: s.readOnly)
     }
     let dev = VZVirtioFileSystemDeviceConfiguration(tag: tag)
