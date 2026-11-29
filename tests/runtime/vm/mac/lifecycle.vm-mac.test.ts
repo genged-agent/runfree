@@ -45,7 +45,10 @@ import {
   vmStop,
 } from "../../../../packages/cli/src/vm/vm-lifecycle.ts";
 import { waitFor, waitForAsync } from "../fixture.ts";
-import { leftoverMacFixtureState, processesNaming } from "./mac-fixture.ts";
+import { leftoverMacFixtureState, processArgs, processesNaming } from "./mac-fixture.ts";
+
+/** The framework's per-VM process path component, as vm-lifecycle.ts matches it. */
+const VZ_VM_PROCESS = "/com.apple.Virtualization.VirtualMachine.xpc/";
 import { addSession, connectThrough, type LiveClient, liveClient, LIVE_BUILD, MacLiveProject } from "./mac-live-project.ts";
 
 describe("VM lifecycle and observation on the real daemon and proxy VM (macOS)", () => {
@@ -141,6 +144,27 @@ describe("VM lifecycle and observation on the real daemon and proxy VM (macOS)",
     const rfVz = processesNaming(path.join(project.paths.vmDir, "proxy"));
     expect(rfVz.length).toBeGreaterThan(0);
     for (const pid of rfVz) expect(pids).toContain(pid);
+    // Positive control for the lsof attribution: the proxy VM's framework VM
+    // process (it serves the VM's disks) must be among them, not only rf-vz and
+    // the dialer. On a miss, every Virtualization process and its open files
+    // are printed, so the matcher can be fixed from one run.
+    const vzPids = (pids ?? []).filter((pid) => (processArgs(pid) ?? "").includes(VZ_VM_PROCESS));
+    if (vzPids.length === 0) {
+      const all = childProcess.spawnSync("/bin/ps", ["-A", "-ww", "-o", "pid=,uid=,stat=,command="], { encoding: "utf8", env: { LC_ALL: "C" } }).stdout;
+      const vz = all.split("\n").filter((line) => line.includes("Virtualization"));
+      const detail = vz.map((line) => {
+        const pid = /^\s*(\d+)/.exec(line)?.[1] ?? "";
+        const lsof = childProcess.spawnSync("/usr/sbin/lsof", ["-n", "-P", "-w", "-F", "n", "-p", pid], { encoding: "utf8", env: { LC_ALL: "C" } });
+        return `${line}\n  lsof exit ${lsof.status} stderr ${JSON.stringify(lsof.stderr)}\n${lsof.stdout
+          .split("\n")
+          .filter((n) => n.startsWith("n"))
+          .map((n) => `  ${n}`)
+          .join("\n")}`;
+      });
+      throw new Error(
+        `no Virtualization.framework VM process among the helper pids ${JSON.stringify(pids)} (state folder ${project.paths.stateDir}); Virtualization processes and their lsof names:\n${detail.join("\n") || "(none)"}`,
+      );
+    }
     const resources = await captured(() => vmResources(context, deps()));
     expect(resources.out).toMatch(/VM processes: \d+, [\d.]+ MiB resident/);
     expect(resources.out).toMatch(/MCP OAuth disk: [\d.]+ MiB/);
