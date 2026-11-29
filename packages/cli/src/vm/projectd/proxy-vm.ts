@@ -37,9 +37,9 @@
 //                panics the guest; either way rf-vz exits (power-off) or the
 //                console watcher kills it (panic), and the helper-died path
 //                runs, as on Linux
-// Still Linux only (fail closed, before any VM process): the dialer, which
-// starts under rfconfine (proxy-net.ts), and the OAuth disk, which the host
-// formats with mkfs.ext4 (oauth-disk.ts).
+// The OAuth disk on macOS gets the bytes of the verified blank ext4 part
+// (no mkfs.ext4 there; oauth-disk.ts). Still Linux only (fail closed, before
+// any VM process): the dialer, which starts under rfconfine (proxy-net.ts).
 //
 // Lifecycle steps (boot, restart, policy change, token push, stop) run one at
 // a time. The daemon keeps no token: after any boot the CLI re-reads its
@@ -70,7 +70,7 @@ import { QmpEventClient, type QmpEvents } from "../qmp.ts";
 import { DEFAULT_VZ_LAUNCHER_DEPS, VzLauncher, type VzLauncherDeps } from "../vz-launcher.ts";
 import { ProxyControlClient } from "./control-client.ts";
 import type { ProxyEventLog } from "./event-log.ts";
-import { OAUTH_MOUNT_FAILED_EVENT, OAuthDisk } from "./oauth-disk.ts";
+import { blankImageFormat, DEFAULT_OAUTH_DISK_DEPS, OAUTH_MOUNT_FAILED_EVENT, OAuthDisk, readOAuthBlank } from "./oauth-disk.ts";
 import { type EffectiveGeneration, hostEffectiveProxyRoot, type ProjectCa, readEffectiveGeneration, readProjectCa } from "./proxy-authority.ts";
 import type { ProjectdChildren } from "./children.ts";
 import { assertVmFolder, type FolderOwner, type ProjectdPaths, projectdVmFolders } from "./state.ts";
@@ -755,9 +755,15 @@ function vzProxyLaunch(o: ProxyLaunchOptions, host: VmHost, launch: Readonly<{ c
  */
 export function defaultProxyVmDeps(o: Readonly<{ paths: ProjectdPaths; uid: number; children: ProjectdChildren; log(line: string): void; execPath?: string; manifest?: VmPartsManifest | null; host?: VmHost }>): ProxyVmDeps {
   const proxyDir = projectdVmFolders(o.paths).proxyDir;
-  const oauth = new OAuthDisk(o.paths.stateDir);
   const execPath = o.execPath ?? process.execPath;
   const manifest = o.manifest === undefined ? VM_PARTS_MANIFEST : o.manifest;
+  // macOS has no mkfs.ext4: a new OAuth disk gets the verified blank image's bytes.
+  const oauth = new OAuthDisk(
+    o.paths.stateDir,
+    (o.host ?? CURRENT_VM_HOST).platform === "darwin"
+      ? { ...DEFAULT_OAUTH_DISK_DEPS, format: blankImageFormat(() => readOAuthBlank(locateVmParts(manifest, execPath))) }
+      : DEFAULT_OAUTH_DISK_DEPS,
+  );
   return {
     readCa: () => readProjectCa(o.paths.stateDir, o.uid),
     readGeneration: () => readEffectiveGeneration(hostEffectiveProxyRoot(o.paths.stateDir)),

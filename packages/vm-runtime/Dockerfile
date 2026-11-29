@@ -53,6 +53,8 @@
 #   agent-initrd.cpio.gz      the same tree as linux-x64, arm64 binaries
 #   converter-initrd.cpio.gz  the same tree as linux-x64, arm64 binaries
 #   proxy.squashfs            the linux-x64 proxy image recipe, arm64 binaries
+#   oauth-blank.ext4          the proxy VM's blank 16 MiB OAuth disk (macOS
+#                             ships no mkfs.ext4), made reproducibly
 #   licenses/                 the copyright file of each shipped package
 # No rfconfine (App Sandbox replaces it on macOS), no virtiofsd (the
 # framework serves virtiofs). The `parts` target never reads these stages,
@@ -371,6 +373,20 @@ RUN --network=none set -eu \
       -no-xattrs -comp zstd -Xcompression-level 19 -quiet >/dev/null \
  && chmod 0644 /parts/proxy.squashfs \
  && rm -rf "$T"
+
+# The proxy VM's blank OAuth disk (VM-PX-7): macOS has no mkfs.ext4, so the
+# host copies these bytes into a new disk (oauth-disk.ts). The same 16 MiB
+# and root_owner=0:0 the Linux host's mkfs.ext4 uses, made reproducible with
+# a fixed UUID, a fixed directory hash seed and a fixed time; mke2fs is the
+# pinned Ubuntu image's own e2fsprogs. No package of it ships in the part.
+RUN --network=none set -eu \
+ && umask 022 \
+ && D=/parts/oauth-blank.ext4 \
+ && truncate -s 16M "$D" \
+ && E2FSPROGS_FAKE_TIME=1 mkfs.ext4 -q -F -U 00000000-0000-4000-8000-000000000001 \
+      -E root_owner=0:0,hash_seed=00000000-0000-4000-8000-000000000002 "$D" \
+ && test "$(stat -c %s "$D")" = 16777216 \
+ && chmod 0644 "$D"
 
 FROM scratch AS parts-darwin-arm64
 COPY --from=assemble-darwin-arm64 /parts/ /

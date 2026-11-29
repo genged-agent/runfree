@@ -1,8 +1,10 @@
 // The proxy VM's OAuth disk (VM runtime spec VM-PX-7; plan WP2.4).
 //
-//   <state>/proxy-oauth.ext4    16 MiB, made empty by the host (mkfs.ext4),
-//                                attached read-write with serial `rf-oauth`;
-//                                only the proxy VM mounts it, never the host
+//   <state>/proxy-oauth.ext4    16 MiB, made empty by the host (mkfs.ext4;
+//                                on macOS, which has none, the bytes of the
+//                                verified `oauth-blank.ext4` part), attached
+//                                read-write with serial `rf-oauth`; only the
+//                                proxy VM mounts it, never the host
 //
 // The disk sits in the project's state folder, outside `vm/`, so QEMU's
 // profile can list this one file read-write without seeing `vm/` or any
@@ -16,10 +18,12 @@
 // which is what a fresh project does too. `destroy` deletes both files.
 
 import childProcess from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
 import { CliError } from "../../errors.ts";
+import { VM_PART_OAUTH_BLANK, type VmParts, verifyVmParts } from "../assets.ts";
 
 export const OAUTH_DISK_FILE = "proxy-oauth.ext4";
 export const OAUTH_DISK_BYTES = 16 * 1024 * 1024;
@@ -32,7 +36,8 @@ export type OAuthDiskDeps = Readonly<{
   lstat(file: string): fs.Stats | undefined;
   /** O_CREAT|O_EXCL|O_NOFOLLOW 0600, sized to `bytes`. */
   createSized(file: string, bytes: number): void;
-  mkfs(file: string): void;
+  /** Makes the sized temp file an empty ext4 (Linux: mkfs.ext4; macOS: `blankImageFormat`). */
+  format(file: string): void;
   rename(from: string, to: string): void;
   remove(file: string): void;
   randomHex(): string;
@@ -56,7 +61,7 @@ export const DEFAULT_OAUTH_DISK_DEPS: OAuthDiskDeps = Object.freeze({
       fs.closeSync(fd);
     }
   },
-  mkfs: (file: string) => {
+  format: (file: string) => {
     // root_owner: the host's uid never shows up inside the guest file system.
     const r = childProcess.spawnSync("mkfs.ext4", ["-q", "-F", "-E", "root_owner=0:0", file], { encoding: "utf8", timeout: 60_000, env: { PATH: "/usr/sbin:/usr/bin:/sbin:/bin" } });
     if (r.error) throw new CliError(`mkfs.ext4 failed: ${r.error.message}. Install e2fsprogs (mkfs.ext4).`);
@@ -66,6 +71,46 @@ export const DEFAULT_OAUTH_DISK_DEPS: OAuthDiskDeps = Object.freeze({
   remove: (file: string) => fs.rmSync(file, { force: true }),
   randomHex: () => Math.floor(Math.random() * 0xffffffff).toString(16),
 });
+
+/**
+ * The verified blank image's bytes (macOS). The part is hashed against the
+ * manifest by `verifyVmParts`, then read once through a no-follow fd and
+ * hashed again in memory, so the bytes written are the bytes checked.
+ */
+export function readOAuthBlank(parts: VmParts): Buffer {
+  const [file] = verifyVmParts(parts, [VM_PART_OAUTH_BLANK]);
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  let bytes: Buffer;
+  try {
+    if (!fs.fstatSync(fd).isFile()) throw new CliError(`refusing to make the OAuth disk: ${file} is not a regular file`);
+    bytes = fs.readFileSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  if (bytes.length !== OAUTH_DISK_BYTES) throw new CliError(`refusing to make the OAuth disk: ${file} is ${bytes.length} bytes, not ${OAUTH_DISK_BYTES}`);
+  if (createHash("sha256").update(bytes).digest("hex") !== parts.manifest.parts[VM_PART_OAUTH_BLANK]) {
+    throw new CliError(`refusing to make the OAuth disk: ${file} changed after its hash check`);
+  }
+  return bytes;
+}
+
+/**
+ * macOS `format`: writes the blank image into the temp file `createSized`
+ * just made (O_EXCL, 0600), through an fd opened without following a link.
+ */
+export function blankImageFormat(blank: () => Buffer): (file: string) => void {
+  return (file) => {
+    const bytes = blank();
+    const fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW);
+    try {
+      let done = 0;
+      while (done < bytes.length) done += fs.writeSync(fd, bytes, done, bytes.length - done, done);
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+  };
+}
 
 export class OAuthDisk {
   readonly file: string;
@@ -90,7 +135,7 @@ export class OAuthDisk {
     const temp = `${this.file}.tmp-${this.#deps.randomHex()}`;
     try {
       this.#deps.createSized(temp, OAUTH_DISK_BYTES);
-      this.#deps.mkfs(temp);
+      this.#deps.format(temp);
       this.#deps.rename(temp, this.file);
     } catch (error) {
       this.#deps.remove(temp);

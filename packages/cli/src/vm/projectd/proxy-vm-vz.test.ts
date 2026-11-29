@@ -51,7 +51,7 @@ function setup(o: { host?: VmHost; spike?: boolean; vmDirName?: string; withoutP
   dirs.push(base);
   const prefix = path.join(base, "prefix");
   const assetsRoot = path.join(prefix, "libexec/runfree/0.7.0");
-  const partFiles: Record<string, string> = { Image: "K", "agent-initrd.cpio.gz": "i", "converter-initrd.cpio.gz": "ci", "proxy.squashfs": "px", "rf-vz": "z", rflock: "fl" };
+  const partFiles: Record<string, string> = { Image: "K", "agent-initrd.cpio.gz": "i", "converter-initrd.cpio.gz": "ci", "proxy.squashfs": "px", "oauth-blank.ext4": "ob", "rf-vz": "z", rflock: "fl" };
   fs.mkdirSync(path.join(prefix, "bin"), { recursive: true });
   fs.writeFileSync(path.join(prefix, "bin/runfree"), "b", { mode: 0o755 });
   for (const [name, content] of Object.entries(partFiles)) {

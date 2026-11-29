@@ -59,6 +59,13 @@ export type VmPartsTarget = (typeof VM_PARTS_TARGETS)[number];
  */
 export const VM_PART_KERNEL_IMAGE = "Image";
 /**
+ * darwin-arm64: the proxy VM's OAuth disk as a blank 16 MiB ext4 image
+ * (VM-PX-7). macOS ships no mkfs.ext4, so the parts build makes it once,
+ * reproducibly (fixed UUID, hash seed and time, root owned), and the host
+ * copies its verified bytes into a new disk (projectd/oauth-disk.ts).
+ */
+export const VM_PART_OAUTH_BLANK = "oauth-blank.ext4";
+/**
  * darwin-arm64 host helpers, built and signed on a Mac (phase M): the Swift
  * Virtualization.framework launcher and the `flock(2)` lock helper. Required
  * in a darwin-arm64 manifest; the Linux parts build cannot make them, so a
@@ -93,7 +100,14 @@ export const VM_HOST_BUILT_PARTS_BY_TARGET: Readonly<Record<VmPartsTarget, reado
  */
 export const VM_REQUIRED_PARTS_BY_TARGET: Readonly<Record<VmPartsTarget, readonly string[]>> = Object.freeze({
   "linux-x64": VM_REQUIRED_PARTS,
-  "darwin-arm64": Object.freeze([VM_PART_KERNEL_IMAGE, VM_PART_AGENT_INITRD, VM_PART_CONVERTER_INITRD, VM_PART_PROXY_IMAGE, ...VM_HOST_BUILT_PARTS_BY_TARGET["darwin-arm64"]]),
+  "darwin-arm64": Object.freeze([
+    VM_PART_KERNEL_IMAGE,
+    VM_PART_AGENT_INITRD,
+    VM_PART_CONVERTER_INITRD,
+    VM_PART_PROXY_IMAGE,
+    VM_PART_OAUTH_BLANK,
+    ...VM_HOST_BUILT_PARTS_BY_TARGET["darwin-arm64"],
+  ]),
 });
 
 /** `withoutHostBuilt`: the folder of the Linux parts build, before the target host adds its helpers. */

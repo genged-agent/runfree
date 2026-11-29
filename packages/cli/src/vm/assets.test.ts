@@ -14,6 +14,7 @@ import {
   VM_PART_CONVERTER_INITRD,
   VM_PART_KERNEL,
   VM_PART_KERNEL_IMAGE,
+  VM_PART_OAUTH_BLANK,
   VM_PART_PROXY_IMAGE,
   VM_PART_RFCONFINE,
   VM_PART_RFLOCK,
@@ -262,10 +263,19 @@ describe("VM parts manifest shape", () => {
       "agent-initrd.cpio.gz": sha("a"),
       "converter-initrd.cpio.gz": sha("c"),
       "proxy.squashfs": sha("p"),
+      "oauth-blank.ext4": sha("o"),
       "licenses/linux-image.copyright": sha("l"),
     };
     const darwin: Record<string, string> = { ...guest, [VM_PART_VZ_LAUNCHER]: sha("vz"), [VM_PART_RFLOCK]: sha("lock") };
-    expect(VM_REQUIRED_PARTS_BY_TARGET["darwin-arm64"]).toEqual([VM_PART_KERNEL_IMAGE, VM_PART_AGENT_INITRD, VM_PART_CONVERTER_INITRD, VM_PART_PROXY_IMAGE, VM_PART_VZ_LAUNCHER, VM_PART_RFLOCK]);
+    expect(VM_REQUIRED_PARTS_BY_TARGET["darwin-arm64"]).toEqual([
+      VM_PART_KERNEL_IMAGE,
+      VM_PART_AGENT_INITRD,
+      VM_PART_CONVERTER_INITRD,
+      VM_PART_PROXY_IMAGE,
+      VM_PART_OAUTH_BLANK,
+      VM_PART_VZ_LAUNCHER,
+      VM_PART_RFLOCK,
+    ]);
     expect(VM_HOST_BUILT_PARTS_BY_TARGET).toEqual({ "linux-x64": [], "darwin-arm64": [VM_PART_VZ_LAUNCHER, VM_PART_RFLOCK] });
     const m = parseVmPartsManifest({ version: VERSION, target: "darwin-arm64", parts: darwin }, "darwin");
     expect(m.target).toBe("darwin-arm64");
@@ -280,6 +290,8 @@ describe("VM parts manifest shape", () => {
     expect(() => parseVmPartsManifest({ version: VERSION, target: "darwin-arm64", parts: noKernel }, "darwin", { withoutHostBuilt: true })).toThrow(/missing required part Image/);
     const { "proxy.squashfs": _proxy, ...noProxy } = guest;
     expect(() => parseVmPartsManifest({ version: VERSION, target: "darwin-arm64", parts: noProxy }, "darwin", { withoutHostBuilt: true })).toThrow(/missing required part proxy.squashfs/);
+    const { "oauth-blank.ext4": _blank, ...noBlank } = guest;
+    expect(() => parseVmPartsManifest({ version: VERSION, target: "darwin-arm64", parts: noBlank }, "darwin", { withoutHostBuilt: true })).toThrow(/missing required part oauth-blank.ext4/);
     // linux-x64 has no host-built parts: the option waives nothing there.
     const { rfconfine: _rfconfine, ...noConfine } = good().parts;
     expect(() => parseVmPartsManifest({ ...good(), parts: noConfine }, "linux", { withoutHostBuilt: true })).toThrow(/missing required part rfconfine/);

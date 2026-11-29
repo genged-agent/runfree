@@ -34,7 +34,7 @@ function machO(body: string, { magic = 0xfeedfacf, cpu = 0x0100000c, type = 2 } 
 
 function guestFolder(): string {
   const dir = tmp();
-  for (const [n, c] of Object.entries({ Image: "k", "agent-initrd.cpio.gz": "a", "converter-initrd.cpio.gz": "c", "proxy.squashfs": "p" })) fs.writeFileSync(path.join(dir, n), c);
+  for (const [n, c] of Object.entries({ Image: "k", "agent-initrd.cpio.gz": "a", "converter-initrd.cpio.gz": "c", "proxy.squashfs": "p", "oauth-blank.ext4": "o" })) fs.writeFileSync(path.join(dir, n), c);
   fs.writeFileSync(path.join(dir, "SHA256SUMS"), renderSha256Sums(recordVmPartsFolder(dir, "0.7.0", "darwin-arm64", { withoutHostBuilt: true })));
   return dir;
 }

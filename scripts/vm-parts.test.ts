@@ -8,6 +8,7 @@ import { afterEach, describe, expect, test } from "vitest";
 
 import { parseVmPartsManifest } from "../packages/cli/src/vm/assets.ts";
 import { PROXY_VM_PATHS } from "../packages/runtime-contracts/src/vm-control.ts";
+import { OAUTH_DISK_BYTES } from "../packages/cli/src/vm/projectd/oauth-disk.ts";
 import {
   builderCreateArgv,
   darwinArm64DockerBuildArgv,
@@ -614,6 +615,19 @@ describe("darwin-arm64 guest parts (plan phase M, M0; spec §18, D22)", () => {
   const joined = (text: string) => text.replace(/\\\n/g, " ").split("\n").map((l) => l.trim()).filter((l) => l !== "" && !l.startsWith("#"));
   const runOf = (stage: string, needle: string) => joined(vmDockerfile.slice(vmDockerfile.indexOf(`AS ${stage}\n`))).find((l) => l.includes(needle)) as string;
 
+  test("the blank OAuth disk (macOS has no mkfs.ext4): 16 MiB, root owned like the host's mkfs, reproducible, offline, darwin only", () => {
+    const run = runOf("assemble-darwin-arm64", "/parts/oauth-blank.ext4");
+    expect(run).toMatch(/^RUN --network=none /);
+    expect(run).toContain('truncate -s 16M "$D"');
+    // Reproducible: fixed UUID, directory hash seed and time.
+    expect(run).toMatch(/E2FSPROGS_FAKE_TIME=1 mkfs\.ext4 -q -F -U [0-9a-f-]{36}\s+-E root_owner=0:0,hash_seed=[0-9a-f-]{36} "\$D"/);
+    expect(run).toContain('test "$(stat -c %s "$D")" = 16777216');
+    // The Linux host's own mkfs.ext4 makes the same size with the same owner.
+    expect(16 * 1024 * 1024).toBe(OAUTH_DISK_BYTES);
+    const x64 = vmDockerfile.slice(0, vmDockerfile.indexOf("FROM scratch AS parts\n"));
+    expect(joined(x64).filter((l) => l.includes("oauth-blank.ext4"))).toEqual([]);
+  });
+
   test("the arm64 proxy image: the linux-x64 squash step byte for byte, from the tree the check stage passed", () => {
     const x64 = joined(vmDockerfile).find((l) => l.includes("/parts/proxy.squashfs")) as string;
     const arm = runOf("assemble-darwin-arm64", "/parts/proxy.squashfs");
@@ -668,7 +682,7 @@ describe("darwin-arm64 guest parts (plan phase M, M0; spec §18, D22)", () => {
 
   test("a darwin-arm64 parts folder records under its own target; the Linux build's folder lacks only the Mac helpers", () => {
     const dir = tmp();
-    for (const [n, c] of Object.entries({ Image: "k", "agent-initrd.cpio.gz": "a", "converter-initrd.cpio.gz": "c", "proxy.squashfs": "p" })) fs.writeFileSync(path.join(dir, n), c);
+    for (const [n, c] of Object.entries({ Image: "k", "agent-initrd.cpio.gz": "a", "converter-initrd.cpio.gz": "c", "proxy.squashfs": "p", "oauth-blank.ext4": "o" })) fs.writeFileSync(path.join(dir, n), c);
     const guest = { withoutHostBuilt: true } as const;
     const m = recordVmPartsFolder(dir, "0.7.0", "darwin-arm64", guest);
     expect(m.target).toBe("darwin-arm64");

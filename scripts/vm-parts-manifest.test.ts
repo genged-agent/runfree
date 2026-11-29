@@ -22,7 +22,7 @@ const LABEL = `sha256:${"b".repeat(64)}`;
 function darwinFolder(helpers: boolean): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rf-manifest-"));
   dirs.push(dir);
-  const files: Record<string, string> = { Image: "k", "agent-initrd.cpio.gz": "a", "converter-initrd.cpio.gz": "c", "proxy.squashfs": "p" };
+  const files: Record<string, string> = { Image: "k", "agent-initrd.cpio.gz": "a", "converter-initrd.cpio.gz": "c", "proxy.squashfs": "p", "oauth-blank.ext4": "o" };
   if (helpers) Object.assign(files, { "rf-vz": "vz", rflock: "lock" });
   for (const [n, c] of Object.entries(files)) fs.writeFileSync(path.join(dir, n), c);
   fs.writeFileSync(path.join(dir, "SHA256SUMS"), renderSha256Sums(recordVmPartsFolder(dir, "0.7.0", "darwin-arm64", { withoutHostBuilt: true })));
