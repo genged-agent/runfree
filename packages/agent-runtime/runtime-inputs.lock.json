@@ -241,6 +241,36 @@
           "version": "2.39.3-9ubuntu6.6",
           "filename": "pool/main/u/util-linux/util-linux_2.39.3-9ubuntu6.6_arm64.deb",
           "sha256": "35fe3704515c63e08da036e218426d8609a6c1c470482c8784644edc4c8ea59d"
+        },
+        "e2fsprogs": {
+          "package": "e2fsprogs",
+          "version": "1.47.0-2.4~exp1ubuntu4.1",
+          "filename": "pool/main/e/e2fsprogs/e2fsprogs_1.47.0-2.4~exp1ubuntu4.1_arm64.deb",
+          "sha256": "95f305751689654f41813818f9d4f029880072657d2ee7a1a27b7d19e02a53e6"
+        },
+        "libext2fs2": {
+          "package": "libext2fs2t64",
+          "version": "1.47.0-2.4~exp1ubuntu4.1",
+          "filename": "pool/main/e/e2fsprogs/libext2fs2t64_1.47.0-2.4~exp1ubuntu4.1_arm64.deb",
+          "sha256": "f32a0f3298b60aa158c3bae59ba5ebef9de600901bb1918d3ee133ba58cd4648"
+        },
+        "libcomErr2": {
+          "package": "libcom-err2",
+          "version": "1.47.0-2.4~exp1ubuntu4.1",
+          "filename": "pool/main/e/e2fsprogs/libcom-err2_1.47.0-2.4~exp1ubuntu4.1_arm64.deb",
+          "sha256": "7bc569801d708551dd1eb8bf41feaadbc6191344e65d17f26ecf73a6f5b701dd"
+        },
+        "libblkid1": {
+          "package": "libblkid1",
+          "version": "2.39.3-9ubuntu6.6",
+          "filename": "pool/main/u/util-linux/libblkid1_2.39.3-9ubuntu6.6_arm64.deb",
+          "sha256": "a1750e39d8e446267f6334562e993795c25030c320852fba2fb589a0dc9e52d3"
+        },
+        "libuuid1": {
+          "package": "libuuid1",
+          "version": "2.39.3-9ubuntu6.6",
+          "filename": "pool/main/u/util-linux/libuuid1_2.39.3-9ubuntu6.6_arm64.deb",
+          "sha256": "5b567480e96bd683e3d03609d9129ba57ece4b486ce67b81a06aee28e4a87146"
         }
       }
     }

@@ -391,7 +391,7 @@ describe("darwin-arm64 input refresh (plan phase M; S13)", () => {
 
   test("a newer arm64 kernel ABI moves image and modules together; a new rust-std hash is taken", async () => {
     const { l, d } = locked();
-    const others = ["busybox", "libc6", "libcapNg0", "utilLinux"].map((role) => d.debs[role] as Deb);
+    const others = ["busybox", "libc6", "libcapNg0", "utilLinux", "e2fsprogs", "libext2fs2", "libcomErr2", "libblkid1", "libuuid1"].map((role) => d.debs[role] as Deb);
     const index = ports([...others, ...arm64Kernel("6.8.0-160", "160")], "6.8.0-160", "6.8.0-160.160", channel(d.rustStd.url, sha("7")));
     const r = await refreshDarwinArm64Inputs(l as never, index, fakeVerify);
     expect(l.vm.darwinArm64.debs.kernelImage?.package).toBe("linux-image-6.8.0-160-generic");
@@ -420,7 +420,7 @@ describe("darwin-arm64 input refresh (plan phase M; S13)", () => {
   test("an arm64 deb moving back to a lower version is refused (a replayed older index)", async () => {
     const { l, d, abi, toml } = locked();
     const old = { ...(d.debs.busybox as Deb), version: "1:1.36.1-6ubuntu3", filename: "pool/main/b/busybox/busybox-static_1.36.1-6ubuntu3_arm64.deb" };
-    const rest = ["kernelImage", "kernelModules", "libc6", "libcapNg0", "utilLinux"].map((role) => d.debs[role] as Deb);
+    const rest = ["kernelImage", "kernelModules", "libc6", "libcapNg0", "utilLinux", "e2fsprogs", "libext2fs2", "libcomErr2", "libblkid1", "libuuid1"].map((role) => d.debs[role] as Deb);
     const f = ports([...rest, old], abi, d.debs.kernelImage?.version as string, toml);
     await expect(refreshDarwinArm64Inputs(l as never, f, fakeVerify)).rejects.toThrow(/would move back .*refusing/);
     expect(l).toEqual(dlock());

@@ -83,8 +83,8 @@ export async function convertVmAgentImage(context: RuntimeContext, imageId: stri
     folders: projectdVmFolders(paths),
     parts: locateVmParts(VM_PARTS_MANIFEST, process.execPath),
     // Linux checks KVM before the cache lookup, as before; macOS has no KVM and
-    // refuses a conversion (convertImage), so a cached disk is all it can use.
-    accel: process.platform === "darwin" ? () => chooseAccelerator({ env: {}, canOpenKvm: () => canOpenKvmDevice() }) : chooseAccelerator({ env: {}, canOpenKvm: () => canOpenKvmDevice() }),
+    // rf-vz takes no accelerator.
+    ...(process.platform === "darwin" ? {} : { accel: chooseAccelerator({ env: {}, canOpenKvm: () => canOpenKvmDevice() }) }),
   });
 }
 

@@ -276,7 +276,8 @@ describe("parts Dockerfile (review S6)", () => {
   test("only the vendor stage runs with network; every other RUN has --network=none", () => {
     expect(stages.map((s) => s.name)).toEqual([
       "vendor", "rust", "assemble", "parts",
-      "rust-arm64", "proxy-tree-darwin-arm64", "proxy-check-darwin-arm64", "assemble-darwin-arm64", "parts-darwin-arm64",
+      "rust-arm64", "proxy-tree-darwin-arm64", "proxy-check-darwin-arm64",
+      "converter-tree-darwin-arm64", "converter-check-darwin-arm64", "assemble-darwin-arm64", "parts-darwin-arm64",
     ]);
     const vendor = stages.find((s) => s.name === "vendor");
     expect(vendor?.runs).toEqual(["RUN cargo vendor --locked --versioned-dirs /vendor > /cargo-vendor.toml"]);
@@ -586,15 +587,68 @@ describe("darwin-arm64 guest parts (plan phase M, M0; spec §18, D22)", () => {
     return stage.runs;
   };
 
-  test("the arm64 initramfs trees are the linux-x64 recipes byte for byte: same files, same reproducible cpio rules", () => {
+  test("the arm64 agent initramfs is the linux-x64 recipe byte for byte; the converter's cpio step is the same reproducible rule", () => {
     const linux = stageLines("assemble");
     const darwin = stageLines("assemble-darwin-arm64");
-    for (const out of ["/parts/agent-initrd.cpio.gz", "/parts/converter-initrd.cpio.gz"]) {
-      const a = linux.find((r) => r.includes(`> ${out}`));
-      const b = darwin.find((r) => r.includes(`> ${out}`));
-      expect(a).toBeDefined();
-      expect(b).toBe(a);
+    const out = (lines: readonly string[], file: string) => lines.find((r) => r.includes(`> ${file}`)) as string;
+    expect(out(linux, "/parts/agent-initrd.cpio.gz")).toBeDefined();
+    expect(out(darwin, "/parts/agent-initrd.cpio.gz")).toBe(out(linux, "/parts/agent-initrd.cpio.gz"));
+    // The converter: from the touch to the gzip, the same rule (the darwin tree is built and checked in its own stages).
+    const cpio = (run: string) => run.slice(run.indexOf('find "$T" -exec touch -h -d @0 {} +'));
+    expect(cpio(out(darwin, "/parts/converter-initrd.cpio.gz"))).toBe(cpio(out(linux, "/parts/converter-initrd.cpio.gz")));
+    expect(cpio(out(linux, "/parts/converter-initrd.cpio.gz"))).toMatch(/cpio -o -H newc --reproducible --owner=0:0 --quiet.*gzip -9 -n > \/parts\/converter-initrd\.cpio\.gz/);
+  });
+
+  test("the darwin-arm64 converter tree: the linux-x64 files plus Ubuntu's mke2fs, its mke2fs.conf and the glibc libraries it links; offline; linux-x64 ships no mke2fs", () => {
+    const tree = runOf("converter-tree-darwin-arm64", "/conv-tree");
+    expect(tree).toMatch(/^RUN --network=none /);
+    for (const step of [
+      'install -m 0755 /x/busybox/usr/bin/busybox "$T/bin/busybox"',
+      'install -m 0755 /rust/vsockbridge "$T/rf/vsockbridge"',
+      'install -m 0755 /initramfs/converter/init "$T/init"',
+    ]) {
+      expect(stageLines("assemble").join("\n")).toContain(step);
+      expect(tree).toContain(step);
     }
+    expect(tree).toContain('install -m 0755 "${mke2fs}" "$T/sbin/mke2fs"');
+    expect(tree).toContain('install -m 0644 /x/e2fsprogs/etc/mke2fs.conf "$T/etc/mke2fs.conf"');
+    for (const so of ["libext2fs.so.2", "libe2p.so.2", "libcom_err.so.2", "libblkid.so.1", "libuuid.so.1"]) expect(tree).toContain(`:${so}`);
+    expect(tree).toContain('ln -s aarch64-linux-gnu/ld-linux-aarch64.so.1 "$T/usr/lib/ld-linux-aarch64.so.1"');
+    expect(tree).not.toMatch(/x86_64|\/debs\//);
+    // The tree the cpio step packs is the one the check stage passed.
+    const assemble = vmDockerfile.slice(vmDockerfile.indexOf("AS assemble-darwin-arm64\n"), vmDockerfile.indexOf("FROM scratch AS parts-darwin-arm64\n"));
+    expect(assemble).toContain("COPY --from=converter-check-darwin-arm64 /conv-tree/ /conv-tree/");
+    expect(assemble).not.toMatch(/COPY --from=converter-tree-darwin-arm64/);
+    const x64 = joined(vmDockerfile.slice(0, vmDockerfile.indexOf("FROM scratch AS parts\n")));
+    expect(x64.filter((l) => /mke2fs|e2fsprogs/.test(l))).toEqual([]);
+  });
+
+  test("the converter init formats its disk only with rf.format=1, after the lock and before the mount, with the Linux host's mkfs.ext4 options", () => {
+    const init = fs.readFileSync(path.join(repoRoot, "packages/vm-runtime/initramfs/converter/init"), "utf8");
+    const at = (needle: string) => {
+      const i = init.indexOf(needle);
+      expect(i, needle).toBeGreaterThan(-1);
+      return i;
+    };
+    const locked = at('echo "[init] LOCKED"');
+    const format = at('*" rf.format=1 "*) /sbin/mke2fs -q -F -t ext4 -E root_owner=0:0 /dev/vda || bootfail "format output disk" ;;');
+    const mount = at("$B mount -t ext4 -o rw,nosuid,nodev,noexec /dev/vda /out");
+    expect(locked).toBeLessThan(format);
+    expect(format).toBeLessThan(mount);
+    // The only mke2fs call, and the host's own options (image-convert.ts defaultMkfs).
+    expect(init.match(/mke2fs/g)).toHaveLength(2);
+    const host = fs.readFileSync(path.join(repoRoot, "packages/cli/src/vm/image-convert.ts"), "utf8");
+    expect(host).toContain('spawnSync("mkfs.ext4", ["-q", "-F", "-E", "root_owner=0:0", file]');
+  });
+
+  test("the converter check stage refuses a non-AArch64 binary, a missing loader or a missing library before the cpio", () => {
+    const check = runOf("converter-check-darwin-arm64", "readelf");
+    expect(check).toMatch(/^RUN --network=none /);
+    expect(check).toMatch(/for f in sbin\/mke2fs bin\/busybox rf\/vsockbridge \$\(cd "\$T" && ls "\$L"\/\*\.so\*\)/);
+    expect(check).toContain("readelf -hW \"$T/$f\" | grep -q 'Machine: *AArch64' || { echo \"$f is not an AArch64 ELF\" >&2; exit 1; }");
+    expect(check).toContain("needs the loader $interp, which the tree lacks");
+    expect(check).toContain('[ -e "$T/$L/$lib" ] || { echo "$f needs $lib, which the tree lacks" >&2; exit 1; }');
+    expect(check).toMatch(/&& \[ -n "\$\(readelf -lW "\$T\/sbin\/mke2fs"/);
   });
 
   test("the kernel is Ubuntu's arm64 vmlinuz gunzipped and checked for the arm64 Image magic; no rfconfine or virtiofsd", () => {

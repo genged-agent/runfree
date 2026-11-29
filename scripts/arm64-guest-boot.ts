@@ -40,6 +40,7 @@ import { VM_CONTROL_PROTOCOL_VERSION } from "@runfree/runtime-contracts/vm-contr
 
 import { VM_PART_AGENT_INITRD, VM_PART_CONVERTER_INITRD, VM_PART_KERNEL_IMAGE, VM_PART_PROXY_IMAGE } from "../packages/cli/src/vm/assets.ts";
 import { BootConsole } from "../packages/cli/src/vm/console.ts";
+import { CONVERTER_FORMAT_KERNEL_ARG } from "../packages/cli/src/vm/converter-vm.ts";
 import { captureExec } from "../packages/cli/src/vm/exec-client.ts";
 import { HostMux } from "../packages/cli/src/vm/mux.ts";
 import { PROXY_VM_KERNEL_ARG } from "../packages/cli/src/vm/qemu.ts";
@@ -284,6 +285,123 @@ async function bootOne(kind: "converter" | "agent", parts: string, work: string,
   }
 }
 
+/** The file the format proof unpacks and reads back. */
+const FORMAT_PROOF_FILE = "rf-format-proof";
+const FORMAT_PROOF_TEXT = "converted by the guest-formatted disk\n";
+
+/** A one-file tar of FORMAT_PROOF_FILE, made with the host's tar (never parsed here). */
+function formatProofTar(work: string): Buffer {
+  const src = fs.mkdtempSync(path.join(work, "t-"));
+  fs.writeFileSync(path.join(src, FORMAT_PROOF_FILE), FORMAT_PROOF_TEXT);
+  const r = childProcess.spawnSync("tar", ["-C", src, "-cf", "-", FORMAT_PROOF_FILE], { maxBuffer: 1024 * 1024 });
+  fs.rmSync(src, { recursive: true, force: true });
+  if (r.status !== 0) throw new Error(`tar: ${r.stderr.toString("utf8")}`);
+  return r.stdout;
+}
+
+/**
+ * The converter guest's checks with `rf.format=1` (macOS has no mkfs.ext4,
+ * so the guest formats its own output disk; initramfs/converter/init): the
+ * sparse disk is mounted as ext4 at /out with a root-owned root (the Linux
+ * host's `mkfs.ext4 -E root_owner=0:0`), a tar unpacks into it, and sync and
+ * unmount succeed (the converter's finish step). `readBack` instead checks a
+ * second boot without the argument: the init mounts the disk it made and the
+ * unpacked file reads back. Used for the TCG boot here; on the Mac the live
+ * suite drives the same steps through ConverterVm (tests/runtime/vm/mac).
+ */
+export async function converterFormatChecks(o: Readonly<{ dir: string; deadlineMs: number; onViolation(): void; tar?: Buffer; readBack?: boolean }>): Promise<Check[]> {
+  const checks: Check[] = [];
+  const label = o.readBack === true ? "converter read-back" : "converter format";
+  const started = Date.now();
+  const ctl = new HostMux({ path: path.join(o.dir, "ctl"), vm: "converter", port: "rf.ctl", onOpen: (st) => st.destroy(), onViolation: o.onViolation });
+  ctl.start();
+  try {
+    const ready = await Promise.race([ctl.whenReady().then(() => true), delay(Math.max(1000, o.deadlineMs - (Date.now() - started))).then(() => false)]);
+    checks.push({ name: `${label}: host mux synced on rf.ctl`, ok: ready, detail: ready ? "sync echo seen" : "no sync before the deadline" });
+    if (!ready) return checks;
+    const bb = "/bin/busybox";
+    const run = async (argv: readonly string[], stdin?: Buffer) => {
+      const r = await captureExec(ctl.open(MUX_SERVICES.exec), { argv, uid: 0, gid: 0, cwd: "/", env: {} }, { label: `${label} exec`, timeoutMs: 120_000, ...(stdin === undefined ? {} : { stdin }) });
+      return { status: r.status, out: (r.stdout.toString("utf8") + r.stderr.toString("utf8")).trim() };
+    };
+    const one = (text: string) => text.replace(/\n/g, " ");
+    const mount = await run([bb, "sh", "-c", `${bb} grep ' /out ' /proc/mounts | ${bb} cut -d' ' -f3; ${bb} stat -c '%u:%g' /out`]);
+    checks.push({ name: `${label}: the output disk is mounted as ext4 at /out, root folder owned by 0:0`, ok: mount.status === 0 && mount.out === "ext4\n0:0", detail: one(mount.out) });
+    if (o.readBack === true) {
+      const file = await run([bb, "cat", `/out/${FORMAT_PROOF_FILE}`]);
+      checks.push({ name: `${label}: the file unpacked in the first boot reads back`, ok: file.status === 0 && `${file.out}\n` === FORMAT_PROOF_TEXT, detail: one(file.out) });
+      return checks;
+    }
+    const tar = await run([bb, "tar", "-x", "-p", "-f", "-", "-C", "/out"], o.tar);
+    checks.push({ name: `${label}: busybox tar unpacks into the guest-formatted disk`, ok: tar.status === 0, detail: tar.out === "" ? `exit ${tar.status}` : one(tar.out) });
+    const fin = await run([bb, "sh", "-c", `${bb} sync && ${bb} umount /out`]);
+    checks.push({ name: `${label}: sync and unmount (the converter's finish step)`, ok: fin.status === 0, detail: fin.out === "" ? `exit ${fin.status}` : one(fin.out) });
+    return checks;
+  } finally {
+    ctl.close();
+  }
+}
+
+/** One TCG boot of the converter initramfs on `disk`; `body` runs once the first [init] line is LOCKED. */
+async function bootConverterOn(
+  label: string,
+  parts: string,
+  work: string,
+  disk: string,
+  extraKernelArgs: readonly string[],
+  deadlineMs: number,
+  body: (dir: string, left: number, onViolation: () => void) => Promise<Check[]>,
+): Promise<Check[]> {
+  const checks: Check[] = [];
+  const dir = fs.mkdtempSync(path.join(work, "f-"));
+  fs.chmodSync(dir, 0o700);
+  const argv = arm64GuestQemuArgv({ kernel: path.join(parts, VM_PART_KERNEL_IMAGE), initrd: path.join(parts, VM_PART_CONVERTER_INITRD), disk, dir, extraKernelArgs });
+  const consolePath = path.join(dir, "console");
+  const started = Date.now();
+  const child = childProcess.spawn(argv[0] as string, argv.slice(1), { stdio: ["ignore", "pipe", "pipe"] });
+  let exited = false;
+  child.once("close", () => (exited = true));
+  let stderr = "";
+  child.stderr.on("data", (c: Buffer) => (stderr = (stderr + c.toString("utf8")).slice(-2000)));
+  const bootConsole = BootConsole.create(consolePath, () => child.kill("SIGKILL"));
+  child.stdout.on("data", (c: Buffer) => bootConsole.push(c));
+  try {
+    while (bootConsole.proof === "pending" && !exited && Date.now() - started < deadlineMs) await delay(100);
+    checks.push({ name: `${label}: first [init] line is LOCKED`, ok: bootConsole.proof === "locked", detail: `${bootConsole.proofLine ?? "(none)"} after ${((Date.now() - started) / 1000).toFixed(1)} s (TCG)` });
+    if (bootConsole.proof !== "locked") return checks;
+    checks.push(...(await body(dir, Math.max(1000, deadlineMs - (Date.now() - started)), () => child.kill("SIGKILL"))));
+    return checks;
+  } finally {
+    if (!exited) child.kill("SIGKILL");
+    while (!exited) await delay(20);
+    bootConsole.close();
+    if (checks.some((c) => !c.ok)) {
+      const tail = fs.existsSync(consolePath) ? fs.readFileSync(consolePath, "latin1").slice(-1500) : "";
+      console.error(`--- ${label} console tail ---\n${tail}\n--- qemu stderr ---\n${stderr}`);
+    }
+  }
+}
+
+/**
+ * The macOS conversion path under TCG: a sparse 64 MiB file (no host mkfs),
+ * booted with `rf.format=1`; the guest formats, mounts and unpacks into it.
+ * A second boot without the argument mounts the same disk and reads the file
+ * back; `e2fsck -fn` on the host (where it exists) must find it clean.
+ */
+async function bootConverterFormat(parts: string, work: string, deadlineMs: number): Promise<Check[]> {
+  const disk = path.join(fs.mkdtempSync(path.join(work, "d-")), "out.ext4");
+  const fd = fs.openSync(disk, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
+  fs.ftruncateSync(fd, 64 * 1024 * 1024);
+  fs.closeSync(fd);
+  const tar = formatProofTar(work);
+  const checks = await bootConverterOn("converter format", parts, work, disk, [CONVERTER_FORMAT_KERNEL_ARG], deadlineMs, (dir, left, onViolation) => converterFormatChecks({ dir, deadlineMs: left, onViolation, tar }));
+  if (checks.some((c) => !c.ok)) return checks;
+  checks.push(...(await bootConverterOn("converter read-back", parts, work, disk, [], deadlineMs, (dir, left, onViolation) => converterFormatChecks({ dir, deadlineMs: left, onViolation, readBack: true }))));
+  const fsck = childProcess.spawnSync("e2fsck", ["-fn", disk], { encoding: "utf8" });
+  if (fsck.error === undefined) checks.push({ name: "converter format: e2fsck -fn on the host finds the guest-made ext4 clean", ok: fsck.status === 0, detail: `exit ${fsck.status}` });
+  return checks;
+}
+
 /**
  * The host-side checks of a proxy VM that printed `[init] LOCKED` (the
  * arm64 proxy image booted with `rf.role=proxy`, VM-PX-11): the mux on both
@@ -468,6 +586,7 @@ async function main(argv: readonly string[]): Promise<number> {
   const checks: Check[] = [];
   try {
     for (const kind of ["converter", "agent"] as const) checks.push(...(await bootOne(kind, parts, work, deadlineS * 1000)));
+    checks.push(...(await bootConverterFormat(parts, work, deadlineS * 1000)));
     const expected = imageProxyBuild(parts);
     if (expected === undefined) console.log("  (no unsquashfs on this host: the hello build is not compared with the image's binary)");
     checks.push(...(await bootProxy(parts, work, deadlineS * 1000, expected)));

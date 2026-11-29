@@ -51,7 +51,8 @@
 #                             framework's Linux boot loader takes no
 #                             compressed kernel); otherwise unchanged
 #   agent-initrd.cpio.gz      the same tree as linux-x64, arm64 binaries
-#   converter-initrd.cpio.gz  the same tree as linux-x64, arm64 binaries
+#   converter-initrd.cpio.gz  the same tree as linux-x64, arm64 binaries, plus
+#                             mke2fs (the guest formats its own disk on macOS)
 #   proxy.squashfs            the linux-x64 proxy image recipe, arm64 binaries
 #   oauth-blank.ext4          the proxy VM's blank 16 MiB OAuth disk (macOS
 #                             ships no mkfs.ext4), made reproducibly
@@ -284,6 +285,58 @@ RUN --network=none set -eu \
     done \
  && [ -n "$(readelf -lW "$T/app/proxy/runfree-proxy" | sed -n 's/.*Requesting program interpreter: \(.*\)]$/\1/p')" ]
 
+# The darwin-arm64 converter tree: the linux-x64 recipe (init, busybox,
+# vsockbridge) plus Ubuntu's mke2fs, its /etc/mke2fs.conf and the glibc
+# libraries it links, because macOS has no mkfs.ext4 and the guest formats
+# its own output disk (`rf.format=1`, initramfs/converter/init). mke2fs runs
+# before any image byte arrives; the image's own files are never run here.
+# Same loader layout as the arm64 proxy image.
+FROM ${RUNFREE_VM_UBUNTU_IMAGE} AS converter-tree-darwin-arm64
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+COPY debs-arm64/ /debs-arm64/
+COPY --from=rust-arm64 /out/ /rust/
+COPY initramfs/ /initramfs/
+RUN --network=none set -eu \
+ && umask 022 \
+ && for deb in busybox libc6 e2fsprogs libext2fs2 libcomErr2 libblkid1 libuuid1; do \
+      mkdir -p "/x/${deb}" && dpkg-deb -x "/debs-arm64/${deb}.deb" "/x/${deb}"; \
+    done \
+ && T=/conv-tree \
+ && L=usr/lib/aarch64-linux-gnu \
+ && mkdir -p "$T/bin" "$T/rf" "$T/sbin" "$T/etc" "$T/$L" \
+ && ln -s usr/lib "$T/lib" \
+ && install -m 0755 /x/busybox/usr/bin/busybox "$T/bin/busybox" \
+ && install -m 0755 /rust/vsockbridge "$T/rf/vsockbridge" \
+ && install -m 0755 /initramfs/converter/init "$T/init" \
+ && mke2fs="$(find /x/e2fsprogs -path '*/sbin/mke2fs' -type f | head -n 1)" \
+ && test -n "${mke2fs}" \
+ && install -m 0755 "${mke2fs}" "$T/sbin/mke2fs" \
+ && install -m 0644 /x/e2fsprogs/etc/mke2fs.conf "$T/etc/mke2fs.conf" \
+ && install -m 0755 "/x/libc6/${L}/ld-linux-aarch64.so.1" "$T/${L}/ld-linux-aarch64.so.1" \
+ && ln -s aarch64-linux-gnu/ld-linux-aarch64.so.1 "$T/usr/lib/ld-linux-aarch64.so.1" \
+ && install -m 0644 "$(readlink -f "/x/libc6/${L}/libc.so.6")" "$T/${L}/libc.so.6" \
+ && for pair in libext2fs2:libext2fs.so.2 libext2fs2:libe2p.so.2 libcomErr2:libcom_err.so.2 libblkid1:libblkid.so.1 libuuid1:libuuid.so.1; do \
+      deb="${pair%%:*}"; so="${pair#*:}"; \
+      install -m 0644 "$(readlink -f "/x/${deb}/${L}/${so}")" "$T/${L}/${so}"; \
+    done
+
+# The converter tree is checked like the proxy tree: every ELF is AArch64 and
+# its loader and NEEDED libraries are in the tree; mke2fs is glibc-linked.
+FROM ${RUNFREE_VM_RUST_IMAGE} AS converter-check-darwin-arm64
+COPY --from=converter-tree-darwin-arm64 /conv-tree/ /conv-tree/
+RUN --network=none set -eu \
+ && T=/conv-tree \
+ && L=usr/lib/aarch64-linux-gnu \
+ && for f in sbin/mke2fs bin/busybox rf/vsockbridge $(cd "$T" && ls "$L"/*.so*); do \
+      readelf -hW "$T/$f" | grep -q 'Machine: *AArch64' || { echo "$f is not an AArch64 ELF" >&2; exit 1; }; \
+      interp="$(readelf -lW "$T/$f" | sed -n 's/.*Requesting program interpreter: \(.*\)]$/\1/p')"; \
+      if [ -n "$interp" ] && [ ! -e "$T$interp" ]; then echo "$f needs the loader $interp, which the tree lacks" >&2; exit 1; fi; \
+      for lib in $(readelf -dW "$T/$f" | sed -n 's/.*(NEEDED).*\[\(.*\)\]$/\1/p'); do \
+        [ -e "$T/$L/$lib" ] || { echo "$f needs $lib, which the tree lacks" >&2; exit 1; }; \
+      done; \
+    done \
+ && [ -n "$(readelf -lW "$T/sbin/mke2fs" | sed -n 's/.*Requesting program interpreter: \(.*\)]$/\1/p')" ]
+
 FROM ${RUNFREE_VM_UBUNTU_IMAGE} AS assemble-darwin-arm64
 ARG RUNFREE_VM_KERNEL_RELEASE
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
@@ -299,7 +352,7 @@ RUN --network=none set -eu \
  && cpio --version >/dev/null \
  && zstd --version >/dev/null \
  && mksquashfs -version >/dev/null \
- && for deb in kernelImage kernelModules busybox libc6 libcapNg0 utilLinux; do \
+ && for deb in kernelImage kernelModules busybox libc6 libcapNg0 utilLinux e2fsprogs libext2fs2 libcomErr2 libblkid1 libuuid1; do \
       mkdir -p "/x/${deb}" && dpkg-deb -x "/debs-arm64/${deb}.deb" "/x/${deb}"; \
     done
 
@@ -318,7 +371,7 @@ RUN --network=none set -eu \
  && test "$(dd if="$P/Image" bs=1 skip=56 count=4 2>/dev/null)" = "ARMd" \
  && chmod 0644 "$P/Image" \
  && test "$(od -An -tx1 -j18 -N2 /x/busybox/usr/bin/busybox | tr -d ' \n')" = "b700" \
- && for pkg in kernelImage:linux-image busybox:busybox-static libc6:libc6 libcapNg0:libcap-ng0 utilLinux:util-linux; do \
+ && for pkg in kernelImage:linux-image busybox:busybox-static libc6:libc6 libcapNg0:libcap-ng0 utilLinux:util-linux e2fsprogs:e2fsprogs libext2fs2:libext2fs2t64 libcomErr2:libcom-err2 libblkid1:libblkid1 libuuid1:libuuid1; do \
       deb="${pkg%%:*}"; name="${pkg#*:}"; \
       copyright="$(find "/x/${deb}/usr/share/doc" -name copyright -type f | LC_ALL=C sort | head -n 1)"; \
       test -n "${copyright}" || { echo "no copyright file in ${deb}" >&2; exit 1; }; \
@@ -344,15 +397,13 @@ RUN --network=none set -eu \
     | gzip -9 -n > /parts/agent-initrd.cpio.gz \
  && chmod 0644 /parts/agent-initrd.cpio.gz
 
-# The converter initramfs: the linux-x64 recipe with the arm64 binaries.
+# The converter initramfs: the tree `converter-check-darwin-arm64` passed
+# (the linux-x64 recipe with the arm64 binaries, plus mke2fs), with the same
+# reproducible cpio rules.
+COPY --from=converter-check-darwin-arm64 /conv-tree/ /conv-tree/
 RUN --network=none set -eu \
- && umask 022 \
  && T=/conv-tree \
- && mkdir -p "$T/bin" "$T/rf" \
- && install -m 0755 /x/busybox/usr/bin/busybox "$T/bin/busybox" \
- && install -m 0755 /rust/vsockbridge "$T/rf/vsockbridge" \
- && install -m 0755 /initramfs/converter/init "$T/init" \
- && chmod 0755 "$T" "$T/bin" "$T/rf" \
+ && chmod 0755 "$T" "$T/bin" "$T/rf" "$T/sbin" "$T/etc" \
  && find "$T" -exec touch -h -d @0 {} + \
  && (cd "$T" && find . -mindepth 1 -printf '%P\n' | LC_ALL=C sort \
       | cpio -o -H newc --reproducible --owner=0:0 --quiet) \

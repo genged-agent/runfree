@@ -402,6 +402,11 @@ export async function refreshDarwinArm64Inputs(
     libc6: pick("libc6", "libc6"),
     libcapNg0: pick("libcapNg0", "libcap-ng0"),
     utilLinux: pick("utilLinux", "util-linux"),
+    e2fsprogs: pick("e2fsprogs", "e2fsprogs"),
+    libext2fs2: pick("libext2fs2", "libext2fs2t64"),
+    libcomErr2: pick("libcomErr2", "libcom-err2"),
+    libblkid1: pick("libblkid1", "libblkid1"),
+    libuuid1: pick("libuuid1", "libuuid1"),
   };
   if (debs.kernelImage.version !== debs.kernelModules.version) throw new Error(`arm64 kernel image ${debs.kernelImage.version} and modules ${debs.kernelModules.version} differ in the index`);
   const was = lock.vm[DARWIN_ARM64_KEY];

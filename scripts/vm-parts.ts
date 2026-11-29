@@ -200,20 +200,52 @@ export const VM_UBUNTU_PORTS_ARCHIVE = "https://ports.ubuntu.com/ubuntu-ports";
 export const DARWIN_ARM64_RUST_TARGET = "aarch64-unknown-linux-musl";
 /**
  * The arm64 debs. libc6, libcap-ng0 and util-linux (for `setpriv`) go into
- * the arm64 proxy image only, as their amd64 twins do on linux-x64.
+ * the arm64 proxy image, as their amd64 twins do on linux-x64. e2fsprogs
+ * (`mke2fs` and its `/etc/mke2fs.conf`) with its libraries (libext2fs2t64,
+ * libcom-err2, libblkid1, libuuid1) and libc6 go into the darwin-arm64
+ * converter initramfs only: macOS has no mkfs.ext4, so the converter guest
+ * formats its own output disk (`rf.format=1`, initramfs/converter/init).
  */
-export const DARWIN_ARM64_DEB_ROLES = ["kernelImage", "kernelModules", "busybox", "libc6", "libcapNg0", "utilLinux"] as const;
+export const DARWIN_ARM64_DEB_ROLES = [
+  "kernelImage",
+  "kernelModules",
+  "busybox",
+  "libc6",
+  "libcapNg0",
+  "utilLinux",
+  "e2fsprogs",
+  "libext2fs2",
+  "libcomErr2",
+  "libblkid1",
+  "libuuid1",
+] as const;
 export type DarwinArm64DebRole = (typeof DARWIN_ARM64_DEB_ROLES)[number];
 /** Build tools from the linux-x64 inputs the darwin-arm64 build runs on its amd64 builder. */
 export const DARWIN_ARM64_TOOL_ROLES = ["cpio", "zstd", "squashfsTools", "liblzo2"] as const satisfies readonly VmDebRole[];
 /** The packages whose bytes ship in a darwin-arm64 part (D35 source assets from the cutover release on). */
-export const DARWIN_ARM64_SHIPPED_PACKAGE_ROLES = ["kernelImage", "busybox", "libc6", "libcapNg0", "utilLinux"] as const satisfies readonly DarwinArm64DebRole[];
+export const DARWIN_ARM64_SHIPPED_PACKAGE_ROLES = [
+  "kernelImage",
+  "busybox",
+  "libc6",
+  "libcapNg0",
+  "utilLinux",
+  "e2fsprogs",
+  "libext2fs2",
+  "libcomErr2",
+  "libblkid1",
+  "libuuid1",
+] as const satisfies readonly DarwinArm64DebRole[];
 /** Fixed package per arm64 role; the kernel roles follow the kernel ABI. */
 const DARWIN_ARM64_FIXED_PACKAGE: Partial<Record<DarwinArm64DebRole, string>> = {
   busybox: "busybox-static",
   libc6: "libc6",
   libcapNg0: "libcap-ng0",
   utilLinux: "util-linux",
+  e2fsprogs: "e2fsprogs",
+  libext2fs2: "libext2fs2t64",
+  libcomErr2: "libcom-err2",
+  libblkid1: "libblkid1",
+  libuuid1: "libuuid1",
 };
 
 export type RustStd = Readonly<{ target: string; version: string; url: string; sha256: string }>;

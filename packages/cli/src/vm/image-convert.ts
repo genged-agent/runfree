@@ -14,8 +14,10 @@
 //      then free disk must be at least size × 2 + 1 GiB (VM-IC-4). A refusal
 //      leaves no VM and no file.
 //   5. `.convert-<id>.pid` (owner record), an empty ext4 under the temp name
-//      `.convert-<id>.ext4` (`mkfs.ext4`), and a container created from the
-//      image ID (`docker create`, never started; its image is checked)
+//      `.convert-<id>.ext4` (`mkfs.ext4`; macOS has none, so there the file
+//      stays sparse and the converter guest formats it, `rf.format=1`), and a
+//      container created from the image ID (`docker create`, never started;
+//      its image is checked)
 //   6. the converter VM (converter-vm.ts) extracts `docker export` into the
 //      disk; sync; unmount; stop
 //   7. write the config to `<hex>.config.json`, then rename the temp disk to
@@ -291,8 +293,11 @@ export type ImageConvertOptions = Readonly<{
   imageId: string;
   folders: VmFolders;
   parts: VmParts;
-  /** A function is called only when a converter VM boots (macOS refuses first, below). */
-  accel: VmAccelerator | (() => VmAccelerator);
+  /**
+   * QEMU's accelerator (Linux); a function is called only when a converter
+   * VM boots. Absent on macOS: rf-vz takes none.
+   */
+  accel?: VmAccelerator | (() => VmAccelerator);
   timeLimitMs?: number;
 }>;
 
@@ -314,14 +319,8 @@ export async function convertImage(o: ImageConvertOptions, deps: ImageConvertDep
     const cachedConfig = readImageConfig(configFile, o.imageId);
     if (cachedConfig !== undefined) return { disk: target, converted: false, config: cachedConfig };
   }
-  if ((deps.platform ?? process.platform) === "darwin") {
-    // Plan phase M, M1: the converter VM boots through QEMU and its output disk
-    // is formatted by the host's mkfs.ext4; neither exists on macOS yet. Refused
-    // before any reclaim, file, container or process.
-    refuse(
-      `converting the project image into a VM disk is not built for macOS yet (the converter VM and its ext4 output disk are Linux only). Unset RUNFREE_BACKEND or set RUNFREE_BACKEND=docker to use the Docker backend.`,
-    );
-  }
+  // macOS has no mkfs.ext4: the converter guest formats the sparse file (step 5).
+  const formatInGuest = (deps.platform ?? process.platform) === "darwin";
   reclaimStaleConversions(o.folders, deps);
   reclaimConverterContainers(deps);
 
@@ -356,12 +355,13 @@ export async function convertImage(o: ImageConvertOptions, deps: ImageConvertDep
 
   const work = async (): Promise<void> => {
     createSparse(temp, outputDiskBytes(image.size));
-    deps.mkfs(temp);
+    if (!formatInGuest) deps.mkfs(temp);
     containerId = deps.docker.createContainer(o.imageId, converterOwner(deps.pid, startTime));
     const from = deps.docker.containerImage(containerId);
     if (from !== o.imageId) refuse(`the export container was created from ${JSON.stringify(from)}, not ${o.imageId}`);
     if (timedOut) return;
-    vm = await deps.bootConverter({ folders: o.folders, parts: o.parts, accel: typeof o.accel === "function" ? o.accel() : o.accel, disk: temp, id, consolePath });
+    const accel = typeof o.accel === "function" ? o.accel() : o.accel;
+    vm = await deps.bootConverter({ folders: o.folders, parts: o.parts, ...(accel === undefined ? {} : { accel }), disk: temp, id, consolePath, ...(formatInGuest ? { formatInGuest } : {}) });
     if (timedOut) return;
     exported = deps.docker.exportContainer(containerId);
     const r = await vm.extract(exported.stream);

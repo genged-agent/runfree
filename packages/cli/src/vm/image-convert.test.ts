@@ -202,15 +202,40 @@ describe("image config (VM-EX-5)", () => {
   });
 });
 
-describe("macOS (plan phase M, M1)", () => {
-  test("a conversion is refused before any reclaim, Docker call, file or VM; the message names the Docker backend", async () => {
-    calls = [];
-    await expect(convertImage(opts(), { ...deps(), platform: "darwin" })).rejects.toThrow(/not built for macOS yet.*RUNFREE_BACKEND=docker/);
-    expect(calls).toEqual([]);
-    expect(imagesEntries()).toEqual([]);
+describe("macOS (plan phase M, M1): the converter guest formats its disk", () => {
+  test("no host mkfs: the sparse file of the Linux size goes to the converter with formatInGuest and no accelerator", async () => {
+    const seen: ConverterVmStart[] = [];
+    let asked = 0;
+    const accel = (): "kvm" => {
+      asked += 1;
+      return "kvm";
+    };
+    const { accel: _dropped, ...noAccel } = opts();
+    const darwin = { ...deps({ boot: async (o) => void seen.push(o) }), platform: "darwin" as const };
+    const r = await convertImage(noAccel, darwin);
+    expect(r.converted).toBe(true);
+    expect(calls).not.toContain("mkfs");
+    expect(calls.slice(0, 8)).toEqual(["ps", `inspect ${IMAGE_ID}`, "statfs", `create ${IMAGE_ID}`, "boot", "export", "extract", "finish"]);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]?.formatInGuest).toBe(true);
+    expect(seen[0]).not.toHaveProperty("accel");
+    // The same disk size rule as Linux; the guest formats it.
+    expect(fs.statSync(r.disk).size).toBe(outputDiskBytes(SIZE));
+    // A lazy accelerator passed anyway is asked once at boot and handed on (Linux semantics).
+    seen.length = 0;
+    fs.rmSync(r.disk);
+    await convertImage({ ...opts(), accel }, darwin);
+    expect(asked).toBe(1);
   });
 
-  test("a cached disk is still used, and a lazy accelerator is never asked", async () => {
+  test("Linux keeps the host mkfs and never asks the guest to format", async () => {
+    const seen: ConverterVmStart[] = [];
+    await convertImage(opts(), deps({ boot: async (o) => void seen.push(o) }));
+    expect(calls).toContain("mkfs");
+    expect(seen[0]).not.toHaveProperty("formatInGuest");
+  });
+
+  test("a cached disk is still used on macOS, and a lazy accelerator is never asked", async () => {
     await convertImage(opts(), deps());
     calls = [];
     let asked = 0;
@@ -226,7 +251,7 @@ describe("macOS (plan phase M, M1)", () => {
 
   test("on Linux a lazy accelerator is asked only when the converter boots", async () => {
     let asked = 0;
-    const seen: string[] = [];
+    const seen: (string | undefined)[] = [];
     const accel = (): "kvm" => {
       asked += 1;
       return "kvm";
