@@ -153,18 +153,37 @@ describe("rf-vz lock mode (Lock.swift): the project daemon's lock helper on macO
     expect(lock).toMatch(/S_IFREG/);
   });
 
-  test("lock, then fork the holder, then exec the daemon in this pid; the holder waits on a kqueue NOTE_EXIT of the daemon, or polls getppid", () => {
-    const order = ["flock(fd, LOCK_EX | LOCK_NB)", "let me = getpid()", "switch fork()", "case 0: holdLock(me, fd)", "execv(first, argv)"].map((s) => lock.indexOf(s));
+  test("lock, then spawn the holder, then exec the daemon in this pid; no fork (unavailable in Swift); the holder waits on a kqueue NOTE_EXIT of the daemon, or polls getppid", () => {
+    const order = ["flock(fd, LOCK_EX | LOCK_NB)", "let me = getpid()", "spawnHolder(me, fd, file)", "execv(first, argv)"].map((s) => lock.indexOf(s));
     expect(order.every((i) => i > -1)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
+    expect(lock).not.toMatch(/\bfork\(\)/);
     expect(lock).toMatch(/EVFILT_PROC/);
     expect(lock).toMatch(/NOTE_EXIT/);
     expect(lock).toMatch(/EV_ADD \| EV_ONESHOT/);
     expect(lock).toMatch(/while getppid\(\) == daemon \{ usleep\(200_000\) \}/);
-    // The holder keeps only the lock fd and ends with _exit (no Foundation, no exit handlers).
+    // The holder ends with _exit (no exit handlers) and prints nothing.
     const holder = lock.slice(lock.indexOf("private func holdLock("), lock.indexOf("func lockMode("));
-    expect(holder).toMatch(/if fd != lockFd \{ close\(fd\) \}/);
     expect(holder).toMatch(/_exit\(0\)/);
-    expect(holder).not.toMatch(/fail\(|FileHandle|String\(|print\(/);
+    expect(holder).not.toMatch(/fail\(|FileHandle|print\(/);
+  });
+
+  test("the holder is this binary by its absolute path with the lock as its only fd (fd 3) and an empty environment", () => {
+    expect(lock).toMatch(/CommandLine\.arguments\[0\]\.hasPrefix\("\/"\)/);
+    const spawn = lock.slice(lock.indexOf("private func spawnHolder("), lock.indexOf("private let holderLockFd"));
+    expect(spawn).toMatch(/POSIX_SPAWN_CLOEXEC_DEFAULT/);
+    expect(spawn).toMatch(/posix_spawn_file_actions_adddup2\(&actions, lockFd, holderLockFd\)/);
+    // dup2(3, 3) would keep close-on-exec: fd 3 already is marked inherited instead.
+    expect(spawn).toMatch(/lockFd == holderLockFd\s*\? posix_spawn_file_actions_addinherit_np\(&actions, holderLockFd\)/);
+    expect(spawn).toMatch(/var envp: \[UnsafeMutablePointer<CChar>\?\] = \[nil\]/);
+    expect(spawn).toMatch(/strdup\("lock-holder"\)/);
+    expect(lock).toMatch(/private let holderLockFd: Int32 = 3/);
+    // lock-holder refuses unless fd 3 is a regular file and its parent is the named daemon.
+    const holderMode = lock.slice(lock.indexOf("func lockHolderMode("));
+    expect(holderMode).toMatch(/fstat\(holderLockFd, &st\) == 0, \(st\.st_mode & S_IFMT\) == S_IFREG, getppid\(\) == daemon/);
+    // Dispatched with lock, before the umask and SIGPIPE changes.
+    const dispatch = main.indexOf('if argv.first == "lock-holder" { lockHolderMode(Array(argv.dropFirst())) }');
+    expect(dispatch).toBeGreaterThan(-1);
+    expect(dispatch).toBeLessThan(main.indexOf("umask(0o077)"));
   });
 });

@@ -34,7 +34,7 @@
 // side and exits; it starts no VM.
 //
 // `rf-vz lock` (Lock.swift) is the project daemon's single-instance lock: it
-// takes the flock, forks the holder and execs the daemon; it starts no VM. It
+// takes the flock, spawns the holder (`rf-vz lock-holder`) and execs the daemon; it starts no VM. It
 // runs before the umask and SIGPIPE changes below, so the daemon starts with
 // the caller's.
 
@@ -44,6 +44,7 @@ import Virtualization
 
 let argv = Array(CommandLine.arguments.dropFirst())
 if argv.first == "lock" { lockMode(Array(argv.dropFirst())) }
+if argv.first == "lock-holder" { lockHolderMode(Array(argv.dropFirst())) }
 
 umask(0o077)
 signal(SIGPIPE, SIG_IGN)

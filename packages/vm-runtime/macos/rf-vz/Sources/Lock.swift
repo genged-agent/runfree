@@ -7,8 +7,9 @@
 //
 //   flock(LOCK_EX|LOCK_NB) on an O_CLOEXEC fd of LOCKFILE
 //     busy -> exit 75, CMD never runs
-//     held -> fork a holder (keeps the fd, dies with CMD), exec CMD in this
-//             same pid, so the spawned pid is the daemon's pid
+//     held -> spawn a holder (`rf-vz lock-holder`, keeps the fd, dies with
+//             CMD), exec CMD in this same pid, so the spawned pid is the
+//             daemon's pid and the holder's parent is the daemon
 //
 // The kernel drops the lock when the holder dies, and the holder dies with
 // CMD, so there is no stale-lock step. The lock fd is close-on-exec: CMD and
@@ -25,8 +26,14 @@
 //
 // main.swift dispatches here before its umask and SIGPIPE changes, so CMD
 // starts with the caller's umask and signal dispositions, as under rflock.
-// The holder (the forked child) makes only system calls on values computed
-// before the fork: no allocation, no Foundation.
+//
+// The holder is spawned, not forked: Swift marks fork() unavailable (first
+// Mac compile, db4e970), and a forked Swift child may not safely run Swift
+// code. posix_spawn with POSIX_SPAWN_CLOEXEC_DEFAULT starts this same binary
+// (argv[0], which projectd passes as the verified absolute part path) with
+// exactly one fd, the lock as fd 3 (the dup2 action clears its close-on-exec),
+// every other fd closed by the kernel, and an empty environment. The flock
+// belongs to the shared open file description, so the holder holds it too.
 
 import Darwin
 
@@ -82,25 +89,14 @@ private func openLock(_ file: String) -> Int32 {
 
 /// The holder: keeps only the lock fd (and its kqueue) and waits for CMD, its
 /// parent, to die. Catchable signals are ignored, so only CMD's death or
-/// SIGKILL ends it; exiting drops the lock, never keeps it stale.
-private func holdLock(_ daemon: pid_t, _ lockFd: Int32) -> Never {
+/// SIGKILL ends it; exiting drops the lock, never keeps it stale. It was
+/// spawned with the lock as its only fd (POSIX_SPAWN_CLOEXEC_DEFAULT).
+private func holdLock(_ daemon: pid_t) -> Never {
     // Signals first: CMD runs (and may signal its group) while this sets up.
     var sig: Int32 = 1
     while sig < 32 {
         if sig != SIGKILL && sig != SIGSTOP && sig != SIGCHLD { signal(sig, SIG_IGN) }
         sig += 1
-    }
-    // Close every fd but the lock: the holder must not keep the CLI's pipes
-    // (or anything else CMD inherited) open past CMD's own exit.
-    var lim = rlimit()
-    var maxFd: Int32 = 1 << 20
-    if getrlimit(RLIMIT_NOFILE, &lim) == 0 && lim.rlim_cur != RLIM_INFINITY {
-        maxFd = Int32(min(lim.rlim_cur, rlim_t(1 << 20)))
-    }
-    var fd: Int32 = 0
-    while fd < maxFd {
-        if fd != lockFd { close(fd) }
-        fd += 1
     }
     let kq = kqueue()
     var armed = false
@@ -130,7 +126,8 @@ func lockMode(_ a: [String]) -> Never {
     let cmd = Array(a.dropFirst(2))
     guard let first = cmd.first else { lockRefuse("missing command") }
     guard first.hasPrefix("/") else { lockRefuse("command must be an absolute path: \(first)") }
-    // Everything exec needs, before the lock and the fork.
+    guard CommandLine.arguments[0].hasPrefix("/") else { lockRefuse("rf-vz must be started by its absolute path for lock mode") }
+    // Everything exec needs, before the lock.
     var argv: [UnsafeMutablePointer<CChar>?] = cmd.map { strdup($0) }
     argv.append(nil)
 
@@ -141,12 +138,50 @@ func lockMode(_ a: [String]) -> Never {
         fail("flock \(file): \(String(cString: strerror(e)))")
     }
     let me = getpid()
-    switch fork() {
-    case -1: fail("fork: \(String(cString: strerror(errno)))")
-    case 0: holdLock(me, fd)
-    default: break
-    }
+    spawnHolder(me, fd, file)
     // Lock mode starts the user's own daemon, not a helper: its environment stays.
     execv(first, argv)
     fail("exec \(first): \(String(cString: strerror(errno)))")
+}
+
+/// Spawns `rf-vz lock-holder <daemon pid>` with the lock as its fd 3 and no
+/// other fd. A failed spawn exits nonzero before CMD runs; the lock goes with
+/// this process.
+private func spawnHolder(_ daemon: pid_t, _ lockFd: Int32, _ file: String) {
+    let me = CommandLine.arguments[0]
+    var actions: posix_spawn_file_actions_t?
+    var attr: posix_spawnattr_t?
+    guard posix_spawn_file_actions_init(&actions) == 0, posix_spawnattr_init(&attr) == 0 else {
+        fail("lock \(file): cannot set up the holder spawn")
+    }
+    defer {
+        posix_spawn_file_actions_destroy(&actions)
+        posix_spawnattr_destroy(&attr)
+    }
+    // dup2 onto fd 3 makes an inherited fd without close-on-exec; when the lock
+    // already is fd 3, dup2(3, 3) would leave its close-on-exec set, so it is
+    // marked inherited instead (Apple's addinherit_np, made for CLOEXEC_DEFAULT).
+    let keep = lockFd == holderLockFd
+        ? posix_spawn_file_actions_addinherit_np(&actions, holderLockFd)
+        : posix_spawn_file_actions_adddup2(&actions, lockFd, holderLockFd)
+    guard keep == 0, posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_CLOEXEC_DEFAULT)) == 0
+    else { fail("lock \(file): cannot set up the holder spawn") }
+    var argv: [UnsafeMutablePointer<CChar>?] = [strdup(me), strdup("lock-holder"), strdup(String(daemon)), nil]
+    var envp: [UnsafeMutablePointer<CChar>?] = [nil]
+    var pid: pid_t = 0
+    let r = posix_spawn(&pid, me, &actions, &attr, &argv, &envp)
+    if r != 0 { fail("lock \(file): spawn the holder: \(String(cString: strerror(r)))") }
+}
+
+/// The holder's lock fd number.
+private let holderLockFd: Int32 = 3
+
+/// `rf-vz lock-holder <daemon pid>`: internal to lock mode. Refuses unless fd
+/// 3 is an open regular file and the given pid is this process's parent, so
+/// running it by hand holds nothing.
+func lockHolderMode(_ a: [String]) -> Never {
+    guard a.count == 1, let daemon = pid_t(a[0]), daemon > 1 else { _exit(2) }
+    var st = stat()
+    guard fstat(holderLockFd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, getppid() == daemon else { _exit(2) }
+    holdLock(daemon)
 }
