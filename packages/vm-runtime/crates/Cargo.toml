@@ -4,7 +4,7 @@
 # tests with `--locked`.
 [workspace]
 resolver = "2"
-members = ["rfconfine", "rflock", "vsockbridge"]
+members = ["rfconfine", "vsockbridge"]
 
 [workspace.package]
 edition = "2021"

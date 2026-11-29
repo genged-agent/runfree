@@ -128,3 +128,43 @@ describe("rf-vz release build has no probe mode (S10)", () => {
     expect(release).toMatch(/bin\/release/);
   });
 });
+
+// `rf-vz lock` (Lock.swift) replaces the Rust rflock (user decision
+// 2026-11-29). swiftc does not run here, so this pins the shape the contract
+// rests on; scripts/mac-spike.sh (M1-lock) and the real-rf-vz tests in
+// packages/cli/src/vm/projectd/lock.test.ts prove it on a Mac.
+describe("rf-vz lock mode (Lock.swift): the project daemon's lock helper on macOS", () => {
+  const lock = releaseSwift(fs.readFileSync(path.join(sources, "Lock.swift"), "utf8"));
+  const main = fs.readFileSync(path.join(sources, "main.swift"), "utf8");
+
+  test("in the release build, dispatched before rf-vz's umask and SIGPIPE changes, so the daemon starts with the caller's", () => {
+    expect(lock).toMatch(/func lockMode\(/);
+    const dispatch = main.indexOf('if argv.first == "lock" { lockMode(Array(argv.dropFirst())) }');
+    expect(dispatch).toBeGreaterThan(-1);
+    expect(dispatch).toBeLessThan(main.indexOf("umask(0o077)"));
+    expect(dispatch).toBeLessThan(main.indexOf("signal(SIGPIPE, SIG_IGN)"));
+  });
+
+  test("the lock fd is close-on-exec and opened without following a link; the flock is exclusive and non-blocking; busy exits 75", () => {
+    expect(lock).toMatch(/openat\(dir, name, O_RDWR \| O_CREAT \| O_NOFOLLOW \| O_CLOEXEC \| O_NONBLOCK, 0o600\)/);
+    expect(lock).toMatch(/openat\(dir, d, O_RDONLY \| O_DIRECTORY \| O_NOFOLLOW \| O_CLOEXEC\)/);
+    expect(lock).toMatch(/flock\(fd, LOCK_EX \| LOCK_NB\)/);
+    expect(lock).toMatch(/exitBusy: Int32 = 75/);
+    expect(lock).toMatch(/S_IFREG/);
+  });
+
+  test("lock, then fork the holder, then exec the daemon in this pid; the holder waits on a kqueue NOTE_EXIT of the daemon, or polls getppid", () => {
+    const order = ["flock(fd, LOCK_EX | LOCK_NB)", "let me = getpid()", "switch fork()", "case 0: holdLock(me, fd)", "execv(first, argv)"].map((s) => lock.indexOf(s));
+    expect(order.every((i) => i > -1)).toBe(true);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
+    expect(lock).toMatch(/EVFILT_PROC/);
+    expect(lock).toMatch(/NOTE_EXIT/);
+    expect(lock).toMatch(/EV_ADD \| EV_ONESHOT/);
+    expect(lock).toMatch(/while getppid\(\) == daemon \{ usleep\(200_000\) \}/);
+    // The holder keeps only the lock fd and ends with _exit (no Foundation, no exit handlers).
+    const holder = lock.slice(lock.indexOf("private func holdLock("), lock.indexOf("func lockMode("));
+    expect(holder).toMatch(/if fd != lockFd \{ close\(fd\) \}/);
+    expect(holder).toMatch(/_exit\(0\)/);
+    expect(holder).not.toMatch(/fail\(|FileHandle|String\(|print\(/);
+  });
+});

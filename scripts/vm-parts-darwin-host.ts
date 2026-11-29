@@ -1,23 +1,22 @@
 // The macOS step of the darwin-arm64 VM parts (plan phase M, M1; spec D22,
 // D39, D40). The Linux parts build (`make vm-parts-darwin-arm64`) makes the
-// guest parts and the arm64 proxy image; it cannot make the two host helpers,
-// which need the macOS SDK. This adds them, on an Apple Silicon Mac:
+// guest parts and the arm64 proxy image; it cannot make the host helper,
+// rf-vz, which needs the macOS SDK. This adds it, on an Apple Silicon Mac:
 //
 //   add-helpers <parts-folder> <version>
 //
 //   1. refuses unless this is darwin/arm64 and the folder matches its
-//      SHA256SUMS as the Linux build left it (no rf-vz, no rflock yet; a
-//      folder that already has either is refused, never overwritten)
+//      SHA256SUMS as the Linux build left it (no rf-vz yet; a folder that
+//      already has it is refused, never overwritten)
 //   2. builds the release rf-vz (packages/vm-runtime/macos/rf-vz/build.sh
 //      with RF_VZ_SPIKE=0: no probe mode, review S10), ad-hoc signed with
 //      rf-vz.entitlements (only com.apple.security.virtualization, O9, O10;
-//      Developer ID and notarization are decided before release, D40)
-//   3. builds rflock with `cargo build --release --locked` under the Rust
-//      release the lock pins for the Linux parts (`vm.images.rust`), through
-//      rustup (`rustup run <version>`), so both targets use one Rust
-//   4. refuses either output unless it is a single-architecture arm64 Mach-O
+//      Developer ID and notarization are decided before release, D40).
+//      rf-vz is also the project daemon's lock helper (`rf-vz lock`): no
+//      Rust is built on the Mac (user decision 2026-11-29)
+//   3. refuses the output unless it is a single-architecture arm64 Mach-O
 //      executable
-//   5. copies both into the folder (never over a file), rewrites SHA256SUMS,
+//   4. copies it into the folder (never over a file), rewrites SHA256SUMS,
 //      and checks the folder again as a complete darwin-arm64 folder
 //
 // Then `vm-parts-manifest.ts module <folder> <version> darwin-arm64
@@ -30,8 +29,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { VM_PART_RFLOCK, VM_PART_VZ_LAUNCHER, VM_PARTS_SUMS } from "../packages/cli/src/vm/assets.ts";
-import { checkVmPartsFolder, parseVmPartInputs, recordVmPartsFolder, renderSha256Sums, rustImageVersion } from "./vm-parts.ts";
+import { VM_PART_VZ_LAUNCHER, VM_PARTS_SUMS } from "../packages/cli/src/vm/assets.ts";
+import { checkVmPartsFolder, recordVmPartsFolder, renderSha256Sums } from "./vm-parts.ts";
 
 const repoRoot = path.resolve(new URL("..", import.meta.url).pathname);
 
@@ -45,8 +44,6 @@ export type HostDeps = Readonly<{
   /** A fresh folder for build outputs; removed by the caller. */
   workDir: string;
   repoRoot: string;
-  /** The Rust release (x.y.z) rflock builds with. */
-  rustVersion: string;
   env: NodeJS.ProcessEnv;
 }>;
 
@@ -72,7 +69,7 @@ function runChecked(deps: HostDeps, what: string, command: string, args: readonl
 
 /** The environment the builds see: what the tools need, nothing else (no RF_VZ_SPIKE from the caller). */
 function buildEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const keep = ["PATH", "HOME", "TMPDIR", "DEVELOPER_DIR", "RUSTUP_HOME", "CARGO_HOME"];
+  const keep = ["PATH", "HOME", "TMPDIR", "DEVELOPER_DIR"];
   const out: NodeJS.ProcessEnv = { LC_ALL: "C" };
   for (const key of keep) if (env[key] !== undefined) out[key] = env[key];
   return out;
@@ -81,7 +78,7 @@ function buildEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 export function addHelpers(folder: string, version: string, deps: HostDeps): Readonly<Record<string, string>> {
   if (deps.platform !== "darwin" || deps.arch !== "arm64") throw new Error(`add-helpers runs on an Apple Silicon Mac (darwin/arm64), not ${deps.platform}/${deps.arch}`);
   const before = checkVmPartsFolder(folder, version, "darwin-arm64", { withoutHostBuilt: true });
-  for (const name of [VM_PART_VZ_LAUNCHER, VM_PART_RFLOCK]) {
+  for (const name of [VM_PART_VZ_LAUNCHER]) {
     if (before.parts[name] !== undefined || fs.lstatSync(path.join(folder, name), { throwIfNoEntry: false }) !== undefined) {
       throw new Error(`${folder} already has ${name}; add-helpers never replaces a part (start from the Linux build's folder)`);
     }
@@ -90,14 +87,7 @@ export function addHelpers(folder: string, version: string, deps: HostDeps): Rea
   const vzOut = path.join(deps.workDir, "rf-vz");
   const vzSource = path.join(deps.repoRoot, "packages/vm-runtime/macos/rf-vz");
   runChecked(deps, "rf-vz release build", path.join(vzSource, "build.sh"), [vzOut, path.join(vzSource, "rf-vz.entitlements")], deps.repoRoot, { ...env, RF_VZ_SPIKE: "0" });
-  const crates = path.join(deps.repoRoot, "packages/vm-runtime/crates");
-  const targetDir = path.join(deps.workDir, "cargo");
-  runChecked(deps, `Rust ${deps.rustVersion} toolchain install`, "rustup", ["toolchain", "install", deps.rustVersion, "--profile", "minimal"], crates, env);
-  runChecked(deps, "rflock release build", "rustup", ["run", deps.rustVersion, "cargo", "build", "--release", "--locked", "-p", "rflock", "--target-dir", targetDir], crates, env);
-  const built: Record<string, string> = {
-    [VM_PART_VZ_LAUNCHER]: path.join(vzOut, "rf-vz"),
-    [VM_PART_RFLOCK]: path.join(targetDir, "release/rflock"),
-  };
+  const built: Record<string, string> = { [VM_PART_VZ_LAUNCHER]: path.join(vzOut, "rf-vz") };
   for (const [name, file] of Object.entries(built)) {
     const st = fs.lstatSync(file, { throwIfNoEntry: false });
     if (st === undefined || !st.isFile()) throw new Error(`the ${name} build left no regular file at ${file}`);
@@ -114,7 +104,7 @@ export function addHelpers(folder: string, version: string, deps: HostDeps): Rea
   fs.writeFileSync(tmp, renderSha256Sums(complete), { mode: 0o644, flag: "wx" });
   fs.renameSync(tmp, sums);
   const checked = checkVmPartsFolder(folder, version, "darwin-arm64");
-  return { [VM_PART_VZ_LAUNCHER]: checked.parts[VM_PART_VZ_LAUNCHER] as string, [VM_PART_RFLOCK]: checked.parts[VM_PART_RFLOCK] as string };
+  return { [VM_PART_VZ_LAUNCHER]: checked.parts[VM_PART_VZ_LAUNCHER] as string };
 }
 
 const defaultRun: Run = (command, args, options) => {
@@ -128,7 +118,6 @@ function main(argv: readonly string[]): number {
     console.error("usage: vm-parts-darwin-host.ts add-helpers <darwin-arm64 parts folder> <version>");
     return 2;
   }
-  const inputs = parseVmPartInputs(JSON.parse(fs.readFileSync(path.join(repoRoot, "packages/agent-runtime/runtime-inputs.lock.json"), "utf8")));
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "rf-darwin-host-"));
   try {
     const hashes = addHelpers(path.resolve(folder), version, {
@@ -137,7 +126,6 @@ function main(argv: readonly string[]): number {
       run: defaultRun,
       workDir,
       repoRoot,
-      rustVersion: rustImageVersion(inputs.rustImage),
       env: process.env,
     });
     for (const [name, sha] of Object.entries(hashes)) console.log(`${name}: ${sha}`);

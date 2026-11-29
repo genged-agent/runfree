@@ -10,14 +10,14 @@ set -euo pipefail
 #   scripts/mac-spike.sh run <bundle.tgz> <sha256>
 #                                          on an Apple Silicon Mac, from a repo
 #                                          checkout with `pnpm install` done: builds and
-#                                          signs rf-vz and rflock, boots guests, prints a
+#                                          signs rf-vz, boots guests, prints a
 #                                          PASS/FAIL/INFO summary to paste back
 #
 # Mac prerequisites (official sources only): macOS 13 or later on Apple
 # Silicon (named virtio console ports need 13; 14 or later preferred); the
 # Xcode Command Line Tools (`xcode-select --install`, for swiftc and
-# codesign); Node 24 and pnpm as the repo pins them; Rust from rustup.rs (for
-# rflock). No Homebrew, Docker or mkfs.ext4 needed on the Mac.
+# codesign); Node 24 and pnpm as the repo pins them. No Rust, Homebrew,
+# Docker or mkfs.ext4 needed on the Mac (rf-vz is also the lock helper).
 #
 # What it checks, by M0 item of the plan (each result line names its item):
 #   M0-sign     rf-vz builds, ad-hoc signs with the hardened runtime and its
@@ -37,8 +37,6 @@ set -euo pipefail
 #   M0-stop     SIGTERM stops the VM; SIGKILL of rf-vz leaves no VM process
 #   M0-clone    an APFS clone (`cp -c`) as the per-session disk copy (the
 #               framework has no snapshot layer)
-#   M0-flock    the Rust flock helper: its tests on macOS, busy exit 75,
-#               reclaim when the daemon dies
 #   M0-launchd  rf-vz started by launchd in the user's session boots
 #   M0-sunpath  this user's worst-case VM socket path fits 103 bytes
 #   M1-proxy    the arm64 proxy image boots read-only under the framework
@@ -52,17 +50,21 @@ set -euo pipefail
 #   M1-release  the release build of rf-vz (build.sh without RF_VZ_SPIKE=1)
 #               has no probe mode: `rf-vz probe` is refused as an unknown mode
 #               (review S10); every other variant here is a spike build
+#   M1-lock     `rf-vz lock` (the release build) as the project daemon's
+#               lock helper: busy exit 75, lsof lists the rf-vz holder whose
+#               parent is the daemon, reclaim when the daemon dies
 #
 #   scripts/mac-spike.sh clone             on the Mac: only the M1-clone checks
-#                                          and the real-clone unit test (builds
-#                                          rf-vz; no bundle, no VM). Writes less
+#                                          and the real-clone unit test, plus the
+#                                          M1-lock checks and the real rf-vz lock
+#                                          unit tests (builds rf-vz; no bundle, no
+#                                          VM). Writes less
 #                                          than 100 MB, all in its own /tmp
 #                                          folder, and removes the image files
 #   scripts/mac-spike.sh vm-suite <bundle.tgz> <sha256>
 #                                          on the Mac: completes the bundle's parts
-#                                          with the release rf-vz and rflock
-#                                          (scripts/vm-parts-darwin-host.ts; rustup
-#                                          installs the pinned Rust if missing), then
+#                                          with the release rf-vz
+#                                          (scripts/vm-parts-darwin-host.ts), then
 #                                          make test-runtime-vm-mac against them and
 #                                          the bundle's agent test image; removes the
 #                                          parts copy and image after, keeps the logs
@@ -157,6 +159,39 @@ release_check() {
   else
     note FAIL M1-release "release build: rf-vz probe gave exit ${status}: $(printf '%s' "${out}" | head -n 2 | tr '\n' ' ')"
   fi
+}
+
+lock_checks() {
+  # lock_checks <rf-vz>: the M1-lock item, `rf-vz lock` (Lock.swift) as the
+  # project daemon's lock helper (user decision 2026-11-29: no Rust on the
+  # Mac). Busy exit 75; lsof lists the forked holder, command rf-vz, whose
+  # parent is the daemon (the pid rf-vz lock exec'd); the lock is free again
+  # once the daemon is killed (the holder's kqueue watch).
+  local vz="$1" lock="${W}/projectd.lock" code=0 daemon held out
+  if [ ! -x "${vz}" ]; then
+    note FAIL M1-lock "no rf-vz at ${vz}"
+    return 0
+  fi
+  "${vz}" lock "${lock}" -- /bin/sleep 30 &
+  daemon=$!
+  sleep 1
+  out="$("${vz}" lock "${lock}" -- /usr/bin/true 2>&1)" || code=$?
+  held="$(lsof -F pcR "${lock}" 2>/dev/null | awk '/^p/ {c = ""; r = ""} /^c/ {c = substr($0, 2)} /^R/ {r = substr($0, 2)} /^f/ {print c " " r}' | tr '\n' ';')"
+  note INFO M1-lock "lsof on the lock while held (command parent): ${held}"
+  if [ "${held}" = "rf-vz ${daemon};" ]; then
+    note PASS M1-lock "lsof lists one holder: command rf-vz, parent the daemon (pid ${daemon})"
+  else
+    note FAIL M1-lock "lsof on the held lock gave '${held}', want 'rf-vz ${daemon};'"
+  fi
+  kill -KILL "${daemon}" 2>/dev/null || true
+  wait "${daemon}" 2>/dev/null || true
+  sleep 1
+  if [ "${code}" -eq 75 ] && [ "${out}" = "rf-vz: ${lock} is held by another process" ] && "${vz}" lock "${lock}" -- /usr/bin/true; then
+    note PASS M1-lock "rf-vz lock: second instance exits 75; the lock is free again after the daemon is killed"
+  else
+    note FAIL M1-lock "rf-vz lock: second instance exit ${code} (want 75): ${out}; or no reclaim after the daemon died"
+  fi
+  rm -f "${lock}"
 }
 
 plist() {
@@ -301,7 +336,7 @@ run() {
   [ "$(shasum -a 256 "${tgz}" | cut -d' ' -f1)" = "${want}" ] || die "${tgz} does not have the SHA-256 the bundle step printed"
   [ "$(uname -s)" = Darwin ] || die "run is for the Mac; on Linux use: scripts/mac-spike.sh bundle"
   [ "$(uname -m)" = arm64 ] || die "Apple Silicon only"
-  for command in swiftc codesign plutil pnpm cargo shasum launchctl; do
+  for command in swiftc codesign plutil pnpm shasum launchctl lsof; do
     command -v "${command}" >/dev/null 2>&1 || die "missing ${command}; see the prerequisites at the top of this script"
   done
   local macos major
@@ -449,30 +484,8 @@ run() {
     || note FAIL M0-launchd "launchctl submit failed"
   launchctl remove dev.runfree.spike.vz 2>/dev/null || true
 
-  # The flock helper.
-  if (cd "${repo}/packages/vm-runtime/crates" && cargo test --locked -p rflock) > "${W}/rflock-test.log" 2>&1; then
-    note PASS M0-flock "cargo test -p rflock on macOS: $(grep -c '^test .* ok$' "${W}/rflock-test.log") tests ok (kqueue parent-death path)"
-  else
-    note FAIL M0-flock "cargo test -p rflock failed: $(grep -E 'FAILED|panicked|error' "${W}/rflock-test.log" | head -n 3 | tr '\n' ' ')"
-  fi
-  if (cd "${repo}/packages/vm-runtime/crates" && cargo build --release --locked -p rflock) > "${W}/rflock-build.log" 2>&1; then
-    local lock="${repo}/packages/vm-runtime/crates/target/release/rflock" code=0
-    "${lock}" lock "${W}/projectd.lock" -- /bin/sleep 30 &
-    local holder=$!
-    sleep 1
-    "${lock}" lock "${W}/projectd.lock" -- /usr/bin/true 2>/dev/null || code=$?
-    note INFO M0-flock "lsof on the lock while held: $(lsof -F pc "${W}/projectd.lock" 2>/dev/null | tr '\n' ' ')"
-    kill -KILL "${holder}" 2>/dev/null || true
-    wait "${holder}" 2>/dev/null || true
-    sleep 1
-    if [ "${code}" -eq 75 ] && "${lock}" lock "${W}/projectd.lock" -- /usr/bin/true; then
-      note PASS M0-flock "rflock: second instance exits 75; the lock is free again after the daemon is killed"
-    else
-      note FAIL M0-flock "rflock: second instance exit ${code} (want 75), or no reclaim after the daemon died"
-    fi
-  else
-    note FAIL M0-flock "cargo build -p rflock failed: $(tail -n 3 "${W}/rflock-build.log" | tr '\n' ' ')"
-  fi
+  # The lock helper: rf-vz lock, the release build (release_check made it).
+  lock_checks "${W}/bin/release/rf-vz"
 
   # sun_path budget for this user (spec VM-PD-1a): the longest VM socket path.
   local state="${XDG_STATE_HOME:-${HOME}/.local/state}" longest
@@ -560,7 +573,7 @@ clone_checks() {
 clone_only() {
   [ "$(uname -s)" = Darwin ] || die "clone is for the Mac"
   [ "$(uname -m)" = arm64 ] || die "Apple Silicon only"
-  for command in swiftc codesign plutil pnpm shasum hdiutil mkfile diskutil; do
+  for command in swiftc codesign plutil pnpm shasum hdiutil mkfile diskutil lsof; do
     command -v "${command}" >/dev/null 2>&1 || die "missing ${command}; see the prerequisites at the top of this script"
   done
   W="$(mktemp -d /tmp/rfs.XXXXXX)"
@@ -569,6 +582,13 @@ clone_only() {
   sign_variant plain "${repo}/packages/vm-runtime/macos/rf-vz/rf-vz.entitlements" || { print_summary; exit 1; }
   clone_checks "${W}/bin/plain/rf-vz" "${W}"
   release_check
+  lock_checks "${W}/bin/release/rf-vz"
+  if (cd "${repo}" && RUNFREE_TEST_RF_VZ="${W}/bin/release/rf-vz" pnpm exec vitest run packages/cli/src/vm/projectd/lock.test.ts -t "this Mac: the real rf-vz lock") > "${W}/vitest-lock.log" 2>&1 \
+    && grep -Eq 'Tests +2 passed' "${W}/vitest-lock.log"; then
+    note PASS M1-lock "unit tests with the real rf-vz lock: $(grep -E 'Tests ' "${W}/vitest-lock.log" | tr -s ' ')"
+  else
+    note FAIL M1-lock "unit tests with the real rf-vz lock: $(grep -E 'Tests |×|Error' "${W}/vitest-lock.log" | head -n 3 | tr -s ' ' | tr '\n' ' ')"
+  fi
   if (cd "${repo}" && RUNFREE_TEST_RF_VZ="${W}/bin/plain/rf-vz" pnpm exec vitest run packages/cli/src/vm/vz-launcher.test.ts -t "a real APFS clone") > "${W}/vitest-clone.log" 2>&1 \
     && grep -Eq 'Tests +1 passed' "${W}/vitest-clone.log"; then
     note PASS M1-clone "unit test with the real rf-vz: $(grep -E 'Tests ' "${W}/vitest-clone.log" | tr -s ' ')"
@@ -580,12 +600,12 @@ clone_only() {
 
 vm_suite() {
   # vm_suite <bundle.tgz> <sha256>: the macOS VM suite (make test-runtime-vm-mac)
-  # against this bundle's parts, completed here with the release rf-vz and rflock.
+  # against this bundle's parts, completed here with the release rf-vz.
   local tgz="${1:?usage: mac-spike.sh vm-suite <bundle.tgz> <sha256 the bundle step printed>}"
   local want="${2:?usage: mac-spike.sh vm-suite <bundle.tgz> <sha256 the bundle step printed>}"
   [ "$(uname -s)" = Darwin ] || die "vm-suite is for the Mac"
   [ "$(uname -m)" = arm64 ] || die "Apple Silicon only"
-  for command in swiftc codesign plutil pnpm rustup shasum; do
+  for command in swiftc codesign plutil pnpm shasum; do
     command -v "${command}" >/dev/null 2>&1 || die "missing ${command}; see the prerequisites at the top of this script"
   done
   [ "$(shasum -a 256 "${tgz}" | cut -d' ' -f1)" = "${want}" ] || die "${tgz} does not have the SHA-256 the bundle step printed"
@@ -603,7 +623,7 @@ vm_suite() {
   mkdir -p "$(dirname "${parts}")"
   cp -c -R "${B}/parts" "${parts}"
   if (cd "${repo}" && pnpm exec tsx scripts/vm-parts-darwin-host.ts add-helpers "${parts}" "${version}") > "${W}/add-helpers.log" 2>&1; then
-    note PASS M1-vm "release rf-vz and rflock built and added; the folder is a complete darwin-arm64 parts folder"
+    note PASS M1-vm "release rf-vz built and added; the folder is a complete darwin-arm64 parts folder"
   else
     note FAIL M1-vm "add-helpers failed: $(tail -n 3 "${W}/add-helpers.log" | tr '\n' ' ')"
     print_summary

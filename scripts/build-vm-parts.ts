@@ -31,7 +31,7 @@
 // parts instead, from `vm.darwinArm64` in the lock: the
 // `parts-darwin-arm64` stage, into dist/vm-parts-darwin-arm64/ by default.
 // It never writes the compiled-in manifest module: its folder still lacks
-// the Mac-built rf-vz and rflock, which scripts/vm-parts-darwin-host.ts adds
+// the Mac-built rf-vz, which scripts/vm-parts-darwin-host.ts adds
 // on a Mac before `vm-parts-manifest.ts module <folder> <version>
 // darwin-arm64 --proxy-build <label>` writes it. Both builds write the proxy
 // binary's label to `proxy-build` beside `libexec/`. Its proxy binary is the same
@@ -473,7 +473,7 @@ async function buildDarwinArm64(out: string, reproducible: boolean, version: str
     if (result.error) throw result.error;
     if (result.status !== 0) throw new Error(`docker build of the darwin-arm64 VM parts failed (exit ${result.status})`);
     childProcess.execFileSync("chmod", ["-R", "go-w", dir]);
-    // rf-vz and rflock are added on a Mac (scripts/vm-parts-darwin-host.ts).
+    // rf-vz is added on a Mac (scripts/vm-parts-darwin-host.ts).
     const manifest = recordVmPartsFolder(dir, version, "darwin-arm64", { withoutHostBuilt: true });
     fs.writeFileSync(path.join(dir, "SHA256SUMS"), renderSha256Sums(manifest), { mode: 0o644 });
     return { dir, manifest, proxyBinarySha256 };
@@ -501,7 +501,7 @@ async function buildDarwinArm64(out: string, reproducible: boolean, version: str
     fs.writeFileSync(path.join(out, PROXY_BUILD_FILE), `sha256:${first.proxyBinarySha256}\n`, { mode: 0o644 });
     console.log(`darwin-arm64 VM parts for ${version} in ${dest}:\n${sizeReport(dest, first.manifest)}`);
     console.log(`arm64 proxy binary in ${VM_PART_PROXY_IMAGE}: sha256:${first.proxyBinarySha256} (the proxyBuild label a darwin-arm64 manifest carries; also in ${path.join(out, PROXY_BUILD_FILE)})`);
-    console.log("compiled-in manifest not written: a Mac adds rf-vz and rflock first (scripts/vm-parts-darwin-host.ts)");
+    console.log("compiled-in manifest not written: a Mac adds rf-vz first (scripts/vm-parts-darwin-host.ts)");
     return 0;
   } finally {
     fs.rmSync(work, { recursive: true, force: true });

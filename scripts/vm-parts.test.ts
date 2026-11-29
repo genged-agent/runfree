@@ -693,9 +693,8 @@ describe("darwin-arm64 guest parts (plan phase M, M0; spec §18, D22)", () => {
     expect(() => checkVmPartsFolder(dir, "0.7.0")).toThrow(/missing required part rfconfine/);
     // With the helpers it is complete.
     fs.writeFileSync(path.join(dir, "rf-vz"), "vz");
-    fs.writeFileSync(path.join(dir, "rflock"), "lock");
     fs.writeFileSync(path.join(dir, "SHA256SUMS"), renderSha256Sums(recordVmPartsFolder(dir, "0.7.0", "darwin-arm64")));
-    expect(Object.keys(checkVmPartsFolder(dir, "0.7.0", "darwin-arm64").parts)).toEqual(expect.arrayContaining(["rf-vz", "rflock"]));
+    expect(Object.keys(checkVmPartsFolder(dir, "0.7.0", "darwin-arm64").parts)).toEqual(expect.arrayContaining(["rf-vz"]));
     fs.rmSync(path.join(dir, "proxy.squashfs"));
     fs.rmSync(path.join(dir, "SHA256SUMS"));
     expect(() => recordVmPartsFolder(dir, "0.7.0", "darwin-arm64", guest)).toThrow(/missing required part proxy.squashfs/);

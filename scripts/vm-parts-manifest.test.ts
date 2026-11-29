@@ -23,7 +23,7 @@ function darwinFolder(helpers: boolean): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rf-manifest-"));
   dirs.push(dir);
   const files: Record<string, string> = { Image: "k", "agent-initrd.cpio.gz": "a", "converter-initrd.cpio.gz": "c", "proxy.squashfs": "p", "oauth-blank.ext4": "o" };
-  if (helpers) Object.assign(files, { "rf-vz": "vz", rflock: "lock" });
+  if (helpers) Object.assign(files, { "rf-vz": "vz" });
   for (const [n, c] of Object.entries(files)) fs.writeFileSync(path.join(dir, n), c);
   fs.writeFileSync(path.join(dir, "SHA256SUMS"), renderSha256Sums(recordVmPartsFolder(dir, "0.7.0", "darwin-arm64", { withoutHostBuilt: true })));
   return dir;
@@ -53,7 +53,7 @@ describe("vm-parts-manifest.ts", () => {
     const m = moduleManifest(written.get(MANIFEST_MODULE_PATH) as string) as { target: string; proxyBuild: string; parts: Record<string, string> };
     expect(m.target).toBe("darwin-arm64");
     expect(m.proxyBuild).toBe(LABEL);
-    expect(Object.keys(m.parts)).toEqual(expect.arrayContaining(["rf-vz", "rflock"]));
+    expect(Object.keys(m.parts)).toEqual(expect.arrayContaining(["rf-vz"]));
   });
 
   test("the Linux build's darwin-arm64 folder checks only with --without-host-built, and never becomes a module", () => {

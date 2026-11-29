@@ -10,7 +10,7 @@
 // <target> is the release target of the parts (default linux-x64): the
 // module belongs to the binary of that target only (plan phase M seam).
 // `--without-host-built` checks a folder fresh from the Linux parts build,
-// before the target host adds its helpers (darwin-arm64: rf-vz, rflock); a
+// before the target host adds its helpers (darwin-arm64: rf-vz); a
 // module is never written from such a folder. `--proxy-build` is the label of
 // the proxy binary inside the image (OLD-2): the darwin-arm64 build writes it
 // to `proxy-build` beside its `libexec/`.

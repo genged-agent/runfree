@@ -64,7 +64,7 @@ export class MacVmFixture {
     const parts = path.join(prefix, "libexec/runfree", version);
     cloneTree(source, parts);
     childProcess.execFileSync("chmod", ["-R", "go-w", prefix]);
-    // The whole folder against its SHA256SUMS, as a complete darwin-arm64 folder (rf-vz and rflock in).
+    // The whole folder against its SHA256SUMS, as a complete darwin-arm64 folder (rf-vz in).
     this.manifest = checkVmPartsFolder(parts, version, "darwin-arm64");
     const stateDir = path.join(root, "state");
     this.paths = projectdPathsForVmDir(stateDir, path.join(stateDir, "vm"));

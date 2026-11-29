@@ -154,7 +154,7 @@ afterEach(() => {
 });
 
 const sha = (s: string): string => createHash("sha256").update(s).digest("hex");
-const FILES: Record<string, string> = { [VM_PART_KERNEL_IMAGE]: "k", [VM_PART_AGENT_INITRD]: "a", "converter-initrd.cpio.gz": "c", "proxy.squashfs": "p", "oauth-blank.ext4": "o", [VM_PART_VZ_LAUNCHER]: "vz", rflock: "lock" };
+const FILES: Record<string, string> = { [VM_PART_KERNEL_IMAGE]: "k", [VM_PART_AGENT_INITRD]: "a", "converter-initrd.cpio.gz": "c", "proxy.squashfs": "p", "oauth-blank.ext4": "o", [VM_PART_VZ_LAUNCHER]: "vz" };
 
 function darwinParts() {
   const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "rf-vz-")));

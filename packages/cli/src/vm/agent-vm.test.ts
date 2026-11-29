@@ -73,7 +73,7 @@ function setup(o: { attach?: AgentVmAttach; socketAppears?: boolean; host?: Agen
   dirs.push(base);
   const prefix = path.join(base, "prefix");
   const assetsRoot = path.join(prefix, "libexec/runfree/0.7.0");
-  const partFiles: Record<string, string> = o.darwin !== undefined ? { Image: "K", "agent-initrd.cpio.gz": "i", "converter-initrd.cpio.gz": "ci", "proxy.squashfs": "px", "oauth-blank.ext4": "ob", "rf-vz": "z", rflock: "fl" } : {
+  const partFiles: Record<string, string> = o.darwin !== undefined ? { Image: "K", "agent-initrd.cpio.gz": "i", "converter-initrd.cpio.gz": "ci", "proxy.squashfs": "px", "oauth-blank.ext4": "ob", "rf-vz": "z" } : {
     vmlinuz: "k",
     "agent-initrd.cpio.gz": "i",
     "converter-initrd.cpio.gz": "ci",

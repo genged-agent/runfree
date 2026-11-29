@@ -23,20 +23,23 @@
 // keeps that safe.
 //
 // macOS (plan phase M seam: "lock.ts hides flock"): `rfconfine` is Linux
-// only, so the darwin lock helper is the `rflock` part (crates/rflock), with
-// the same argv and the same contract (exit 75 when busy, a holder that dies
-// with the daemon, a close-on-exec lock fd). macOS has no `/proc/locks`, and
+// only, so the darwin lock helper is the `rf-vz` part's lock mode
+// (macos/rf-vz/Sources/Lock.swift; user decision 2026-11-29: no Rust on the
+// Mac), with the same argv and the same contract (exit 75 when busy, a holder
+// that dies with the daemon, a close-on-exec lock fd). macOS has no `/proc/locks`, and
 // flock(2) records no owner pid, so the check there (M1) is who has the lock
 // file open, from `lsof`:
 //
-//   daemon pid D (rflock exec'd it)      no fd on the lock (close-on-exec)
-//     └─ holder H, command rflock        the fd that holds the flock
+//   daemon pid D (rf-vz lock exec'd it)  no fd on the lock (close-on-exec)
+//     └─ holder H, command rf-vz         the fd that holds the flock
 //
 //   D holds the lock  <=>  lsof lists H with the lock file open, parent D,
-//                          command rflock
+//                          command rf-vz
 //
 // The daemon's helpers have no fd on the lock (close-on-exec), so no other
-// child of D is listed. Anything `lsof` does not answer cleanly is "unknown":
+// child of D is listed: the VM helpers are rf-vz too (`rf-vz boot`, also
+// children of D), but lsof is asked about the lock file only, and they never
+// open it. Anything `lsof` does not answer cleanly is "unknown":
 // not a holder for the check, and not "released" while `stop --force` waits.
 // When D dies, H is reparented before it exits, so the wait watches H's pid,
 // not H's parent. The darwin VM backend is not reachable yet anyway
@@ -54,15 +57,15 @@ export const PROJECTD_LOCK_BUSY_EXIT = 75;
 
 /**
  * The VM part that takes the lock on each host: `rfconfine` on Linux,
- * `rflock` on macOS. Both run `<helper> lock LOCKFILE -- CMD...`.
+ * `rf-vz` on macOS. Both run `<helper> lock LOCKFILE -- CMD...`.
  */
-export function projectdLockHelperPart(platform: NodeJS.Platform): "rfconfine" | "rflock" {
+export function projectdLockHelperPart(platform: NodeJS.Platform): "rfconfine" | "rf-vz" {
   if (platform === "linux") return "rfconfine";
-  if (platform === "darwin") return "rflock";
+  if (platform === "darwin") return "rf-vz";
   throw new CliError(`refusing to start the project daemon: no lock helper for ${platform}`);
 }
 
-/** `<rfconfine|rflock> lock LOCKFILE -- /ABS/CMD [ARG]...`; `rfconfine` is the verified helper part for this host. */
+/** `<rfconfine|rf-vz> lock LOCKFILE -- /ABS/CMD [ARG]...`; `rfconfine` is the verified helper part for this host. */
 export function projectdLockArgv(o: Readonly<{ rfconfine: string; lockFile: string; command: readonly string[] }>): string[] {
   for (const [label, p] of [["lock helper", o.rfconfine], ["lock file", o.lockFile], ["daemon command", o.command[0] ?? ""]] as const) {
     if (!isNormalizedAbsolute(p)) throw new CliError(`refusing to start the project daemon: ${label} must be an absolute, normalized path: ${JSON.stringify(p)}`);
@@ -174,12 +177,12 @@ export const DEFAULT_LOCK_DEPS: LockDeps = Object.freeze({
   },
 });
 
-/** The lock helper's command name on macOS (the `rflock` part, crates/rflock). */
-const DARWIN_LOCK_HOLDER_COMMAND = "rflock";
+/** The lock holder's command name on macOS: the forked child of `rf-vz lock` (no exec, so its name stays). */
+const DARWIN_LOCK_HOLDER_COMMAND = "rf-vz";
 
 /**
  * The pids that hold `lockFile` for `daemon`. Linux: `daemon` itself, when
- * `/proc/locks` lists its FLOCK on the file's inode. macOS: the `rflock`
+ * `/proc/locks` lists its FLOCK on the file's inode. macOS: the `rf-vz`
  * children of `daemon` that lsof lists with the file open. [] when none do
  * or the lock file is gone (not a regular file); undefined when the host
  * cannot tell (an unreadable `/proc/locks`, an unclean lsof answer, another
@@ -219,7 +222,7 @@ function lockReleased(lockFile: string, daemon: number, holders: readonly number
 
 /**
  * True when `pid` holds the projectd lock on `lockFile`: on Linux a FLOCK by
- * `pid` in `/proc/locks` on the file's inode; on macOS an `rflock` child of
+ * `pid` in `/proc/locks` on the file's inode; on macOS an `rf-vz` child of
  * `pid` that lsof lists with the file open (see the header). False on any
  * other host and whenever the host cannot tell (fail closed).
  */
@@ -228,7 +231,7 @@ export function holdsProjectdLock(lockFile: string, pid: number, deps: LockDeps 
 }
 
 export type HolderCheck =
-  /** `holders`: the pids that hold the lock for it (Linux: the daemon; macOS: its rflock holder). */
+  /** `holders`: the pids that hold the lock for it (Linux: the daemon; macOS: its rf-vz lock holder). */
   | Readonly<{ ok: true; record: PidRecord; holders: readonly number[] }>
   | Readonly<{ ok: false; reason: string }>;
 

@@ -94,8 +94,8 @@ jobs:
 
   # darwin-arm64 VM parts (VM runtime plan phase M, M1; spec D22): the guest
   # parts and the arm64 proxy image from the pinned inputs on Linux (twice,
-  # refused unless byte-identical), then the Mac-built helpers, rf-vz and
-  # rflock (scripts/vm-parts-darwin-host.ts), and the manifest the darwin-arm64
+  # refused unless byte-identical), then the Mac-built helper, rf-vz (also the
+  # lock helper; scripts/vm-parts-darwin-host.ts), and the manifest the darwin-arm64
   # binary would compile in. Until the cutover (spec D33, vm_release_layout in
   # scripts/stage-release-archive.sh) no archive carries them: these jobs check
   # the complete folder and its manifest, then discard both, and publish does
@@ -172,7 +172,7 @@ jobs:
           name: vm-parts-darwin-arm64_${{ needs.resolve.outputs.tag }}
           path: dist/vm-parts-darwin-arm64
 
-      - name: Build rf-vz and rflock and check the complete parts and their manifest
+      - name: Build rf-vz and check the complete parts and their manifest
         env:
           VERSION: ${{ needs.resolve.outputs.version }}
         run: |

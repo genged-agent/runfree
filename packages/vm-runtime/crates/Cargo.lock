@@ -16,13 +16,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rflock"
-version = "0.0.0"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "vsockbridge"
 version = "0.0.0"
 dependencies = [

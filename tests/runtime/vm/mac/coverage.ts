@@ -42,7 +42,7 @@ export const LINUX_VM_FILES_ON_MAC: Readonly<Record<string, string>> = Object.fr
   "tests/runtime/vm/initrd.vm.test.ts": `${QEMU_FIXTURE}; the lock, entropy device and no-network checks of a macOS boot are in ${MAC_AGENT_VM_FILE}`,
   "tests/runtime/vm/lifecycle.vm.test.ts": PROXY_VM,
   "tests/runtime/vm/mux.vm.test.ts": `${QEMU_FIXTURE}; it also needs the x86-64 guest_mux_open tool`,
-  "tests/runtime/vm/projectd.vm.test.ts": `starts projectd under rfconfine lock (Linux); the macOS lock holder (rflock, lsof) has unit tests only, and ${QEMU_FIXTURE}`,
+  "tests/runtime/vm/projectd.vm.test.ts": `starts projectd under rfconfine lock (Linux); the macOS lock holder (rf-vz lock, lsof) has unit tests and a real-rf-vz test in lock.test.ts only, and ${QEMU_FIXTURE}`,
   "tests/runtime/vm/proxy-image.vm.test.ts": PROXY_VM,
   "tests/runtime/vm/proxy-vm.vm.test.ts": PROXY_VM,
   "tests/runtime/vm/root-disk.vm.test.ts": `checks QEMU's snapshot layer in rfconfine's --scratch; on macOS the session disk is an APFS clone, checked in ${MAC_AGENT_VM_FILE}`,

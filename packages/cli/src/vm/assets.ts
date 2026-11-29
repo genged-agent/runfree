@@ -66,13 +66,14 @@ export const VM_PART_KERNEL_IMAGE = "Image";
  */
 export const VM_PART_OAUTH_BLANK = "oauth-blank.ext4";
 /**
- * darwin-arm64 host helpers, built and signed on a Mac (phase M): the Swift
- * Virtualization.framework launcher and the `flock(2)` lock helper. Required
- * in a darwin-arm64 manifest; the Linux parts build cannot make them, so a
- * macOS step adds them to its guest parts (scripts/vm-parts-darwin-host.ts).
+ * The darwin-arm64 host helper, built and signed on a Mac (phase M): the
+ * Swift Virtualization.framework launcher, which is also the project
+ * daemon's `flock(2)` lock helper (`rf-vz lock`; user decision 2026-11-29,
+ * no Rust on the Mac). Required in a darwin-arm64 manifest; the Linux parts
+ * build cannot make it, so a macOS step adds it to its guest parts
+ * (scripts/vm-parts-darwin-host.ts).
  */
 export const VM_PART_VZ_LAUNCHER = "rf-vz";
-export const VM_PART_RFLOCK = "rflock";
 /** Every linux-x64 manifest must hold these; the build refuses a parts folder without them. */
 export const VM_REQUIRED_PARTS: readonly string[] = Object.freeze([
   VM_PART_RFCONFINE,
@@ -90,13 +91,13 @@ export const VM_REQUIRED_PARTS: readonly string[] = Object.freeze([
  */
 export const VM_HOST_BUILT_PARTS_BY_TARGET: Readonly<Record<VmPartsTarget, readonly string[]>> = Object.freeze({
   "linux-x64": Object.freeze([]),
-  "darwin-arm64": Object.freeze([VM_PART_VZ_LAUNCHER, VM_PART_RFLOCK]),
+  "darwin-arm64": Object.freeze([VM_PART_VZ_LAUNCHER]),
 });
 /**
  * The required parts of each target. darwin-arm64 has no `rfconfine` (no
  * sandbox for rf-vz, spec O9) and no `virtiofsd` (the framework serves
  * virtiofs itself); its proxy image carries the arm64 proxy binary, and its
- * host helpers come from the macOS step.
+ * host helper comes from the macOS step.
  */
 export const VM_REQUIRED_PARTS_BY_TARGET: Readonly<Record<VmPartsTarget, readonly string[]>> = Object.freeze({
   "linux-x64": VM_REQUIRED_PARTS,

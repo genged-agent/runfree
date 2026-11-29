@@ -32,16 +32,23 @@
 //
 // `rf-vz clone` (Clone.swift) makes a session disk's APFS clone for the host
 // side and exits; it starts no VM.
+//
+// `rf-vz lock` (Lock.swift) is the project daemon's single-instance lock: it
+// takes the flock, forks the holder and execs the daemon; it starts no VM. It
+// runs before the umask and SIGPIPE changes below, so the daemon starts with
+// the caller's.
 
 import Darwin
 import Foundation
 import Virtualization
 
+let argv = Array(CommandLine.arguments.dropFirst())
+if argv.first == "lock" { lockMode(Array(argv.dropFirst())) }
+
 umask(0o077)
 signal(SIGPIPE, SIG_IGN)
 
-let argv = Array(CommandLine.arguments.dropFirst())
-guard let mode = argv.first else { fail("usage: rf-vz boot ... | rf-vz clone <source> <target>") }
+guard let mode = argv.first else { fail("usage: rf-vz boot ... | rf-vz clone <source> <target> | rf-vz lock <file> -- <command>...") }
 switch mode {
 case "boot": break
 case "clone": clone(Array(argv.dropFirst()))

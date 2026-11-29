@@ -17,7 +17,6 @@ import {
   VM_PART_OAUTH_BLANK,
   VM_PART_PROXY_IMAGE,
   VM_PART_RFCONFINE,
-  VM_PART_RFLOCK,
   VM_PART_VIRTIOFSD,
   VM_PART_VZ_LAUNCHER,
   VM_HOST_BUILT_PARTS_BY_TARGET,
@@ -257,7 +256,7 @@ describe("VM parts manifest shape", () => {
     expect(() => parseVmPartsManifest(m, "parts-manifest.json")).toThrow(message);
   });
 
-  test("darwin-arm64 (plan phase M): the guest parts, the arm64 proxy image and the Mac helpers are required; no rfconfine or virtiofsd", () => {
+  test("darwin-arm64 (plan phase M): the guest parts, the arm64 proxy image and the Mac helper (rf-vz, also the lock helper) are required; no rfconfine or virtiofsd", () => {
     const guest = {
       Image: sha("arm64 kernel"),
       "agent-initrd.cpio.gz": sha("a"),
@@ -266,7 +265,7 @@ describe("VM parts manifest shape", () => {
       "oauth-blank.ext4": sha("o"),
       "licenses/linux-image.copyright": sha("l"),
     };
-    const darwin: Record<string, string> = { ...guest, [VM_PART_VZ_LAUNCHER]: sha("vz"), [VM_PART_RFLOCK]: sha("lock") };
+    const darwin: Record<string, string> = { ...guest, [VM_PART_VZ_LAUNCHER]: sha("vz") };
     expect(VM_REQUIRED_PARTS_BY_TARGET["darwin-arm64"]).toEqual([
       VM_PART_KERNEL_IMAGE,
       VM_PART_AGENT_INITRD,
@@ -274,13 +273,14 @@ describe("VM parts manifest shape", () => {
       VM_PART_PROXY_IMAGE,
       VM_PART_OAUTH_BLANK,
       VM_PART_VZ_LAUNCHER,
-      VM_PART_RFLOCK,
     ]);
-    expect(VM_HOST_BUILT_PARTS_BY_TARGET).toEqual({ "linux-x64": [], "darwin-arm64": [VM_PART_VZ_LAUNCHER, VM_PART_RFLOCK] });
+    expect(VM_HOST_BUILT_PARTS_BY_TARGET).toEqual({ "linux-x64": [], "darwin-arm64": [VM_PART_VZ_LAUNCHER] });
     const m = parseVmPartsManifest({ version: VERSION, target: "darwin-arm64", parts: darwin }, "darwin");
     expect(m.target).toBe("darwin-arm64");
-    expect(Object.keys(m.parts)).toEqual(expect.arrayContaining([VM_PART_VZ_LAUNCHER, VM_PART_RFLOCK]));
-    for (const helper of [VM_PART_VZ_LAUNCHER, VM_PART_RFLOCK]) {
+    // No Rust lock helper: rf-vz is the lock helper too (user decision 2026-11-29).
+    expect(VM_REQUIRED_PARTS_BY_TARGET["darwin-arm64"]).not.toContain("rflock");
+    expect(Object.keys(m.parts)).toEqual(expect.arrayContaining([VM_PART_VZ_LAUNCHER]));
+    for (const helper of [VM_PART_VZ_LAUNCHER]) {
       const { [helper]: _gone, ...without } = darwin;
       expect(() => parseVmPartsManifest({ version: VERSION, target: "darwin-arm64", parts: without }, "darwin")).toThrow(new RegExp(`missing required part ${helper}`));
     }

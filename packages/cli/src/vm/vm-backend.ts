@@ -174,7 +174,7 @@ async function connectRunningDaemon(context: RuntimeContext): Promise<VmDaemon |
 async function startDaemon(context: RuntimeContext): Promise<VmDaemon> {
   assertVmBackendHost();
   const paths = daemonPaths(context);
-  // The lock helper part: rfconfine on Linux, rflock on macOS (lock.ts).
+  // The lock helper part: rfconfine on Linux, rf-vz (its lock mode) on macOS (lock.ts).
   const [lockHelper] = verifyVmParts(locateVmParts(VM_PARTS_MANIFEST, process.execPath), [projectdLockHelperPart(process.platform)]);
   const self = currentRunfreeSelfInvocation();
   // D37: the CLI creates the project proxy CA before the proxy VM's first

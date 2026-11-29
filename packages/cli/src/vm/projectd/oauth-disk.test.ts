@@ -99,7 +99,6 @@ function darwinParts(blank: Buffer, hashOf: Buffer = blank) {
     "proxy.squashfs": Buffer.from("p"),
     [VM_PART_OAUTH_BLANK]: blank,
     "rf-vz": Buffer.from("z"),
-    rflock: Buffer.from("l"),
   };
   fs.mkdirSync(root, { recursive: true });
   fs.mkdirSync(path.join(prefix, "bin"));
