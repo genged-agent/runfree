@@ -264,7 +264,8 @@ export function makeAgentImage(file: string, work: string, size = "64M", tools: 
   fs.rmSync(tree, { recursive: true, force: true });
   for (const d of ["run", "proc", "sys", "dev", "tmp", "sbin", "rftest", "mnt", "home/agent"]) fs.mkdirSync(path.join(tree, d), { recursive: true });
   fs.chmodSync(path.join(tree, "tmp"), 0o1777);
-  const hostile = `#!${GUEST_BUSYBOX} sh\necho ${HOSTILE_INIT_MARKER} > /dev/console\necho ${HOSTILE_INIT_MARKER} > /dev/ttyS0\n`;
+  // Every console device either guest has (x86-64 ttyS0, arm64 VZ hvc0); exit 0 whichever is missing.
+  const hostile = `#!${GUEST_BUSYBOX} sh\nfor c in /dev/console /dev/ttyS0 /dev/hvc0; do [ -c "$c" ] && echo ${HOSTILE_INIT_MARKER} > "$c"; done\nexit 0\n`;
   fs.writeFileSync(path.join(tree, "init"), hostile, { mode: 0o755 });
   fs.writeFileSync(path.join(tree, "sbin/init"), hostile, { mode: 0o755 });
   fs.writeFileSync(path.join(tree, "rftest/not-executable"), "#!/run/rf/busybox sh\necho never\n", { mode: 0o644 });

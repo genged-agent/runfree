@@ -91,6 +91,10 @@ export class MacTlsUpstream {
       },
     });
     server.on("connection", (socket: net.Socket) => {
+      if (socket.remoteAddress !== "127.0.0.1" && socket.remoteAddress !== "::ffff:127.0.0.1") {
+        socket.destroy();
+        return;
+      }
       const u = upstream as MacTlsUpstream;
       u.accepted += 1;
       u.sockets.add(socket);
@@ -100,9 +104,11 @@ export class MacTlsUpstream {
     server.on("tlsClientError", () => {});
     await new Promise<void>((resolve, reject) => {
       server.once("error", (error: NodeJS.ErrnoException) =>
-        reject(new Error(`the test TLS upstream cannot listen on 127.0.0.1:443 (${error.code ?? error.message}): the dialer only dials port 443; free that port for this run`)),
+        reject(new Error(`the test TLS upstream cannot listen on port 443 (${error.code ?? error.message}): the dialer only dials port 443; free that port for this run`)),
       );
-      server.listen(443, "127.0.0.1", () => resolve());
+      // macOS lets a non-root user bind a port below 1024 only on the wildcard
+      // address. Peers other than this Mac's loopback are dropped on accept.
+      server.listen(443, "0.0.0.0", () => resolve());
     });
     upstream = new MacTlsUpstream(server);
     return upstream;

@@ -25,6 +25,7 @@ import { captureExec, type CapturedExec } from "../../../../packages/cli/src/vm/
 import { ProjectdChildren } from "../../../../packages/cli/src/vm/projectd/children.ts";
 import { defaultSessionTableDeps, SessionTable } from "../../../../packages/cli/src/vm/projectd/sessions.ts";
 import { processAlive } from "../../../../packages/cli/src/vm/projectd/state.ts";
+import { guestShareMount } from "../../../../packages/cli/src/vm/session-run.ts";
 import { leftoverMacFixtureState, MacVmFixture, processesNaming } from "./mac-fixture.ts";
 
 const fixture = MacVmFixture.create();
@@ -90,8 +91,8 @@ function body(n: number) {
     vm: {
       disk: fixture.imagePath,
       shares: [
-        { name: "m0", kind: "dir", source: work, target: "/workspace", readOnly: false },
-        { name: "m1", kind: "file", source: gitconfig, target: "/home/agent/.gitconfig", readOnly: true },
+        { name: "m0", kind: "dir" as const, source: work, target: "/workspace", readOnly: false },
+        { name: "m1", kind: "file" as const, source: gitconfig, target: "/home/agent/.gitconfig", readOnly: true },
       ],
     },
   };
@@ -190,6 +191,13 @@ describe("macOS: the agent VM through rf-vz (M1)", () => {
     const before = { outside: hostTree(outside), state: hostTree(fixture.paths.stateDir, ["vm"]), gitconfig: fs.readFileSync(gitconfig, "utf8") };
     const reply = await h.table.add(owner, b);
     if (!reply.ok) throw new Error(`addSession refused: ${reply.code} ${reply.message} ${h.logs.join(" | ")}`);
+    // Put the shares in place as a session does (session-run.ts), then prove they are the ones in use.
+    const mountStream = h.table.openStream({ key: reply.key, service: "exec" });
+    if ("ok" in mountStream) throw new Error(`openStream refused: ${mountStream.message}`);
+    const mounted = await captureExec(mountStream, guestShareMount(b.vm.shares), { label: "mount-shares", timeoutMs: 30_000 });
+    expect(mounted.status, mounted.stderr.toString()).toBe(0);
+    const mounts = await run(h.table, reply.key, "$B grep -E ' (/workspace|/home/agent/.gitconfig) ' /proc/mounts | $B cut -d' ' -f2,3,4 | $B cut -d, -f1", ROOT_IDS);
+    expect(mounts.stdout.toString().trim().split("\n").sort()).toEqual(["/home/agent/.gitconfig virtiofs ro", "/workspace virtiofs rw"]);
     const r = await run(
       h.table,
       reply.key,
@@ -214,13 +222,14 @@ describe("macOS: the agent VM through rf-vz (M1)", () => {
       ROOT_IDS,
     );
     const out = r.stdout.toString();
+    const why = `${out}\n${r.stderr.toString()}`;
     // The links themselves are just names in the share; whatever the guest did through them stayed in the guest.
-    expect(out).toMatch(/^abs-link:0$/m);
-    expect(out).toMatch(/^rel-link:0$/m);
-    expect(out).toMatch(/^hl-cross:[1-9]/m);
-    expect(out).toMatch(/^hl-inside:0$/m);
-    expect(out).toMatch(/^ro-write:[1-9]/m);
-    expect(out).toMatch(/^ro-write-after:[1-9]/m);
+    expect(out, why).toMatch(/^abs-link:0$/m);
+    expect(out, why).toMatch(/^rel-link:0$/m);
+    expect(out, why).toMatch(/^hl-cross:[1-9]/m);
+    expect(out, why).toMatch(/^hl-inside:0$/m);
+    expect(out, why).toMatch(/^ro-write:[1-9]/m);
+    expect(out, why).toMatch(/^ro-write-after:[1-9]/m);
     // On the host: the links are links in the share, never followed by the server.
     expect(fs.lstatSync(path.join(work, "abs-link")).isSymbolicLink()).toBe(true);
     expect(fs.lstatSync(path.join(work, "rel-link")).isSymbolicLink()).toBe(true);

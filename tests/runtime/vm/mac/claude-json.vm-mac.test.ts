@@ -65,7 +65,8 @@ afterAll(async () => {
 
 describe("claude.json shared through its own folder on macOS (VM-AG-5a)", () => {
   test("the guest sees only claude.json; its writes reach the host file (they persist)", async () => {
-    expect(await guest("ls -a /mnt/cj")).toBe(".\n..\nclaude.json\n");
+    // `-A`: Apple's virtiofs server lists no ".." entry for a share's root.
+    expect(await guest("ls -A /mnt/cj")).toBe("claude.json\n");
     await guest(`printf '{"hasCompletedOnboarding":true}\\n' > /mnt/cj/claude.json`);
     expect(readClaudeJson(file)).toBe('{"hasCompletedOnboarding":true}\n');
     ensure();
