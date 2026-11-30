@@ -15,7 +15,8 @@
 //   sockets  AF_INET and AF_UNIX only (rfconfine: AF_INET TCP/UDP)
 //   files    read: the runtime (the runfree binary, or node and the repo in
 //            a dev build) and the system's loader and libraries
-//            (`SEATBELT_SYSTEM_READ`), /dev/null, /dev/urandom; metadata of
+//            (`SEATBELT_SYSTEM_READ`), /dev/null, /dev/urandom, the names in
+//            "/" (dyld lists the root folder at start); metadata of
 //            those paths' parent folders (path lookup); create and remove
 //            only the socket itself; write only /dev/null
 //   process  exec of the dialer command only (sandbox-exec execs it after
@@ -115,6 +116,10 @@ export function dialerSeatbeltProfile(o: Readonly<{ profile: ConfineProfile; soc
     "(allow sysctl-read)",
     `(allow file-read* ${reads.map((p) => `(subpath ${q(p)})`).join(" ")})`,
     `(allow file-read* ${SEATBELT_DEVICES_READ.map((p) => `(literal ${q(p)})`).join(" ")})`,
+    // dyld reads the root folder itself at start (libignition, the OS-cryptex
+    // lookup); without it the process aborts before main (M1, Mac run 896c4b2).
+    // That is the list of names in "/", nothing below it.
+    `(allow file-read-data (literal ${q("/")}))`,
     `(allow file-write-data (literal ${q("/dev/null")}))`,
     `(allow file-read-metadata ${lookups.map((p) => `(literal ${q(p)})`).join(" ")})`,
     `(allow file-read-metadata file-write-create file-write-unlink (literal ${q(o.socketPath)}))`,

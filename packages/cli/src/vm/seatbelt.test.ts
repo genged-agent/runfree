@@ -22,6 +22,7 @@ describe("the dialer's Seatbelt profile (D28 on macOS, D41)", () => {
         "(allow sysctl-read)",
         `(allow file-read* (subpath "/usr/lib") (subpath "/System/Library/dyld") (subpath "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld") (subpath "/System/Cryptexes/OS/System/Library/dyld") (subpath "${BIN}"))`,
         `(allow file-read* (literal "/dev/null") (literal "/dev/urandom"))`,
+        `(allow file-read-data (literal "/"))`,
         `(allow file-write-data (literal "/dev/null"))`,
         `(allow file-read-metadata ${[
           "/",
