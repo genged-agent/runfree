@@ -40,6 +40,14 @@ const PROBE = path.join(PROBE_DIR, "seatbelt-probe.mjs");
 /** Dev build: node's install folder (and the repo, or the probe's folder) stand in for the runfree binary. */
 const NODE_HOME = path.dirname(path.dirname(fs.realpathSync.native(process.execPath)));
 const NODE = fs.realpathSync.native(process.execPath);
+/**
+ * node reads OpenSSL's system config (/System/Library/OpenSSL/openssl.cnf) at
+ * start; the dialer's profile allows no such read, so node under it exits 1.
+ * Only this dev stand-in runs node: the release dialer is the Bun-built
+ * runfree binary. The test gives node an empty config instead of widening
+ * the profile.
+ */
+const NODE_ARGS = ["--openssl-config=/dev/null"] as const;
 const UPSTREAM = "example.com";
 
 let root: string;
@@ -71,7 +79,7 @@ const profileFor = (runtimePaths: readonly string[]): ConfineProfile => dialerPr
 
 /** Runs the probe under the dialer's profile, with the empty environment the dialer gets. */
 function probe(...actions: string[]): Record<string, string> {
-  const command = [NODE, PROBE, ...actions];
+  const command = [NODE, ...NODE_ARGS, PROBE, ...actions];
   const sbpl = dialerSeatbeltProfile({ profile: profileFor([NODE_HOME, PROBE_DIR]), socketPath: paths.dialerSocket, command });
   const [cmd, ...args] = seatbeltArgv({ sandboxExec: SANDBOX_EXEC, profile: sbpl, command });
   const r = childProcess.spawnSync(cmd as string, args, { encoding: "utf8", env: {}, timeout: 60_000 });
@@ -106,7 +114,7 @@ describe("the dialer runs under sandbox-exec with its Seatbelt profile (D41)", (
     const logs: string[] = [];
     const exits: (number | null)[] = [];
     const client = await DialerClient.start({
-      command: [NODE, "--import", TSX_LOADER, HARNESS, ...dialerArgs(paths.dialerSocket, servers)],
+      command: [NODE, ...NODE_ARGS, "--import", TSX_LOADER, HARNESS, ...dialerArgs(paths.dialerSocket, servers)],
       socketPath: paths.dialerSocket,
       confine: { sandboxExec: SANDBOX_EXEC, profile: profileFor([NODE_HOME, REPO_ROOT]) },
       // The production spawn plus one test-only variable: tsx's disk cache

@@ -59,6 +59,14 @@ const HARNESS = path.join(REPO_ROOT, "tests/runtime/vm/dialer-upstream.harness.t
 const REAL_DIALER = path.join(REPO_ROOT, "tests/runtime/vm/dialer.harness.ts");
 const TSX_LOADER = path.join(REPO_ROOT, "node_modules/tsx/dist/loader.mjs");
 const NODE = fs.realpathSync.native(process.execPath);
+/**
+ * node reads OpenSSL's system config (/System/Library/OpenSSL/openssl.cnf) at
+ * start; the dialer's profile allows no such read, so node under it exits 1.
+ * Only this dev stand-in runs node: the release dialer is the Bun-built
+ * runfree binary. The test gives node an empty config instead of widening
+ * the profile.
+ */
+const NODE_ARGS = ["--openssl-config=/dev/null"] as const;
 /** Dev build: node's install folder and the repo stand in for the runfree binary's runtime (as in dialer-seatbelt). */
 const NODE_HOME = path.dirname(path.dirname(NODE));
 /** The session table's agent network id (fixed, so tests can name it). */
@@ -180,8 +188,8 @@ export class MacLiveProject {
         ensureDialerFolder(paths);
         const command =
           o.dialer === "real"
-            ? [NODE, "--import", TSX_LOADER, REAL_DIALER, ...dialerArgs(paths.dialerSocket, dialerDnsServers(dns.getServers()))]
-            : [NODE, "--import", TSX_LOADER, HARNESS, ...testArgs, ...dialerArgs(paths.dialerSocket, ["127.0.0.53"])];
+            ? [NODE, ...NODE_ARGS, "--import", TSX_LOADER, REAL_DIALER, ...dialerArgs(paths.dialerSocket, dialerDnsServers(dns.getServers()))]
+            : [NODE, ...NODE_ARGS, "--import", TSX_LOADER, HARNESS, ...testArgs, ...dialerArgs(paths.dialerSocket, ["127.0.0.53"])];
         return DialerClient.start({
           command,
           socketPath: paths.dialerSocket,
