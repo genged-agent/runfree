@@ -98,7 +98,19 @@ bundle() {
   gzip -n -9 "${out}/agent-test.ext4"
   # The build label the proxy VM's hello must name: the binary inside the image (D2).
   printf 'sha256:%s\n' "$(unsquashfs -cat "${out}/parts/proxy.squashfs" app/proxy/runfree-proxy | sha256sum | cut -d' ' -f1)" > "${out}/proxy-build"
-  (cd "${out}" && sha256sum blank.ext4.gz agent-test.ext4.gz proxy-build > BUNDLE.SHA256SUMS && sha256sum parts/SHA256SUMS >> BUNDLE.SHA256SUMS)
+  # The real runfree binary for macOS (release settings: bun-darwin-arm64,
+  # developer switches off), so the dialer tests run `runfree runtime dialer`
+  # under the sandbox, not a node stand-in. Cross-compiled here by the pinned
+  # Bun (bunw); the Mac signs it ad hoc (macos-code-signing.sh sign-local).
+  # It carries the tree's parts manifest module as it is: the dialer reads no parts.
+  local bun_cwd
+  bun_cwd="$(mktemp -d)"
+  (cd "${repo}" && pnpm build:runtime >/dev/null && pnpm run generate:assets >/dev/null) || die "build:runtime or generate:assets failed"
+  (cd "${bun_cwd}" && "${repo}/bunw" build "${repo}/packages/cli/src/cli.ts" --compile --define RUNFREE_DEV_SWITCHES=false --target bun-darwin-arm64 --outfile "${out}/runfree" >/dev/null) \
+    || { rm -rf "${bun_cwd}"; die "the darwin-arm64 runfree build failed"; }
+  rm -rf "${bun_cwd}"
+  gzip -n -9 "${out}/runfree"
+  (cd "${out}" && sha256sum blank.ext4.gz agent-test.ext4.gz runfree.gz proxy-build > BUNDLE.SHA256SUMS && sha256sum parts/SHA256SUMS >> BUNDLE.SHA256SUMS)
   tar -C "${repo}/dist" -czf "${repo}/dist/mac-spike-bundle.tgz" mac-spike
   printf 'bundle: %s\n' "${repo}/dist/mac-spike-bundle.tgz"
   printf 'sha256: %s\n' "$(sha256sum "${repo}/dist/mac-spike-bundle.tgz" | cut -d' ' -f1)"
@@ -618,6 +630,17 @@ vm_suite() {
     || die "the bundle does not match its SHA256SUMS"
   [ -f "${B}/agent-test.ext4.gz" ] || die "this bundle has no agent test image: rebuild it with scripts/mac-spike.sh bundle"
   gunzip "${B}/agent-test.ext4.gz"
+  [ -f "${B}/runfree.gz" ] || die "this bundle has no runfree binary: rebuild it with scripts/mac-spike.sh bundle"
+  gunzip "${B}/runfree.gz"
+  chmod 0755 "${B}/runfree"
+  # Ad hoc, with Runfree's identifier, as a local build is signed (no keychain, no network).
+  if "${repo}/scripts/macos-code-signing.sh" sign-local "${B}/runfree" > "${W}/sign.log" 2>&1; then
+    note PASS M1-vm "runfree (darwin-arm64, release settings) signed ad hoc: $("${B}/runfree" --version 2>&1 | head -n 1)"
+  else
+    note FAIL M1-vm "signing the runfree binary failed: $(tail -n 3 "${W}/sign.log" | tr '\n' ' ')"
+    print_summary
+    exit 1
+  fi
   # The parts folder layout runfree reads: <dir>/libexec/runfree/<version>/.
   local parts="${W}/vm-parts/libexec/runfree/${version}"
   mkdir -p "$(dirname "${parts}")"
@@ -630,7 +653,7 @@ vm_suite() {
     exit 1
   fi
   # The proxy files compare the proxy VM's `hello` with the label this bundle's build recorded.
-  if (cd "${repo}" && RUNFREE_VM_PARTS_DIR="${parts}" RUNFREE_VM_TEST_IMAGE="${B}/agent-test.ext4" RUNFREE_VM_PROXY_BUILD="$(cat "${B}/proxy-build")" make test-runtime-vm-mac) > "${W}/vitest-vm.log" 2>&1; then
+  if (cd "${repo}" && RUNFREE_VM_PARTS_DIR="${parts}" RUNFREE_VM_TEST_IMAGE="${B}/agent-test.ext4" RUNFREE_VM_PROXY_BUILD="$(cat "${B}/proxy-build")" RUNFREE_VM_MAC_RUNFREE="${B}/runfree" make test-runtime-vm-mac) > "${W}/vitest-vm.log" 2>&1; then
     note PASS M1-vm "make test-runtime-vm-mac: $(grep -E 'Test Files |Tests ' "${W}/vitest-vm.log" | tail -n 2 | tr -s ' ' | tr '\n' ' ')"
   else
     note FAIL M1-vm "make test-runtime-vm-mac: $(grep -E 'Test Files |Tests ' "${W}/vitest-vm.log" | tail -n 2 | tr -s ' ' | tr '\n' ' ')"

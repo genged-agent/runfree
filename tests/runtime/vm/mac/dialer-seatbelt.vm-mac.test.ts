@@ -2,7 +2,7 @@
 // (VM runtime spec D28, D41; plan phase M, M1). The macOS half of
 // ../dialer.vm.test.ts.
 //
-//   test ─ DialerClient.start ─spawn(env {})─▶ /usr/bin/sandbox-exec -p <dialerSeatbeltProfile> node --import tsx dialer.harness.ts ...
+//   test ─ DialerClient.start ─spawn(env {})─▶ /usr/bin/sandbox-exec -p <dialerSeatbeltProfile> runfree runtime dialer ...
 //   test ─ connect(vm/dialer/dialer.sock) ─ CONNECT example.com:443 ─▶ dialer ─▶ DNS (UDP 53) ─▶ example.com:443
 //
 // The negatives run seatbelt-probe.mjs under the same profile (a dev build
@@ -29,12 +29,10 @@ import { type ConfineProfile, dialerProfile } from "../../../../packages/cli/src
 import { DialerClient, dialerArgs, dialerDnsServers } from "../../../../packages/cli/src/vm/projectd/dialer-process.ts";
 import { ensureDialerFolder, ensureVmFolder, projectdPathsForVmDir, projectdVmFolders, type ProjectdPaths } from "../../../../packages/cli/src/vm/projectd/state.ts";
 import { assertSandboxExec, dialerSeatbeltProfile, SANDBOX_EXEC, seatbeltArgv } from "../../../../packages/cli/src/vm/seatbelt.ts";
+import { macRunfreeBinary } from "./sandbox-bundle.ts";
 import { shortTmpRoot } from "../../../support/short-tmp.ts";
 import { leftoverMacFixtureState, MAC_FIXTURE_PREFIX, processesNaming } from "./mac-fixture.ts";
 
-const REPO_ROOT = path.resolve(import.meta.dirname, "../../../..");
-const HARNESS = path.join(REPO_ROOT, "tests/runtime/vm/dialer.harness.ts");
-const TSX_LOADER = path.join(REPO_ROOT, "node_modules/tsx/dist/loader.mjs");
 const PROBE_DIR = import.meta.dirname;
 const PROBE = path.join(PROBE_DIR, "seatbelt-probe.mjs");
 /** Dev build: node's install folder (and the repo, or the probe's folder) stand in for the runfree binary. */
@@ -50,6 +48,7 @@ const NODE = fs.realpathSync.native(process.execPath);
 const NODE_ARGS = ["--openssl-config=/dev/null"] as const;
 const UPSTREAM = "example.com";
 
+const RUNFREE = macRunfreeBinary();
 let root: string;
 let paths: ProjectdPaths;
 let upstreamIp: string;
@@ -114,12 +113,11 @@ describe("the dialer runs under sandbox-exec with its Seatbelt profile (D41)", (
     const logs: string[] = [];
     const exits: (number | null)[] = [];
     const client = await DialerClient.start({
-      command: [NODE, ...NODE_ARGS, "--import", TSX_LOADER, HARNESS, ...dialerArgs(paths.dialerSocket, servers)],
+      // As projectd starts it (proxy-net.ts defaultDialerLauncher): the real runfree binary, its
+      // only runtime path, the production spawn with an empty environment.
+      command: [RUNFREE, "runtime", "dialer", ...dialerArgs(paths.dialerSocket, servers)],
       socketPath: paths.dialerSocket,
-      confine: { sandboxExec: SANDBOX_EXEC, profile: profileFor([NODE_HOME, REPO_ROOT]) },
-      // The production spawn plus one test-only variable: tsx's disk cache
-      // would need a writable temp folder, which the profile does not give.
-      spawn: (command, args) => childProcess.spawn(command, [...args], { stdio: ["pipe", "pipe", "pipe"], env: { TSX_DISABLE_CACHE: "1" } }),
+      confine: { sandboxExec: SANDBOX_EXEC, profile: profileFor([RUNFREE]) },
       readyTimeoutMs: 30_000,
       onLog: (l) => logs.push(l),
       onExit: (code) => exits.push(code),

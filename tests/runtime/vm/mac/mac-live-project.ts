@@ -9,19 +9,23 @@
 //   test "agent" ─ unix socket pair, tagged as a guest egress stream (8080)
 //     ─▶ SessionTable relay ─▶ proxy VM rf.net (rf-vz) ─▶ shipped proxy
 //     ─▶ dialer stream 9200 ─▶ projectd ─▶ dialer under sandbox-exec
-//     ─▶ local TLS upstream (127.0.0.1:443; test DNS + route)
+//     ─▶ local TLS upstream (port 443, loopback peers only; test DNS + route)
 //
 // What differs from the Linux LiveProject, and why:
 //   - parts: a MacVmFixture (the darwin-arm64 parts folder the bundle
 //     carries, an APFS clone of it under one short /private/tmp root), not
 //     `installParts` of dist/vm-parts;
-//   - the test TLS upstream listens on 127.0.0.1:443: macOS configures no
-//     other 127/8 address (Linux uses a random 127.77.x.y), and the dialer
-//     dials port 443 only. macOS lets an unprivileged process bind a port
-//     under 1024; a port already taken fails the file with that error;
-//   - the dialer gets one test-only variable, TSX_DISABLE_CACHE=1 (the
-//     profile gives no writable temp folder for tsx's disk cache), as in
-//     dialer-seatbelt.vm-mac.test.ts.
+//   - the test TLS upstream listens on port 443 of the wildcard address and
+//     drops every peer but 127.0.0.1: macOS configures no other 127/8
+//     address (Linux uses a random 127.77.x.y), the dialer dials port 443
+//     only, and macOS lets a non-root process bind a port under 1024 only on
+//     the wildcard; a port already taken fails the file with that error;
+//   - the dialer: `dialer: "real"` runs the real runfree binary
+//     (`runfree runtime dialer`, RUNFREE_VM_MAC_RUNFREE) as projectd does;
+//     the test-routing upstream harness (test DNS and routes, flags the
+//     release binary does not have) runs as one bundled JavaScript file
+//     under node (sandbox-bundle.ts), since the profile allows no fork and
+//     tsx forks esbuild.
 // Everything else (CA, saved generation, stand-in agent VMs, the egress
 // stream) is the Linux helper's, line for line.
 
@@ -51,13 +55,12 @@ import { connectThrough, parseHeaders, readHead } from "../connect-through.ts";
 import { waitFor, waitForAsync } from "../fixture.ts";
 import { LIVE_BUILD, type LiveClient, type LiveOptions, sessionBody, type StandInAgent } from "../projectd-live.ts";
 import { MacVmFixture } from "./mac-fixture.ts";
+import { bundleForSandbox, macRunfreeBinary } from "./sandbox-bundle.ts";
 
 export { connectThrough, LIVE_BUILD, liveClient, type LiveClient, sessionBody } from "../projectd-live.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "../../../..");
 const HARNESS = path.join(REPO_ROOT, "tests/runtime/vm/dialer-upstream.harness.ts");
-const REAL_DIALER = path.join(REPO_ROOT, "tests/runtime/vm/dialer.harness.ts");
-const TSX_LOADER = path.join(REPO_ROOT, "node_modules/tsx/dist/loader.mjs");
 const NODE = fs.realpathSync.native(process.execPath);
 /**
  * node reads OpenSSL's system config (/System/Library/OpenSSL/openssl.cnf) at
@@ -182,20 +185,20 @@ export class MacLiveProject {
       ...Object.entries(o.routes ?? {}).flatMap(([ip, to]) => ["--test-route", `${ip}=${to}`]),
     ];
     const log = this.dialerLog;
+    // The stand-in as plain JavaScript (sandbox-bundle.ts); its folder is the profile's runtime path.
+    const bundleDir = path.join(this.root, "dialer-js");
     return {
       socketPath: paths.dialerSocket,
       start: (events) => {
         ensureDialerFolder(paths);
         const command =
           o.dialer === "real"
-            ? [NODE, ...NODE_ARGS, "--import", TSX_LOADER, REAL_DIALER, ...dialerArgs(paths.dialerSocket, dialerDnsServers(dns.getServers()))]
-            : [NODE, ...NODE_ARGS, "--import", TSX_LOADER, HARNESS, ...testArgs, ...dialerArgs(paths.dialerSocket, ["127.0.0.53"])];
+            ? [macRunfreeBinary(), "runtime", "dialer", ...dialerArgs(paths.dialerSocket, dialerDnsServers(dns.getServers()))]
+            : [NODE, ...NODE_ARGS, bundleForSandbox(HARNESS, bundleDir), ...testArgs, ...dialerArgs(paths.dialerSocket, ["127.0.0.53"])];
         return DialerClient.start({
           command,
           socketPath: paths.dialerSocket,
-          confine: { sandboxExec: SANDBOX_EXEC, profile: dialerProfile({ folders: projectdVmFolders(paths), socketDir: paths.dialerDir, runtimePaths: [NODE_HOME, REPO_ROOT] }) },
-          // The production spawn plus one test-only variable (see the header).
-          spawn: (cmd, args) => childProcess.spawn(cmd, [...args], { stdio: ["pipe", "pipe", "pipe"], env: { TSX_DISABLE_CACHE: "1" } }),
+          confine: { sandboxExec: SANDBOX_EXEC, profile: dialerProfile({ folders: projectdVmFolders(paths), socketDir: paths.dialerDir, runtimePaths: o.dialer === "real" ? [macRunfreeBinary()] : [NODE_HOME, bundleDir] }) },
           readyTimeoutMs: 30_000,
           onExit: events.onExit,
           onLog: (line) => {
