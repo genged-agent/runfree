@@ -113,6 +113,8 @@ function deps(f: Fakes = {}): ImageConvertDeps {
   };
   return {
     docker,
+    // The Linux flow (host mkfs) on any test host; the macOS tests set "darwin".
+    platform: "linux",
     freeBytes: () => {
       calls.push("statfs");
       return f.free ?? Number.MAX_SAFE_INTEGER;

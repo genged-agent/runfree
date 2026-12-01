@@ -1,9 +1,10 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { Duplex, PassThrough } from "node:stream";
 
 import { afterEach, describe, expect, test } from "vitest";
+
+import { mkShortTmp } from "../../../../../tests/support/short-tmp.ts";
 
 import { hostServiceService, MUX_SERVICES } from "@runfree/runtime-contracts/vm-mux-frames";
 
@@ -229,7 +230,8 @@ describe("the default dialer launcher on macOS: sandbox-exec, not rfconfine (D41
     for (const r of roots.splice(0)) fs.rmSync(r, { recursive: true, force: true });
   });
   const setup = () => {
-    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "rf-dialer-launch-")));
+    // Short: ensureVmFolder refuses a folder too deep for unix sockets (macOS $TMPDIR is).
+    const root = mkShortTmp("rf-dialer-launch-");
     roots.push(root);
     const paths = projectdPathsForVmDir(path.join(root, "state"), path.join(root, "state", "vm"));
     ensureVmFolder(paths);

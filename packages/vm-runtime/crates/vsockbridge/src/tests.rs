@@ -478,7 +478,13 @@ impl Host {
                 return f;
             }
             let mut b = [0u8; 65536];
-            let n = self.s.read(&mut b).expect("guest frame within the timeout");
+            // A signal (a child of another test exiting) may interrupt the read: try again.
+            let n = loop {
+                match self.s.read(&mut b) {
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    r => break r.expect("guest frame within the timeout"),
+                }
+            };
             assert!(n > 0, "guest closed");
             for it in self.d.push(&b[..n]).expect("guest frames decode") {
                 match it {
@@ -596,12 +602,6 @@ impl Net for Rec {
         self.calls.lock().unwrap().push(format!("unix {}", path.display()));
         RealNet.unix(path)
     }
-}
-
-#[test]
-fn ingress_bad_lines_reset_before_any_connect() {
-    let net = Arc::new(Rec::default());
-    let (mut host, _m) = boot(Vm::Agent, Port::Ctl, services::handler(net.clone(), Targets::default()));
     fn set_clock(&self, unix_ms: u64) -> std::io::Result<()> {
         self.calls.lock().unwrap().push(format!("clock {unix_ms}"));
         Ok(())
@@ -665,6 +665,12 @@ fn time_is_host_opened_on_the_agent_and_proxy_control_ports_only() {
     ] {
         assert_eq!(may_open(vm, port, opener, TIME, &Approved::Any), want, "{vm:?} {port:?} {opener:?}");
     }
+}
+
+#[test]
+fn ingress_bad_lines_reset_before_any_connect() {
+    let net = Arc::new(Rec::default());
+    let (mut host, _m) = boot(Vm::Agent, Port::Ctl, services::handler(net.clone(), Targets::default()));
     for (line, fin) in [
         ("0\n", false),
         ("65536\n", false),
@@ -883,12 +889,6 @@ impl Read for Flaky {
 }
 
 #[test]
-fn host_gone_resets_streams_then_a_new_sync_works() {
-    let (h, rx) = reset_watch();
-    let (hs, guest) = UnixStream::pair().unwrap();
-    hs.set_read_timeout(Some(T)).unwrap();
-    let eof = Arc::new(AtomicU32::new(0));
-#[test]
 fn one_empty_read_in_the_middle_of_a_frame_keeps_the_frame_and_the_streams() {
     let (h, rx) = reset_watch();
     let (hs, guest) = UnixStream::pair().unwrap();
@@ -936,6 +936,12 @@ fn one_empty_read_in_the_middle_of_a_frame_keeps_the_frame_and_the_streams() {
     assert_eq!(m.live_streams(), 1);
 }
 
+#[test]
+fn host_gone_resets_streams_then_a_new_sync_works() {
+    let (h, rx) = reset_watch();
+    let (hs, guest) = UnixStream::pair().unwrap();
+    hs.set_read_timeout(Some(T)).unwrap();
+    let eof = Arc::new(AtomicU32::new(0));
     let rd = Flaky {
         s: guest.try_clone().unwrap(),
         eof: eof.clone(),

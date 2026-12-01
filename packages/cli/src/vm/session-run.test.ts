@@ -140,6 +140,8 @@ class FakeDaemon implements VmSessionDaemon {
     this.events.push(`openExec:${key.slice(0, 4)}`);
     if (this.closedBy !== undefined) throw new Error("connection refused");
     const [host, guestEnd] = duplexPair();
+    // A lost stream closes both ends, as a socket does. Node 22's duplexPair leaves the other end open when one is destroyed.
+    guestEnd.once("close", () => host.destroy());
     this.#ends.push(guestEnd);
     const behaviour = this.behaviours[this.guests.length] ?? (() => {});
     this.guests.push(new Guest(guestEnd, behaviour));

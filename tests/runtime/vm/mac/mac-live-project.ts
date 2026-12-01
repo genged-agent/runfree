@@ -356,7 +356,10 @@ export async function agentRequest(
       secure.once("secureConnect", resolve);
       secure.once("error", reject);
     });
-    const trusted = secure.authorized && tls.checkServerIdentity(host, secure.getPeerCertificate()) === undefined;
+    const peer = secure.getPeerCertificate();
+    const trusted = secure.authorized && tls.checkServerIdentity(host, peer) === undefined;
+    // Say why, so a failed `trusted: true` names its cause (a clock, a wrong CA, a wrong name).
+    if (!trusted) console.error(`agentRequest ${host}: untrusted: ${String(secure.authorizationError ?? tls.checkServerIdentity(host, peer)?.message)}; subject ${JSON.stringify(peer.subject)} issuer ${JSON.stringify(peer.issuer)} valid ${peer.valid_from} to ${peer.valid_to}; host clock ${new Date().toUTCString()}`);
     const body = o.body ?? "";
     const extra = Object.entries(o.headers ?? {}).map(([k, v]) => `${k}: ${v}\r\n`).join("");
     secure.write(`${o.method ?? "GET"} ${o.path ?? "/"} HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\nContent-Length: ${Buffer.byteLength(body)}\r\n${extra}\r\n${body}`);
