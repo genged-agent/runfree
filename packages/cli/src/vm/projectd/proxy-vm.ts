@@ -68,6 +68,7 @@ import { HostMux, type HostMuxOptions } from "../mux.ts";
 import { proveEmptyNetns } from "../netns-proof.ts";
 import { VM_PARTS_MANIFEST } from "../parts-manifest.generated.ts";
 import { CURRENT_VM_HOST, type VmHost } from "../host-support.ts";
+import { sendGuestTime } from "../guest-time.ts";
 import { type VmLauncherKind, vmLauncherKind } from "../launcher.ts";
 import { DEFAULT_QEMU_START_DEPS, MUX_PORT_DEVICE_IDS, muxSocketPath, PROXY_VM_KERNEL_ARG, qmpSocketPath, startQemu } from "../qemu.ts";
 import { QmpEventClient, type QmpEvents } from "../qmp.ts";
@@ -435,8 +436,11 @@ export class ProxyVm {
       qmp.start();
     }
 
-    // 4. Control: who is there.
+    // 4. The clock first (guest-time.ts): a guest on Virtualization.framework boots at 1970, and
+    // the CA, the minted certificates and every upstream check below need the real time.
     const ctl = boot.ctl;
+    await this.#race(boot, "the proxy VM's clock", this.#deadlines.muxMs, sendGuestTime(() => ctl.open(MUX_SERVICES.time)));
+    // Control: who is there.
     const control = new ProxyControlClient(() => ctl.open(MUX_SERVICES.control));
     const hello = await this.#race(boot, "the proxy VM's hello", this.#deadlines.muxMs, control.hello());
     if (hello.started) throw new Error("a fresh proxy VM reports its request proxy already started");

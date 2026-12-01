@@ -602,6 +602,69 @@ impl Net for Rec {
 fn ingress_bad_lines_reset_before_any_connect() {
     let net = Arc::new(Rec::default());
     let (mut host, _m) = boot(Vm::Agent, Port::Ctl, services::handler(net.clone(), Targets::default()));
+    fn set_clock(&self, unix_ms: u64) -> std::io::Result<()> {
+        self.calls.lock().unwrap().push(format!("clock {unix_ms}"));
+        Ok(())
+    }
+}
+
+#[test]
+fn time_bad_lines_reset_before_any_clock_write_and_a_good_line_sets_it() {
+    for (vm, port) in [(Vm::Agent, Port::Ctl), (Vm::Proxy, Port::Ctl)] {
+        let net = Arc::new(Rec::default());
+        let (mut host, _m) = boot(vm, port, services::handler(net.clone(), Targets::default()));
+        for (line, fin) in [
+            ("0\n", false),
+            ("abc\n", false),
+            ("01796113242743\n", false),
+            ("-1796113242743\n", false),
+            ("1796113242743 \n", false),
+            // Before 2020 and from 2100 on.
+            ("1577836799999\n", false),
+            ("4102444800000\n", false),
+            ("99999999999999\n", false),
+            // Too long without a newline, bytes after the line, and an early end.
+            ("17961132427430", false),
+            ("1796113242743\nx", false),
+            ("1796113242743", true),
+            ("", true),
+        ] {
+            let id = host.open(7002);
+            if !line.is_empty() {
+                host.data(id, line.as_bytes());
+            }
+            if fin {
+                host.send(Frame::Fin { id });
+            }
+            let (got, end) = host.collect(id);
+            assert_eq!((got.as_slice(), end), (&b""[..], "rst"), "{line:?}");
+        }
+        assert!(net.calls.lock().unwrap().is_empty(), "no clock write for a bad line");
+        let id = host.open(7002);
+        host.data(id, b"1796113242743\n");
+        let (got, end) = host.collect(id);
+        assert_eq!((got.as_slice(), end), (&b"ok\n"[..], "fin"));
+        assert_eq!(*net.calls.lock().unwrap(), ["clock 1796113242743"]);
+    }
+}
+
+#[test]
+fn time_is_host_opened_on_the_agent_and_proxy_control_ports_only() {
+    use crate::rules::{may_open, Approved, Side, TIME};
+    for (vm, port, opener, want) in [
+        (Vm::Agent, Port::Ctl, Side::Host, true),
+        (Vm::Proxy, Port::Ctl, Side::Host, true),
+        (Vm::Agent, Port::Ctl, Side::Guest, false),
+        (Vm::Proxy, Port::Ctl, Side::Guest, false),
+        (Vm::Agent, Port::Net, Side::Host, false),
+        (Vm::Agent, Port::Net, Side::Guest, false),
+        (Vm::Proxy, Port::Net, Side::Host, false),
+        (Vm::Proxy, Port::Net, Side::Guest, false),
+        (Vm::Converter, Port::Ctl, Side::Host, false),
+        (Vm::Converter, Port::Net, Side::Host, false),
+    ] {
+        assert_eq!(may_open(vm, port, opener, TIME, &Approved::Any), want, "{vm:?} {port:?} {opener:?}");
+    }
     for (line, fin) in [
         ("0\n", false),
         ("65536\n", false),

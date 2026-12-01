@@ -71,6 +71,8 @@ const TYPE_NAMES: ReadonlyMap<number, FrameTypeName> = new Map(
 export const MUX_SERVICES = Object.freeze({
   exec: 7000,
   ingress: 7001,
+  /** The host's clock for the guest: one line of Unix milliseconds, answered `ok` (guest-time.ts). */
+  time: 7002,
   egress: 8080,
   control: 930,
   dialer: 9200,
@@ -317,9 +319,9 @@ export type ApprovedHostServices = (() => ReadonlySet<number>) | "any";
 
 /** VM-MX-7: may `opener` open `service` on this VM's port? */
 export function muxMayOpen(vm: MuxVmKind, port: MuxPortName, opener: MuxSide, service: number, approved: ApprovedHostServices): boolean {
-  if (vm === "agent" && port === "rf.ctl") return opener === "host" && (service === MUX_SERVICES.exec || service === MUX_SERVICES.ingress);
+  if (vm === "agent" && port === "rf.ctl") return opener === "host" && (service === MUX_SERVICES.exec || service === MUX_SERVICES.ingress || service === MUX_SERVICES.time);
   if (vm === "agent" && port === "rf.net") return opener === "guest" && service === MUX_SERVICES.egress;
-  if (vm === "proxy" && port === "rf.ctl") return opener === "host" && service === MUX_SERVICES.control;
+  if (vm === "proxy" && port === "rf.ctl") return opener === "host" && (service === MUX_SERVICES.control || service === MUX_SERVICES.time);
   if (vm === "proxy" && port === "rf.net") {
     if (opener === "host") return sessionSlotOf(service) !== undefined;
     if (service === MUX_SERVICES.dialer) return true;

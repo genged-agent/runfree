@@ -3,6 +3,8 @@
 //!
 //!   exec      7000        agent and converter rf.ctl, host-opened: `exec.rs`
 //!   ingress   7001        agent rf.ctl, host-opened: first line "P\n" -> 127.0.0.1:P
+//!   time      7002        agent and proxy rf.ctl, host-opened: one line "MS\n" (Unix
+//!                         milliseconds) sets the guest clock; the answer is "ok\n"
 //!   sessions  100000+i    proxy rf.net, host-opened: TCP from 127.1.(i>>8).(i&255) to the proxy
 //!   control   930         proxy rf.ctl, host-opened: root unix socket
 //!   tcp-to-stream         listeners: agent 61080 -> egress 8080, proxy dialer -> 9200,
@@ -13,7 +15,7 @@
 //! slot) before it connects: the injected `Net` records every connect.
 
 use crate::mux::{Mux, Stream, StreamReader, StreamWriter};
-use crate::rules::{self, CONTROL, EXEC, INGRESS};
+use crate::rules::{self, CONTROL, EXEC, INGRESS, TIME};
 use std::io::{self, Read, Write};
 use std::mem;
 use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream};
@@ -23,10 +25,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
 
-/// Every outbound connection a service makes. Tests inject a recording fake.
+/// Every outbound connection a service makes, and the one clock write. Tests inject a recording fake.
 pub trait Net: Send + Sync {
     fn tcp(&self, dst: SocketAddrV4, src: Option<Ipv4Addr>) -> io::Result<TcpStream>;
     fn unix(&self, path: &std::path::Path) -> io::Result<UnixStream>;
+    /// Sets the guest's wall clock (CLOCK_REALTIME) to `unix_ms`.
+    fn set_clock(&self, unix_ms: u64) -> io::Result<()>;
 }
 
 pub struct RealNet;
@@ -60,6 +64,17 @@ impl Net for RealNet {
     fn unix(&self, path: &std::path::Path) -> io::Result<UnixStream> {
         UnixStream::connect(path)
     }
+
+    fn set_clock(&self, unix_ms: u64) -> io::Result<()> {
+        let ts = libc::timespec {
+            tv_sec: (unix_ms / 1000) as _,
+            tv_nsec: ((unix_ms % 1000) * 1_000_000) as _,
+        };
+        if unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &ts) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
 }
 
 /// What the host-opened services of one port reach.
@@ -74,6 +89,7 @@ pub fn handler(net: Arc<dyn Net>, targets: Targets) -> crate::mux::Handler {
     Arc::new(move |service, stream| match service {
         EXEC => crate::exec::serve(stream),
         INGRESS => ingress(&*net, stream),
+        TIME => time(&*net, stream),
         CONTROL => match &targets.control_socket {
             Some(p) => match net.unix(p) {
                 Ok(u) => splice(stream, u),
@@ -111,6 +127,48 @@ pub fn ingress_port(line: &[u8]) -> Option<u16> {
     }
     let p: u32 = std::str::from_utf8(digits).ok()?.parse().ok()?;
     u16::try_from(p).ok()
+}
+
+/// The earliest and latest time a host may set: 2020-01-01 and 2100-01-01 (UTC), in milliseconds.
+pub const TIME_MIN_MS: u64 = 1_577_836_800_000;
+pub const TIME_MAX_MS: u64 = 4_102_444_800_000;
+/// The longest time line: 13 digits and '\n'.
+const TIME_LINE_MAX: usize = 14;
+
+/// Parses the time line: canonical decimal Unix milliseconds in the accepted range, then '\n'.
+pub fn time_ms(line: &[u8]) -> Option<u64> {
+    let digits = line.strip_suffix(b"\n")?;
+    if digits.is_empty() || digits.len() > TIME_LINE_MAX - 1 || digits[0] == b'0' || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let ms: u64 = std::str::from_utf8(digits).ok()?.parse().ok()?;
+    (TIME_MIN_MS..TIME_MAX_MS).contains(&ms).then_some(ms)
+}
+
+/// The host's clock for this guest. A guest on Virtualization.framework has
+/// no clock device its kernel reads (it boots at 1970), and a guest paused
+/// while the host sleeps falls behind; the host sends its time at boot and
+/// again later. One line in, the clock set, "ok\n" out, then the stream
+/// ends. A bad line, bytes after the line, or a failed clock write resets
+/// the stream; a bad line never reaches the clock.
+fn time(net: &dyn Net, stream: Stream) {
+    let (mut r, mut w) = stream.split();
+    let mut line = Vec::new();
+    let mut b = [0u8; 64];
+    while !line.contains(&b'\n') {
+        if line.len() >= TIME_LINE_MAX {
+            return w.reset();
+        }
+        match r.read(&mut b) {
+            Ok(0) | Err(_) => return w.reset(),
+            Ok(n) => line.extend_from_slice(&b[..n]),
+        }
+    }
+    let Some(ms) = time_ms(&line) else { return w.reset() };
+    if net.set_clock(ms).is_err() || w.write_all(b"ok\n").is_err() {
+        return w.reset();
+    }
+    w.finish();
 }
 
 fn ingress(net: &dyn Net, stream: Stream) {

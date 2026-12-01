@@ -724,7 +724,17 @@ function attachHarness(o: { proof?: BootProof; netns?: (pid: number) => void; mu
           if (!o.muxNeverReady) queueMicrotask(() => m.ready());
         },
         whenReady: () => whenReady,
-        open: () => {
+        open: (service: number) => {
+          if (service === 7002) {
+            // The guest bridge's answer to the host's time message: the clock is set.
+            events.push(`time:${options.port}`);
+            const t = new PassThrough();
+            t.write = ((_chunk: unknown) => {
+              setImmediate(() => t.push("ok\n"));
+              return true;
+            }) as never;
+            return t as never;
+          }
           events.push(`open:${options.port}`);
           return new PassThrough() as never;
         },
@@ -781,7 +791,7 @@ describe("attach (WP3.3, review S3)", () => {
     const h = attachHarness();
     const attached = await h.attach(h.vm, h.launch);
     const steps = h.events.filter((e) => !e.startsWith("log:"));
-    expect(steps).toEqual(["pid:100:qemu-system-x86_64", "pid:200:ld.so", "netns:101", "netns:201", "mux:rf.ctl", "mux:rf.net", "qmp:qmp", "qmp-start"]);
+    expect(steps).toEqual(["pid:100:qemu-system-x86_64", "pid:200:ld.so", "netns:101", "netns:201", "mux:rf.ctl", "mux:rf.net", "time:rf.ctl", "qmp:qmp", "qmp-start"]);
     const [ctl, net] = h.muxes as [FakeMux, FakeMux];
     expect([ctl.options.path, net.options.path]).toEqual([`/vm/${FOLDER}/ctl`, `/vm/${FOLDER}/net`]);
     expect([ctl.options.vm, net.options.vm]).toEqual(["agent", "agent"]);
@@ -797,7 +807,7 @@ describe("attach (WP3.3, review S3)", () => {
   test("macOS (launcher vz): boot proof, then the muxes; no waiter pid, no netns proof, no QMP (header: no network device in rf-vz's argv; the bridge is PID 1)", async () => {
     const h = attachHarness();
     const attached = await h.attach({ ...h.vm, launcher: "vz" }, h.launch);
-    expect(h.events.filter((e) => !e.startsWith("log:"))).toEqual(["mux:rf.ctl", "mux:rf.net"]);
+    expect(h.events.filter((e) => !e.startsWith("log:"))).toEqual(["mux:rf.ctl", "mux:rf.net", "time:rf.ctl"]);
     attached.close();
     expect(h.events.slice(-2)).toEqual(["close:rf.ctl", "close:rf.net"]);
   });

@@ -154,6 +154,12 @@ export function fakeProxyWorld(o: FakeWorldOptions = {}) {
       close: () => {},
       open: (service: number): Duplex => {
         if (vm.killed) throw new Error("mux closed");
+        if (service === MUX_SERVICES.time) {
+          events.push("time");
+          // The guest bridge's answer: the clock is set.
+          const t: Duplex = new Duplex({ read() {}, write(_c, _e, cb) { setImmediate(() => t.push("ok\n")); cb(); } });
+          return t;
+        }
         if (service !== MUX_SERVICES.control) {
           events.push(`open ${service}`);
           return new Duplex({ read() {}, write(_c, _e, cb) { cb(); } });

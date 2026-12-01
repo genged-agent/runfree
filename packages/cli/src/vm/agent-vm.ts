@@ -94,6 +94,9 @@ import { type BootProof, DEFAULT_CONSOLE_FILE_DEPS } from "./console.ts";
 import { HostMux, type HostMuxOptions } from "./mux.ts";
 import { proveEmptyNetns } from "./netns-proof.ts";
 import { QmpEventClient, type QmpEvents } from "./qmp.ts";
+import { MUX_SERVICES } from "@runfree/runtime-contracts/vm-mux-frames";
+
+import { sendGuestTime } from "./guest-time.ts";
 import { confinedHelperPid } from "./helper-pid.ts";
 import { assertVmHostSupported, assertVzSpikeHost, CURRENT_VM_HOST, type VmHost } from "./host-support.ts";
 import { type VmLauncherKind, vmLauncherKind } from "./launcher.ts";
@@ -270,6 +273,8 @@ export function createAgentVmAttach(deps: AgentVmAttachDeps): AgentVmAttach {
         if (violated) throw new Error("a mux violation during the sync");
         return synced || undefined;
       });
+      // The clock before any exec (guest-time.ts): a guest on Virtualization.framework boots at 1970.
+      await sendGuestTime(() => ctl.open(MUX_SERVICES.time), { timeoutMs: deadlines.muxMs });
       // No QMP on macOS (VM-MX-10; header): the agent's bridge is PID 1.
       if (vm.launcher !== "vz") qmp = deps.qmp(qmpSocketPath(dir), {
         onPortChange: (id, open) => {

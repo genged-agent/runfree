@@ -16,6 +16,7 @@
   "services": {
     "exec": 7000,
     "ingress": 7001,
+    "time": 7002,
     "egress": 8080,
     "control": 930,
     "dialer": 9200,

@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 pub const EXEC: u32 = 7000;
 pub const INGRESS: u32 = 7001;
+pub const TIME: u32 = 7002;
 pub const EGRESS: u32 = 8080;
 pub const CONTROL: u32 = 930;
 pub const DIALER: u32 = 9200;
@@ -69,9 +70,9 @@ pub fn host_service_port(service: u32) -> Option<u32> {
 /// VM-MX-7: may `opener` open `service` on this VM's port?
 pub fn may_open(vm: Vm, port: Port, opener: Side, service: u32, approved: &Approved) -> bool {
     match (vm, port) {
-        (Vm::Agent, Port::Ctl) => opener == Side::Host && (service == EXEC || service == INGRESS),
+        (Vm::Agent, Port::Ctl) => opener == Side::Host && (service == EXEC || service == INGRESS || service == TIME),
         (Vm::Agent, Port::Net) => opener == Side::Guest && service == EGRESS,
-        (Vm::Proxy, Port::Ctl) => opener == Side::Host && service == CONTROL,
+        (Vm::Proxy, Port::Ctl) => opener == Side::Host && (service == CONTROL || service == TIME),
         (Vm::Proxy, Port::Net) => {
             if opener == Side::Host {
                 return session_slot(service).is_some();

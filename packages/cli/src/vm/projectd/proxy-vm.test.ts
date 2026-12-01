@@ -45,7 +45,7 @@ describe("S3: boot order, every step proven before the next", () => {
     const w = world();
     await w.proxy.ensureReady();
     const hex = "a".repeat(64);
-    expect(w.events.slice(0, 16)).toEqual([
+    expect(w.events.slice(0, 17)).toEqual([
       "readCa",
       "readGeneration",
       "host side a api.example.com",
@@ -55,6 +55,8 @@ describe("S3: boot order, every step proven before the next", () => {
       "netns 1002",
       "mux rf.ctl",
       "mux rf.net",
+      // The clock before anything that needs it: the CA, the generation, the start.
+      "time",
       "hello",
       `put ${PROXY_VM_PATHS.caCert}`,
       `put ${PROXY_VM_PATHS.caKey}`,
@@ -63,8 +65,8 @@ describe("S3: boot order, every step proven before the next", () => {
       `put ${PROXY_VM_PATHS.effectiveRoot}/active.json`,
       "onPushed",
     ]);
-    expect(w.events.slice(16, 19)).toEqual(["hostsvc []", "put /run/runfree-proxy-status/host-service-gateway.json", "start"]);
-    expect(w.events.slice(19).every((e) => e === `get ${STATUS}`)).toBe(true);
+    expect(w.events.slice(17, 20)).toEqual(["hostsvc []", "put /run/runfree-proxy-status/host-service-gateway.json", "start"]);
+    expect(w.events.slice(20).every((e) => e === `get ${STATUS}`)).toBe(true);
     expect(w.proxy.status()).toMatchObject({ state: "ready", bootId: w.vms[0]?.bootId, controlGeneration: GEN_A, boots: 1, lastFailure: null });
     expect(w.proxy.build).toBe(BUILD);
   });
@@ -128,7 +130,7 @@ describe("helper died (spec §15): sessions end with a message, then a fresh boo
   test("macOS (rf-vz): no netns proof and no QMP (no waiter, no QMP on the framework); its exit takes the same path", async () => {
     const w = world({ launcher: "vz" });
     await w.proxy.ensureReady();
-    expect(w.events.slice(5, 9)).toEqual(["launch 1", "mux rf.ctl", "mux rf.net", "hello"]);
+    expect(w.events.slice(5, 10)).toEqual(["launch 1", "mux rf.ctl", "mux rf.net", "time", "hello"]);
     expect(w.events.some((e) => e.startsWith("netns"))).toBe(false);
     expect(w.qmp()).toBeUndefined();
     w.vms[0]?.end("rf-vz exited (code 0)");
