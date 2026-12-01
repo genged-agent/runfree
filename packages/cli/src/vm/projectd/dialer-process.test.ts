@@ -123,18 +123,22 @@ describe("dialer process: live smoke over a real unix socket", () => {
     const socketPath = path.join(socketDir, "dialer.sock");
     const exits: Array<number | null> = [];
     const spawned: string[][] = [];
+    const cwds: Array<string | undefined> = [];
     const client = await DialerClient.start({
       command: ["/opt/runfree/runfree", "runtime", "dialer", ...dialerArgs(socketPath, ["192.0.2.53"])],
       socketPath,
       confine: { rfconfine: RFCONFINE, profile, parentPid: 4242 },
-      spawn: (cmd, args) => {
+      spawn: (cmd, args, cwd) => {
         spawned.push([cmd, ...args]);
+        cwds.push(cwd);
         return inProcessChild(socketPath, smokeDeps((server.address() as net.AddressInfo).port, lookups));
       },
       onExit: (code) => exits.push(code),
     });
     // Spawned under rfconfine with the host network (D28), never bare.
     const argv = spawned[0] as string[];
+    // No working folder is set on Linux: only the macOS profile needs one.
+    expect(cwds).toEqual([undefined]);
     expect(argv.slice(0, 9)).toEqual([RFCONFINE, "run", "4242", "--net", "host", "--connect-tcp", "443", "--connect-tcp", "53"]);
     expect(argv.slice(argv.indexOf("--"))).toEqual(["--", "/opt/runfree/runfree", "runtime", "dialer", "--socket", socketPath, "--dns-server", "192.0.2.53"]);
 
@@ -323,21 +327,25 @@ describe("attachDialerStream", () => {
 });
 
 describe("the dialer on macOS: sandbox-exec with the Seatbelt profile (D41)", () => {
-  test("spawns sandbox-exec -p <profile built from dialerProfile> <dialer argv>, never bare and never rfconfine", async () => {
+  test("spawns sandbox-exec -p <profile built from dialerProfile> <dialer argv> in the working folder \"/\", never bare and never rfconfine", async () => {
     const { socketDir, profile } = dialerFolders();
     const socketPath = path.join(socketDir, "dialer.sock");
     const spawned: string[][] = [];
+    const cwds: Array<string | undefined> = [];
     const command = ["/opt/runfree/runfree", "runtime", "dialer", ...dialerArgs(socketPath, ["192.0.2.53"])];
     const client = await DialerClient.start({
       command,
       socketPath,
       confine: { sandboxExec: "/usr/bin/sandbox-exec", profile },
-      spawn: (cmd, args) => {
+      spawn: (cmd, args, cwd) => {
         spawned.push([cmd, ...args]);
+        cwds.push(cwd);
         return inProcessChild(socketPath, smokeDeps(1, []));
       },
     });
     const argv = spawned[0] as string[];
+    // The Bun runtime opens its working folder at start; "/" is the one folder the profile lets it list, not projectd's own.
+    expect(cwds).toEqual(["/"]);
     expect(argv.slice(0, 2)).toEqual(["/usr/bin/sandbox-exec", "-p"]);
     expect(argv[2]).toBe(dialerSeatbeltProfile({ profile, socketPath, command }));
     expect(argv[2]).toContain(`(local unix-socket (path-literal "${socketPath}"))`);

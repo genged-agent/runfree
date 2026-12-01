@@ -168,11 +168,15 @@ describe("what the dialer's Seatbelt profile denies (SEC-14, VM-CF-2 on macOS)",
   test("files and processes: reads only its runtime; no home folder, no state folder, no write outside, no exec, empty environment", () => {
     const sentinel = path.join(root, "sentinel");
     fs.writeFileSync(sentinel, "secret");
-    const r = probe(`read:${PROBE}`, "readdir:/", `readdir:/Users`, `readdir:${os.homedir()}`, `read:${sentinel}`, `readdir:${paths.stateDir}`, `write:${path.join(root, "written")}`, `write:${path.join(paths.dialerDir, "written")}`, "exec:/bin/sh", "env");
+    const r = probe(`read:${PROBE}`, "readdir:/", "readdir:/usr/share/icu", "readdir:/usr/share", "readdir:/usr/share/zoneinfo", `readdir:/Users`, `readdir:${os.homedir()}`, `read:${sentinel}`, `readdir:${paths.stateDir}`, `write:${path.join(root, "written")}`, `write:${path.join(paths.dialerDir, "written")}`, "exec:/bin/sh", "env");
     expect(r.start).toBe("ok");
     expect(r[`read:${PROBE}`]).toBe("allowed");
     // The names in "/" are allowed (dyld lists the root at start); nothing below it.
     expect(r["readdir:/"]).toBe("allowed");
+    // The system's ICU data is readable (the Bun-built dialer's JavaScript engine maps it at start); the rest of /usr/share is not.
+    expect(r["readdir:/usr/share/icu"]).toBe("allowed");
+    expect(r["readdir:/usr/share"]).toMatch(/^denied \(E(PERM|ACCES)\)$/);
+    expect(r["readdir:/usr/share/zoneinfo"]).toMatch(/^denied \(E(PERM|ACCES)\)$/);
     expect(r["readdir:/Users"]).toMatch(/^denied \(E(PERM|ACCES)\)$/);
     expect(r[`readdir:${os.homedir()}`]).toMatch(/^denied \(E(PERM|ACCES)\)$/);
     expect(r[`read:${sentinel}`]).toMatch(/^denied \(E(PERM|ACCES)\)$/);

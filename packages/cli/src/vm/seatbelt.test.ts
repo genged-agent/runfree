@@ -20,7 +20,7 @@ describe("the dialer's Seatbelt profile (D28 on macOS, D41)", () => {
         "(allow process-info* (target self))",
         "(allow signal (target self))",
         "(allow sysctl-read)",
-        `(allow file-read* (subpath "/usr/lib") (subpath "/System/Library/dyld") (subpath "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld") (subpath "/System/Cryptexes/OS/System/Library/dyld") (subpath "${BIN}"))`,
+        `(allow file-read* (subpath "/usr/lib") (subpath "/System/Library/dyld") (subpath "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld") (subpath "/System/Cryptexes/OS/System/Library/dyld") (subpath "/usr/share/icu") (subpath "${BIN}"))`,
         `(allow file-read* (literal "/dev/null") (literal "/dev/urandom"))`,
         `(allow file-read-data (literal "/"))`,
         `(allow file-write-data (literal "/dev/null"))`,
@@ -55,6 +55,7 @@ describe("the dialer's Seatbelt profile (D28 on macOS, D41)", () => {
           "/opt/homebrew/Cellar/runfree/0.9.0",
           "/opt/homebrew/Cellar/runfree/0.9.0/bin",
           "/usr",
+          "/usr/share",
         ]
           .sort()
           .map((p) => `(literal "${p}")`)
@@ -73,6 +74,9 @@ describe("the dialer's Seatbelt profile (D28 on macOS, D41)", () => {
     for (const bad of ["projectd.sock", folders.proxyDir, "mach-lookup", "process-fork", "file-write*", "(remote ip", "local tcp", "network*", "(allow default"]) {
       expect(text).not.toContain(bad);
     }
+    // Of /usr/share only the ICU data is readable (the Bun binary's JavaScript engine maps it at start); /usr/share itself is a lookup parent.
+    expect(text.match(/\(subpath "\/usr\/share[^"]*"\)/g)).toEqual(['(subpath "/usr/share/icu")']);
+    expect(text).not.toContain('(subpath "/usr")');
     // The home folder appears only as a parent whose metadata path lookup needs, never as a read.
     expect(text).not.toMatch(/\(subpath "\/Users\/u"\)/);
     expect(text.match(/\(allow network-outbound[^\n]*/)?.[0]).toBe('(allow network-outbound (remote tcp4 "*:443") (remote tcp4 "*:53") (remote udp4 "*:53"))');

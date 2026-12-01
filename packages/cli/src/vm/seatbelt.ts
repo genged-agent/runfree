@@ -15,14 +15,19 @@
 //   sockets  AF_INET and AF_UNIX only (rfconfine: AF_INET TCP/UDP)
 //   files    read: the runtime (the runfree binary, or node and the repo in
 //            a dev build) and the system's loader and libraries
-//            (`SEATBELT_SYSTEM_READ`), /dev/null, /dev/urandom, the names in
-//            "/" (dyld lists the root folder at start); metadata of
-//            those paths' parent folders (path lookup); create and remove
-//            only the socket itself; write only /dev/null
+//            (`SEATBELT_SYSTEM_READ`, which also holds the system's ICU
+//            data: the JavaScript engine of the Bun-built binary maps it
+//            at start), /dev/null, /dev/urandom, the names in "/" (dyld
+//            lists the root folder at start); metadata of those paths'
+//            parent folders (path lookup); create and remove only the
+//            socket itself; write only /dev/null
 //   process  exec of the dialer command only (sandbox-exec execs it after
 //            applying the profile), no fork; signals and process info of
 //            itself only; sysctl reads (the host's own addresses come from
-//            getifaddrs, a sysctl)
+//            getifaddrs, a sysctl); its working folder is "/"
+//            (`DIALER_SEATBELT_CWD`): the Bun runtime opens its working
+//            folder at start, and "/" is the one folder whose names the
+//            profile already lets it list
 //
 // No mach-lookup and no IPC: no system service is reachable (DNS goes to the
 // servers projectd passes in argv, never mDNSResponder). The environment is
@@ -51,14 +56,26 @@ export const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
  * System paths every macOS process needs to start: the dynamic loader and
  * the system libraries (`/usr/lib`, which holds dyld), and the dyld shared
  * cache (in the OS cryptex since macOS 13, under /System/Library/dyld
- * before). Nothing under /Users, /private or /Library.
+ * before). And the system's ICU data (`/usr/share/icu/icudt<N>l.dat`, the
+ * name changes with the macOS release): the Bun-built runfree binary's
+ * JavaScript engine maps it at start and traps without it (M1, Mac bisect
+ * at a55563e). It is Apple's read-only Unicode table on the sealed system
+ * volume. Nothing under /Users, /private or /Library.
  */
 export const SEATBELT_SYSTEM_READ: readonly string[] = Object.freeze([
   "/usr/lib",
   "/System/Library/dyld",
   "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld",
   "/System/Cryptexes/OS/System/Library/dyld",
+  "/usr/share/icu",
 ]);
+/**
+ * The dialer's working folder under the profile. The Bun runtime opens its
+ * working folder at start and exits 1 ("An unknown error occurred") when the
+ * profile denies that; projectd's own working folder (a project, the user's
+ * home) must stay unreadable. The names in "/" are already readable (dyld).
+ */
+export const DIALER_SEATBELT_CWD = "/";
 const SEATBELT_DEVICES_READ = ["/dev/null", "/dev/urandom"];
 /** The dialer's socket file name in its folder (state.ts DIALER_SOCKET). */
 const DIALER_SOCKET_NAME = "dialer.sock";

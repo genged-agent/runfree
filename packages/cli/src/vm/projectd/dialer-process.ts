@@ -37,7 +37,7 @@ import { MUX_SERVICES } from "@runfree/runtime-contracts/vm-mux-frames";
 
 import { type ConfineProfile, confineArgv } from "../confine.ts";
 import type { MuxStream } from "../mux.ts";
-import { dialerSeatbeltProfile, seatbeltArgv } from "../seatbelt.ts";
+import { DIALER_SEATBELT_CWD, dialerSeatbeltProfile, seatbeltArgv } from "../seatbelt.ts";
 import { DIALER_LIMITS, Dialer, type DialerDeps, type DialerEvent } from "./dialer.ts";
 import { spliceStreams } from "./relay.ts";
 
@@ -267,7 +267,8 @@ export async function dialerProcessMain(
 
 // ---------------------------------------------------------------- host client
 
-export type DialerSpawn = (command: string, args: readonly string[]) => ChildProcess;
+/** `cwd` is set on macOS only (`DIALER_SEATBELT_CWD`); without it the child keeps projectd's working folder. */
+export type DialerSpawn = (command: string, args: readonly string[], cwd?: string) => ChildProcess;
 
 export type DialerClientOptions = Readonly<{
   /** The dialer's own argv, e.g. `[runfreeBinary, "runtime", "dialer", ...dialerArgs(path, servers)]`. */
@@ -291,9 +292,9 @@ export type DialerClientOptions = Readonly<{
   onLog?(line: string): void;
 }>;
 
-const defaultSpawn: DialerSpawn = (command, args) =>
+const defaultSpawn: DialerSpawn = (command, args, cwd) =>
   // Fixed empty environment: nothing from projectd's env (tokens included) reaches the dialer.
-  spawn(command, [...args], { stdio: ["pipe", "pipe", "pipe"], env: {}, detached: false });
+  spawn(command, [...args], { stdio: ["pipe", "pipe", "pipe"], env: {}, detached: false, ...(cwd === undefined ? {} : { cwd }) });
 
 /** projectd's handle on its dialer process. */
 export class DialerClient {
@@ -312,6 +313,7 @@ export class DialerClient {
     if (dialerCmd === undefined || !path.isAbsolute(dialerCmd)) throw new Error(`dialer command must be an absolute path: ${JSON.stringify(dialerCmd ?? "")}`);
     const { profile } = options.confine;
     if (profile.helper !== "dialer" || profile.net !== "host") throw new Error("the dialer runs only under the dialer profile (dialerProfile)");
+    const onMac = "sandboxExec" in options.confine;
     const [cmd, ...args] =
       "sandboxExec" in options.confine
         ? seatbeltArgv({
@@ -320,7 +322,7 @@ export class DialerClient {
             command: options.command,
           })
         : confineArgv({ rfconfine: options.confine.rfconfine, parentPid: options.confine.parentPid ?? process.pid, profile, command: options.command });
-    const child = (options.spawn ?? defaultSpawn)(cmd as string, args);
+    const child = (options.spawn ?? defaultSpawn)(cmd as string, args, onMac ? DIALER_SEATBELT_CWD : undefined);
     const client = new DialerClient(child, options.socketPath);
     const ready = new Promise<DialerReply>((resolve, reject) => client.#queue.push({ resolve, reject }));
     child.once("exit", (code, signal) => {
