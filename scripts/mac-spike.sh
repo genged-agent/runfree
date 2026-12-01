@@ -634,10 +634,15 @@ vm_suite() {
   gunzip "${B}/runfree.gz"
   chmod 0755 "${B}/runfree"
   # Ad hoc, with Runfree's identifier, as a local build is signed (no keychain, no network).
-  if "${repo}/scripts/macos-code-signing.sh" sign-local "${B}/runfree" > "${W}/sign.log" 2>&1; then
-    note PASS M1-vm "runfree (darwin-arm64, release settings) signed ad hoc: $("${B}/runfree" --version 2>&1 | head -n 1)"
-  else
+  local runfree_version
+  if ! "${repo}/scripts/macos-code-signing.sh" sign-local "${B}/runfree" > "${W}/sign.log" 2>&1; then
     note FAIL M1-vm "signing the runfree binary failed: $(tail -n 3 "${W}/sign.log" | tr '\n' ' ')"
+    print_summary
+    exit 1
+  elif runfree_version="$("${B}/runfree" version 2>&1)"; then
+    note PASS M1-vm "runfree (darwin-arm64, release settings) signed ad hoc, starts: $(printf '%s' "${runfree_version}" | head -n 1)"
+  else
+    note FAIL M1-vm "the signed runfree binary does not start: $(printf '%s' "${runfree_version}" | head -n 3 | tr '\n' ' ')"
     print_summary
     exit 1
   fi
