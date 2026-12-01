@@ -220,6 +220,9 @@ fn writer<W: Write>(m: Arc<Mux>, rx: mpsc::Receiver<(u64, Vec<u8>)>, mut w: W) {
     }
 }
 
+/// Empty reads in a row (20 ms apart after the first) that mean the host left the port.
+const HOST_GONE_EMPTY_READS: u32 = 3;
+
 enum Mode {
     Scan(Vec<u8>),
     Synced(Decoder),
@@ -228,9 +231,25 @@ enum Mode {
 fn reader<R: Read>(m: Arc<Mux>, mut r: R) {
     let mut mode = Mode::Scan(Vec::new());
     let mut buf = vec![0u8; MAX_PAYLOAD + wire::HEADER_BYTES];
+    let mut empty = 0u32;
     loop {
         let n = match r.read(&mut buf) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Ok(0) | Err(_) => {
+                // One empty read is not "no host". Under QEMU a port with no
+                // client reads empty every time, at once. Under
+                // Virtualization.framework a port also reads empty once in
+                // the middle of a stream (seen after a delivery of whole
+                // 4096-byte pages), and the next read has the rest of the
+                // frame: dropping the link there loses the frame and leaves
+                // both sides waiting, since that host sends no new sync.
+                empty += 1;
+                if empty < HOST_GONE_EMPTY_READS {
+                    if empty > 1 {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    continue;
+                }
                 // No host on the chardev: every stream ends; the host's sync starts the link again.
                 if matches!(mode, Mode::Synced(_)) {
                     m.drop_all();
@@ -242,6 +261,7 @@ fn reader<R: Read>(m: Arc<Mux>, mut r: R) {
             }
             Ok(n) => n,
         };
+        empty = 0;
         let mut chunk = buf[..n].to_vec();
         loop {
             match &mut mode {

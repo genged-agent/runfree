@@ -12,7 +12,7 @@ use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -862,15 +862,20 @@ fn host_resync_resets_live_streams_and_new_streams_work() {
     assert_eq!(host.collect(id), (b"y".to_vec(), "fin"));
 }
 
-/// Returns EOF once when asked, as a virtio-serial port does with no host attached.
+/// Reads empty as many times as asked: a virtio-serial port with no host
+/// attached reads empty every time; a Virtualization.framework port reads
+/// empty once in the middle of a stream.
 struct Flaky {
     s: UnixStream,
-    eof: Arc<AtomicBool>,
+    eof: Arc<AtomicU32>,
 }
 
 impl Read for Flaky {
     fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
-        if self.eof.swap(false, Ordering::SeqCst) {
+        // Only this reader lowers the count; the test only raises it from zero.
+        let left = self.eof.load(Ordering::SeqCst);
+        if left > 0 {
+            self.eof.store(left - 1, Ordering::SeqCst);
             return Ok(0);
         }
         self.s.read(b)
@@ -882,7 +887,13 @@ fn host_gone_resets_streams_then_a_new_sync_works() {
     let (h, rx) = reset_watch();
     let (hs, guest) = UnixStream::pair().unwrap();
     hs.set_read_timeout(Some(T)).unwrap();
-    let eof = Arc::new(AtomicBool::new(false));
+    let eof = Arc::new(AtomicU32::new(0));
+#[test]
+fn one_empty_read_in_the_middle_of_a_frame_keeps_the_frame_and_the_streams() {
+    let (h, rx) = reset_watch();
+    let (hs, guest) = UnixStream::pair().unwrap();
+    hs.set_read_timeout(Some(T)).unwrap();
+    let eof = Arc::new(AtomicU32::new(0));
     let rd = Flaky {
         s: guest.try_clone().unwrap(),
         eof: eof.clone(),
@@ -908,8 +919,51 @@ fn host_gone_resets_streams_then_a_new_sync_works() {
     let id = host.open(7000);
     host.data(id, b"x");
     assert_eq!(host.recv_skip_credit(), Frame::Data { id, data: b"x".to_vec() });
-    eof.store(true, Ordering::SeqCst);
-    host.s.write_all(&[0]).unwrap(); // wakes the blocked read; the next read sees EOF
+    // A DATA frame in two deliveries, with one and then two empty reads between them.
+    for (empties, text) in [(1u32, &b"hello, guest"[..]), (2, &b"and once more"[..])] {
+        let bytes = wire::encode(&Frame::Data { id, data: text.to_vec() });
+        let (a, b) = bytes.split_at(bytes.len() / 2);
+        // The reader is blocked in read: it sees the count on its next call, after the first half.
+        eof.store(empties, Ordering::SeqCst);
+        host.s.write_all(a).unwrap();
+        while eof.load(Ordering::SeqCst) != 0 {
+            thread::sleep(Duration::from_millis(5));
+        }
+        host.s.write_all(b).unwrap();
+        assert_eq!(host.recv_skip_credit(), Frame::Data { id, data: text.to_vec() });
+    }
+    assert!(rx.recv_timeout(Duration::from_millis(200)).is_err(), "no stream was reset");
+    assert_eq!(m.live_streams(), 1);
+}
+
+    let rd = Flaky {
+        s: guest.try_clone().unwrap(),
+        eof: eof.clone(),
+    };
+    let m = Mux::start(
+        rd,
+        guest,
+        Config {
+            vm: Vm::Agent,
+            port: Port::Ctl,
+            limits: DEFAULT_LIMITS,
+        },
+        h,
+    );
+    let mut host = Host {
+        s: hs,
+        d: Decoder::new(),
+        q: Default::default(),
+        next_id: 2,
+    };
+    host.expect_sync_request();
+    host.sync(5);
+    let id = host.open(7000);
+    host.data(id, b"x");
+    assert_eq!(host.recv_skip_credit(), Frame::Data { id, data: b"x".to_vec() });
+    // Empty every time, as with no host: three in a row is "host gone".
+    eof.store(3, Ordering::SeqCst);
+    host.s.write_all(&[0]).unwrap(); // wakes the blocked read; the next reads are empty
     assert_eq!(rx.recv_timeout(T).unwrap(), "reset");
     assert_eq!(m.live_streams(), 0);
     host.sync(6);
