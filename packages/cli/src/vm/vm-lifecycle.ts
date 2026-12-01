@@ -948,7 +948,11 @@ export const DEFAULT_PROCESS_TABLE_RUNNER: ProcessTableRunner = (command, args) 
     env: { LC_ALL: "C" },
     stdio: ["ignore", "pipe", "pipe"],
     timeout: 10_000,
-    maxBuffer: 32 * 1024 * 1024,
+    // `lsof -p` prints every open file of a Virtualization.framework VM process, also another app's:
+    // Docker Desktop's VM with a large project shared had 185,000 files open (34 MiB of output; Mac
+    // run at a55563e), over the earlier 32 MiB, which made every scan fail closed. Past this limit
+    // the scan still fails closed.
+    maxBuffer: 256 * 1024 * 1024,
   });
   return {
     status: r.error || r.signal ? null : r.status,
