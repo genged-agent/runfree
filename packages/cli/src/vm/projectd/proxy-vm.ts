@@ -68,7 +68,7 @@ import { HostMux, type HostMuxOptions } from "../mux.ts";
 import { proveEmptyNetns } from "../netns-proof.ts";
 import { VM_PARTS_MANIFEST } from "../parts-manifest.generated.ts";
 import { CURRENT_VM_HOST, type VmHost } from "../host-support.ts";
-import { sendGuestTime } from "../guest-time.ts";
+import { keepGuestTime, sendGuestTime } from "../guest-time.ts";
 import { type VmLauncherKind, vmLauncherKind } from "../launcher.ts";
 import { DEFAULT_QEMU_START_DEPS, MUX_PORT_DEVICE_IDS, muxSocketPath, PROXY_VM_KERNEL_ARG, qmpSocketPath, startQemu } from "../qemu.ts";
 import { QmpEventClient, type QmpEvents } from "../qmp.ts";
@@ -177,6 +177,7 @@ type Boot = {
   ctl?: ProxyMux;
   net?: ProxyMux;
   qmp?: Readonly<{ close(): void }>;
+  clock?: Readonly<{ stop(): void }>;
   control?: ProxyControlClient;
   bootId?: string;
   build?: string;
@@ -440,6 +441,8 @@ export class ProxyVm {
     // the CA, the minted certificates and every upstream check below need the real time.
     const ctl = boot.ctl;
     await this.#race(boot, "the proxy VM's clock", this.#deadlines.muxMs, sendGuestTime(() => ctl.open(MUX_SERVICES.time)));
+    // And again later: a guest paused while the Mac slept wakes with the old time.
+    boot.clock = keepGuestTime(() => ctl.open(MUX_SERVICES.time), { log: (line) => o.log(`proxy VM: ${line}`) });
     // Control: who is there.
     const control = new ProxyControlClient(() => ctl.open(MUX_SERVICES.control));
     const hello = await this.#race(boot, "the proxy VM's hello", this.#deadlines.muxMs, control.hello());
@@ -544,6 +547,7 @@ export class ProxyVm {
 
   async #teardown(boot: Boot): Promise<void> {
     boot.tearingDown = true;
+    boot.clock?.stop();
     boot.qmp?.close();
     boot.ctl?.close();
     boot.net?.close();

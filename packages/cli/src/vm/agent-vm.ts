@@ -96,7 +96,7 @@ import { proveEmptyNetns } from "./netns-proof.ts";
 import { QmpEventClient, type QmpEvents } from "./qmp.ts";
 import { MUX_SERVICES } from "@runfree/runtime-contracts/vm-mux-frames";
 
-import { sendGuestTime } from "./guest-time.ts";
+import { keepGuestTime, sendGuestTime } from "./guest-time.ts";
 import { confinedHelperPid } from "./helper-pid.ts";
 import { assertVmHostSupported, assertVzSpikeHost, CURRENT_VM_HOST, type VmHost } from "./host-support.ts";
 import { type VmLauncherKind, vmLauncherKind } from "./launcher.ts";
@@ -255,8 +255,10 @@ export function createAgentVmAttach(deps: AgentVmAttachDeps): AgentVmAttach {
     const ctl = deps.mux({ path: muxSocketPath(dir, "rf.ctl"), vm: "agent", port: "rf.ctl", onOpen: (s) => s.destroy(), onViolation });
     const net = deps.mux({ path: muxSocketPath(dir, "rf.net"), vm: "agent", port: "rf.net", onOpen: (s) => launch.onNetOpen(s), onViolation });
     let qmp: Readonly<{ start(): void; close(): void }> | undefined;
+    let clock: Readonly<{ stop(): void }> | undefined;
     const close = (): void => {
       closed = true;
+      clock?.stop();
       qmp?.close();
       ctl.close();
       net.close();
@@ -275,6 +277,8 @@ export function createAgentVmAttach(deps: AgentVmAttachDeps): AgentVmAttach {
       });
       // The clock before any exec (guest-time.ts): a guest on Virtualization.framework boots at 1970.
       await sendGuestTime(() => ctl.open(MUX_SERVICES.time), { timeoutMs: deadlines.muxMs });
+      // And again later: a guest paused while the Mac slept wakes with the old time.
+      clock = keepGuestTime(() => ctl.open(MUX_SERVICES.time), { log: (line) => deps.log(`agent VM ${vm.folder.name}: ${line}`) });
       // No QMP on macOS (VM-MX-10; header): the agent's bridge is PID 1.
       if (vm.launcher !== "vz") qmp = deps.qmp(qmpSocketPath(dir), {
         onPortChange: (id, open) => {
