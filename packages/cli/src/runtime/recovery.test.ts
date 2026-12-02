@@ -377,7 +377,8 @@ describe("bounded offline recovery inventory", () => {
     } finally {
       clock.mockRestore();
     }
-  }, 30_000);
+    // 16k links take 7 s alone on APFS and over 30 s beside the whole unit suite.
+  }, 120_000);
 
   test("bounds a directory scan by wall-clock deadline, independent of the name budget", () => {
     // Tells the two F4 budgets apart: this flood is far too small to ever hit

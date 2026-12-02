@@ -119,7 +119,7 @@ describe("readCredentialSource", () => {
     const provider = script("hang", `sleep 30 & echo $! > '${pids}.child'; echo $$ > '${pids}.leader'; wait`);
     const lifetime = watchLifetime();
     const reading = readCredentialSource(commandRead(provider), lifetime);
-    expect(await waitFor(() => fs.existsSync(`${pids}.child`) && fs.existsSync(`${pids}.leader`))).toBe(true);
+    expect(await waitFor(() => pidWritten(`${pids}.child`) && pidWritten(`${pids}.leader`))).toBe(true);
     const started = Date.now();
     await lifetime.close();
     expect(await reading).toEqual({ kind: "cancelled" });
