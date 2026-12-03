@@ -68,6 +68,8 @@ import { ensureVmFolder, projectdPathsForVmDir } from "../../../packages/cli/src
 import { PROJECTD_SOCKET, PROXY_VM_FOLDER, sessionVmFolderName, VIRTIOFSD_FOLDER, VIRTIOFSD_SOCKET } from "../../../packages/cli/src/vm/sockets.ts";
 import { virtiofsdArgv } from "../../../packages/cli/src/vm/virtiofs.ts";
 
+import { shortTmpRoot } from "../../support/short-tmp.ts";
+
 export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 /**
  * Prefix of every fixture root; the leak check matches on it. It names this
@@ -125,8 +127,35 @@ export async function waitForAsync<T>(what: string, check: () => Promise<T | und
   }
 }
 
+// ------------------------------------------------------------ host processes
+//
+// Linux reads /proc; macOS has none, so the same four questions go to `ps`.
+// Everything above them (leak checks, the CLI fixture) is one code path.
+
+const HOST_HAS_PROC = process.platform === "linux";
+
+/** One `ps` column of one process, or of every process (`pid` undefined) as `pid value` lines. */
+function ps(column: string, pid?: number): string | undefined {
+  const args = pid === undefined ? ["-axww", "-o", "pid=", "-o", `${column}=`] : ["-ww", "-o", `${column}=`, "-p", String(pid)];
+  const r = childProcess.spawnSync("/bin/ps", args, { encoding: "utf8", env: { LC_ALL: "C" }, maxBuffer: 64 * 1024 * 1024 });
+  return r.status === 0 ? r.stdout : undefined;
+}
+
+function psTable(column: string): Array<readonly [number, string]> {
+  const rows: Array<readonly [number, string]> = [];
+  for (const line of (ps(column) ?? "").split("\n")) {
+    const m = /^\s*(\d+)\s+(.*)$/.exec(line);
+    if (m !== null) rows.push([Number(m[1]), m[2] as string]);
+  }
+  return rows;
+}
+
 export function processAlive(pid: number): boolean {
-  // A zombie still has /proc/<pid>; it is gone for our purposes.
+  // A zombie still has a process entry; it is gone for our purposes.
+  if (!HOST_HAS_PROC) {
+    const state = ps("stat", pid)?.trim();
+    return state !== undefined && state !== "" && !state.startsWith("Z");
+  }
   try {
     const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
     return stat.slice(stat.lastIndexOf(")") + 2, stat.lastIndexOf(")") + 3) !== "Z";
@@ -135,7 +164,12 @@ export function processAlive(pid: number): boolean {
   }
 }
 
+/** The arguments of `pid`. On macOS `ps` joins them with spaces, so an argument that holds a space comes back split. */
 export function cmdline(pid: number): string[] | undefined {
+  if (!HOST_HAS_PROC) {
+    const args = ps("args", pid)?.trim();
+    return args === undefined || args === "" ? undefined : args.split(/\s+/);
+  }
   try {
     return fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").slice(0, -1);
   } catch {
@@ -145,6 +179,7 @@ export function cmdline(pid: number): string[] | undefined {
 
 /** The pids of the direct children of `pid` (all threads). */
 export function childPids(pid: number): number[] {
+  if (!HOST_HAS_PROC) return psTable("ppid").filter(([, parent]) => Number(parent) === pid).map(([child]) => child);
   const out: number[] = [];
   let tasks: string[];
   try {
@@ -169,13 +204,18 @@ export function childPids(pid: number): number[] {
  * mentions the path does not match.
  */
 export function processesMentioning(prefix: string): number[] {
+  const names = (args: readonly string[]): boolean => args.some((a) => a.split(/[,=]/).some((token) => token.startsWith(prefix)));
   const found: number[] = [];
+  if (!HOST_HAS_PROC) {
+    // One `ps` for all: a zombie shows as `(name)` with no arguments, so it never matches.
+    for (const [pid, args] of psTable("args")) if (pid !== process.pid && names(args.split(/\s+/))) found.push(pid);
+    return found;
+  }
   for (const entry of fs.readdirSync("/proc")) {
     if (!/^[0-9]+$/.test(entry)) continue;
     const pid = Number(entry);
     if (pid === process.pid) continue;
-    const named = cmdline(pid)?.some((a) => a.split(/[,=]/).some((token) => token.startsWith(prefix))) === true;
-    if (named && processAlive(pid)) found.push(pid);
+    if (cmdline(pid) !== undefined && names(cmdline(pid) as string[]) && processAlive(pid)) found.push(pid);
   }
   return found;
 }
@@ -193,8 +233,24 @@ export function devPartsManifest(): VmPartsManifest {
   return VM_PARTS_MANIFEST;
 }
 
+/**
+ * The parts folder the compiled-in manifest names: `make vm-parts`'s on
+ * Linux; on macOS the folder `make test-runtime-vm-mac` was given
+ * (RUNFREE_VM_PARTS_DIR: the darwin-arm64 parts with rf-vz added).
+ */
 export function devPartsDir(manifest: VmPartsManifest = devPartsManifest()): string {
+  if (process.platform === "darwin") {
+    const dir = process.env.RUNFREE_VM_PARTS_DIR;
+    if (dir === undefined || dir === "") throw new Error("set RUNFREE_VM_PARTS_DIR to the darwin-arm64 parts folder (make test-runtime-vm-mac)");
+    if (path.basename(path.resolve(dir)) !== manifest.version) throw new Error(`RUNFREE_VM_PARTS_DIR (${dir}) is not the version ${manifest.version} folder the compiled-in parts manifest names`);
+    return path.resolve(dir);
+  }
   return path.join(REPO_ROOT, "dist/vm-parts/libexec/runfree", manifest.version);
+}
+
+/** Where fixture roots are made: the temp folder, or a short one when it is too long for the VM socket paths (macOS). */
+export function fixtureTmpRoot(): string {
+  return shortTmpRoot();
 }
 
 /** A fresh install prefix (`<prefix>/bin/runfree`, `<prefix>/libexec/runfree/<ver>/`) holding a copy of the dev parts. */
@@ -436,7 +492,7 @@ export class VmFixture {
   }
 
   static create(): VmFixture {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), VM_FIXTURE_PREFIX));
+    const root = fs.mkdtempSync(path.join(fixtureTmpRoot(), VM_FIXTURE_PREFIX));
     try {
       return new VmFixture(root);
     } catch (error) {
@@ -772,8 +828,9 @@ export function assertNoLeaks(root: string): void {
 /** Any fixture root or helper left by this run (the suite-wide check; other runs have other prefixes). */
 export function leftoverFixtureState(): string[] {
   const left: string[] = [];
-  for (const entry of fs.readdirSync(os.tmpdir())) if (entry.startsWith(VM_FIXTURE_PREFIX)) left.push(path.join(os.tmpdir(), entry));
-  for (const pid of processesMentioning(path.join(os.tmpdir(), VM_FIXTURE_PREFIX))) left.push(`pid ${pid}: ${(cmdline(pid) ?? []).slice(0, 2).join(" ")}`);
+  const base = fixtureTmpRoot();
+  for (const entry of fs.readdirSync(base)) if (entry.startsWith(VM_FIXTURE_PREFIX)) left.push(path.join(base, entry));
+  for (const pid of processesMentioning(path.join(base, VM_FIXTURE_PREFIX))) left.push(`pid ${pid}: ${(cmdline(pid) ?? []).slice(0, 2).join(" ")}`);
   return left;
 }
 

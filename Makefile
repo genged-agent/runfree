@@ -409,25 +409,34 @@ test-runtime-vm: vm-parts
 	pnpm exec vitest run --project runtime-vm
 
 # The macOS half of the VM live suite (plan phase M, M1): on an Apple Silicon
-# Mac the runtime-vm project runs tests/runtime/vm/mac/*.vm-mac.test.ts
-# (vitest.config.ts); tests/runtime/vm/mac/coverage.ts names why each Linux
-# file waits. Nothing is built here: it takes
+# Mac the runtime-vm project runs tests/runtime/vm/mac/*.vm-mac.test.ts and
+# the CLI-level files both hosts share, tests/runtime/vm/cli-*.vm.test.ts
+# (vitest.config.ts); tests/runtime/vm/mac/coverage.ts names why each other
+# Linux file waits. It takes
 #   RUNFREE_VM_PARTS_DIR   a complete darwin-arm64 parts folder
 #                          (<dir>/libexec/runfree/<version>): `make
-#                          vm-parts-darwin-arm64` on Linux, then
+#                          vm-parts-darwin-arm64`, then
 #                          `pnpm exec tsx scripts/vm-parts-darwin-host.ts
 #                          add-helpers <dir> <version>` on the Mac
+#   RUNFREE_VM_PROXY_BUILD that parts build's proxy label
+#                          (dist/vm-parts-darwin-arm64/proxy-build)
 #   RUNFREE_VM_TEST_IMAGE  `make vm-test-image-darwin-arm64` on Linux
-#   RUNFREE_VM_MAC_RUNFREE the runfree binary for darwin-arm64 (the dialer
-#                          tests run `runfree runtime dialer`); scripts/mac-spike.sh
-#                          bundle cross-compiles it, vm-suite signs it ad hoc
-# and sets the macOS VM launcher's developer gate (RUNFREE_VZ_SPIKE=1).
+#   RUNFREE_VM_MAC_RUNFREE optional: another darwin-arm64 runfree binary for
+#                          the dialer tests (`runfree runtime dialer`);
+#                          default dist/runfree
+# As test-runtime-vm does on Linux, it writes the parts manifest of that
+# folder and builds dist/runfree with it (the CLI-level files run that
+# binary; they also need Docker for the project image); `make vm-parts-clean`
+# puts back the committed manifest. It sets the macOS VM launcher's developer
+# gate (RUNFREE_VZ_SPIKE=1). VM_FILE=<file> runs one file.
 test-runtime-vm-mac:
 	@[ "$$(uname -s)/$$(uname -m)" = Darwin/arm64 ] || { echo "test-runtime-vm-mac runs on an Apple Silicon Mac; on Linux run make test-runtime-vm" >&2; exit 2; }
 	@[ -d "$${RUNFREE_VM_PARTS_DIR:-}" ] || { echo "set RUNFREE_VM_PARTS_DIR to a complete darwin-arm64 parts folder (<dir>/libexec/runfree/<version>)" >&2; exit 2; }
+	@[ -n "$${RUNFREE_VM_PROXY_BUILD:-}" ] || { echo "set RUNFREE_VM_PROXY_BUILD to the parts build's proxy label (the content of dist/vm-parts-darwin-arm64/proxy-build)" >&2; exit 2; }
 	@[ -f "$${RUNFREE_VM_TEST_IMAGE:-}" ] || { echo "set RUNFREE_VM_TEST_IMAGE to the image make vm-test-image-darwin-arm64 made" >&2; exit 2; }
-	@[ -x "$${RUNFREE_VM_MAC_RUNFREE:-}" ] || { echo "set RUNFREE_VM_MAC_RUNFREE to a darwin-arm64 runfree binary (scripts/mac-spike.sh bundle builds one)" >&2; exit 2; }
-	RUNFREE_VZ_SPIKE=1 pnpm exec vitest run --project runtime-vm
+	pnpm exec tsx scripts/vm-parts-manifest.ts module "$${RUNFREE_VM_PARTS_DIR}" "$$(basename "$${RUNFREE_VM_PARTS_DIR}")" darwin-arm64 --proxy-build "$${RUNFREE_VM_PROXY_BUILD}"
+	pnpm run build:bin
+	RUNFREE_VZ_SPIKE=1 RUNFREE_VM_MAC_RUNFREE="$${RUNFREE_VM_MAC_RUNFREE:-$(CURDIR)/dist/runfree}" pnpm exec vitest run --project runtime-vm $(VM_FILE)
 
 # The agent test image of the macOS VM suite (Linux; mkfs.ext4): the Linux
 # suite's image without its x86-64 test tools. Test-only, never a part.

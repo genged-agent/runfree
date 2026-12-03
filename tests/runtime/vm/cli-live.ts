@@ -33,7 +33,7 @@ import path from "node:path";
 import { projectHash } from "../../../packages/cli/src/project-identity.ts";
 import { projectCaPaths } from "../../../packages/cli/src/vm/projectd/proxy-authority.ts";
 import { type ProjectdPaths, projectdPaths } from "../../../packages/cli/src/vm/projectd/state.ts";
-import { cmdline, childPids, devPartsDir, devPartsManifest, processAlive, processesMentioning, REPO_ROOT, VM_FIXTURE_PREFIX, waitFor } from "./fixture.ts";
+import { cmdline, childPids, devPartsDir, devPartsManifest, fixtureTmpRoot, processAlive, processesMentioning, REPO_ROOT, VM_FIXTURE_PREFIX, waitFor } from "./fixture.ts";
 
 /** `pnpm run build:bin` output; `make test-runtime-vm` builds it after `make vm-parts`. */
 export const CLI_BINARY = path.join(REPO_ROOT, "dist/runfree");
@@ -140,10 +140,10 @@ function builtCli(): string {
   try {
     built = fs.statSync(CLI_BINARY);
   } catch {
-    throw new Error(`no ${CLI_BINARY}: run \`make test-runtime-vm\` (it runs \`make vm-parts\`, then \`pnpm run build:bin\`)`);
+    throw new Error(`no ${CLI_BINARY}: run \`${SUITE_TARGET}\` (it writes the parts manifest, then runs \`pnpm run build:bin\`)`);
   }
   if (built.mtimeMs < fs.statSync(PARTS_MODULE).mtimeMs) {
-    throw new Error(`${CLI_BINARY} is older than the parts manifest it must carry: run \`pnpm run build:bin\` after \`make vm-parts\` (or \`make test-runtime-vm\`)`);
+    throw new Error(`${CLI_BINARY} is older than the parts manifest it must carry: run \`${SUITE_TARGET}\``);
   }
   return CLI_BINARY;
 }
@@ -191,6 +191,8 @@ export function buildOtherCli(work: string, version: string): string {
   const out = path.join(work, "runfree-other");
   const built = childProcess.spawnSync(path.join(REPO_ROOT, "bunw"), ["build", path.join(cli, "src/cli.ts"), "--compile", "--outfile", out], { cwd: work, encoding: "utf8" });
   if (built.status !== 0) throw new Error(`the other build did not compile: ${built.stderr}`);
+  // As scripts/build-bin.ts: macOS kills an unsigned arm64 binary.
+  if (process.platform === "darwin") childProcess.execFileSync(path.join(REPO_ROOT, "scripts/macos-code-signing.sh"), ["sign-local", out], { stdio: "ignore" });
   fs.rmSync(src, { recursive: true, force: true });
   return out;
 }
@@ -199,9 +201,25 @@ function git(cwd: string, args: readonly string[]): void {
   childProcess.execFileSync("git", ["-c", "user.name=Runfree VM Test", "-c", "user.email=vm-test@runfree.invalid", ...args], { cwd, stdio: "ignore" });
 }
 
+/** What only one host needs in the CLI's environment: on macOS the VM launcher's developer gate (host-support.ts). */
+const HOST_ENV: NodeJS.ProcessEnv = process.platform === "darwin" ? { RUNFREE_VZ_SPIKE: "1" } : {};
+/** The build targets that make `dist/runfree` and its parts on this host, for the refusals below. */
+const SUITE_TARGET = process.platform === "darwin" ? "make test-runtime-vm-mac" : "make test-runtime-vm";
+
+/**
+ * The command that runs `argv` under a pseudo-terminal and passes its exit
+ * code on. Linux: util-linux `script`, which takes one shell command. macOS:
+ * BSD `script` refuses an stdin that is not a terminal (the tests' is a
+ * pipe), so pty-run.py does the same job with the system Python.
+ */
+function ptyCommand(argv: readonly string[]): readonly [string, string[]] {
+  if (process.platform === "darwin") return ["/usr/bin/python3", ["-I", path.join(REPO_ROOT, "tests/runtime/vm/pty-run.py"), ...argv]];
+  return ["script", ["-qfec", argv.map((a) => `'${a.replace(/'/g, "'\\''")}'`).join(" "), "/dev/null"]];
+}
+
 const APPROVE_LINE = /^runfree control approve ([a-z-]+) --subject-digest (sha256:[0-9a-f]{64})$/;
 
-/** An interactive session under a pseudo-terminal (`script`), and the `runfree` process inside it. */
+/** An interactive session under a pseudo-terminal (`ptyCommand`), and the `runfree` process inside it. */
 export type PtySession = Readonly<{
   child: ChildProcess;
   /** The `runfree` process (signal target). */
@@ -209,7 +227,7 @@ export type PtySession = Readonly<{
   /** The stand-in's conversation id (its probe folder), once held. */
   conversation: string;
   output(): string;
-  /** The CLI's exit code (script -e passes it on). */
+  /** The CLI's exit code (the pseudo-terminal command passes it on). */
   exited: Promise<number>;
   write(text: string): void;
 }>;
@@ -245,6 +263,7 @@ export class CliProject {
       XDG_STATE_HOME: path.join(root, "x/state"),
       XDG_CACHE_HOME: path.join(root, "x/cache"),
       RUNFREE_BACKEND: backend,
+      ...HOST_ENV,
     };
     this.hash = projectHash(this.projectRoot);
     this.paths = projectdPaths(this.hash, this.env);
@@ -261,7 +280,7 @@ export class CliProject {
    * commands on today's Docker backend (spec O3).
    */
   static create(o: Readonly<{ binary?: string; backend?: "vm" | "docker"; standIn?: boolean; services?: readonly string[] }> = {}): CliProject {
-    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), VM_FIXTURE_PREFIX)));
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(fixtureTmpRoot(), VM_FIXTURE_PREFIX)));
     const project = new CliProject(root, installCli(path.join(root, "prefix"), o.binary ?? builtCli()), o.backend ?? "vm");
     try {
       project.#provision(o.standIn !== false, o.services ?? ["agent-claude"]);
@@ -369,8 +388,7 @@ export class CliProject {
     if (o.hold === true) fs.writeFileSync(hold, "");
     else fs.rmSync(hold, { force: true });
     const before = this.heldConversations().length;
-    const quoted = [this.bin, ...args].map((a) => `'${a.replace(/'/g, "'\\''")}'`).join(" ");
-    const child = childProcess.spawn("script", ["-qfec", quoted, "/dev/null"], { cwd: this.projectRoot, env: this.env, stdio: ["pipe", "pipe", "pipe"] });
+    const child = childProcess.spawn(...ptyCommand([this.bin, ...args]), { cwd: this.projectRoot, env: this.env, stdio: ["pipe", "pipe", "pipe"] });
     this.#sessions.add(child);
     let out = "";
     child.stdout?.on("data", (d: Buffer) => (out += d.toString("utf8")));

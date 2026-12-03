@@ -3,8 +3,9 @@
 //
 // On a Mac the runtime-vm project runs tests/runtime/vm/mac/*.vm-mac.test.ts
 // instead of tests/runtime/vm/*.vm.test.ts (vitest.config.ts). Every Linux
-// file is named here: PORTED_ON_MAC names the Mac file that runs its
-// assertions through rf-vz; every other file has the reason it does not run
+// file is named here: SAME_FILE_ON_MAC names the files the Mac runs as they
+// are (one file for both hosts); PORTED_ON_MAC names the Mac file that runs a
+// file's assertions through rf-vz; every other file has the reason it does not run
 // on a Mac (a Linux-only proof, or the M1 piece it waits for).
 // skipped-on-mac.vm-mac.test.ts prints each one that is not ported as a
 // skipped test, and coverage.test.ts (in `pnpm test`) fails when a Linux file
@@ -34,9 +35,21 @@ export const PORTED_ON_MAC: Readonly<Record<string, string>> = Object.freeze({
   "tests/runtime/vm/sessions.vm.test.ts": "tests/runtime/vm/mac/sessions.vm-mac.test.ts",
 });
 
+/**
+ * Linux VM live files the Mac runs unchanged (vitest.config.ts `vmBothHostsTests`): the
+ * CLI-level files, whose every step is a `runfree` command; cli-live.ts and
+ * fixture.ts hold the few host differences (process lookup, the terminal, the parts folder).
+ */
+export const SAME_FILE_ON_MAC: readonly string[] = Object.freeze([
+  "tests/runtime/vm/cli-approvals.vm.test.ts",
+  "tests/runtime/vm/cli-commands.vm.test.ts",
+  "tests/runtime/vm/cli-host-service.vm.test.ts",
+  "tests/runtime/vm/cli-upgrade.vm.test.ts",
+]);
+
 const LIVE_PROJECT_MAC = "through MacLiveProject (mac-live-project.ts: the darwin-arm64 parts, the proxy VM through rf-vz, the dialer harness under its Seatbelt profile, D41)";
 const CLI_LIVE =
-  "runs the compiled CLI (dist/runfree with its compiled-in parts manifest, cli-live.ts) with RUNFREE_BACKEND=vm; on macOS that needs a darwin-arm64 runfree built on the Mac against the darwin parts manifest (vm-parts-manifest.ts module ... darwin-arm64, then pnpm run build:bin), and it reaches the internet through the dialer; owed (M1)";
+  "the same file runs on macOS (SAME_FILE_ON_MAC): the compiled CLI (dist/runfree, built by make test-runtime-vm-mac against the darwin parts manifest) with RUNFREE_BACKEND=vm and the launcher's developer gate";
 const X86_TOOLS = "the darwin test image (make vm-test-image-darwin-arm64) carries none of the x86-64 cargo test tools (guest_mux_open, guest_bridge_kill, probe); an aarch64 build of them is owed (M1)";
 
 /** Linux VM live file → why it does not run on a Mac (or which Mac file covers it). */

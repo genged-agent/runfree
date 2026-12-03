@@ -125,8 +125,10 @@ describe("lifecycle and policy, no session live", () => {
     expect(processAlive(pid as number)).toBe(true);
     expect(project.ok(["resources"]).output).toMatch(/VM processes: [1-9]\d*, [\d.]+ MiB resident/);
     const doctor = project.ok(["doctor"]);
-    expect(doctor.output).toMatch(/ok +kvm:/);
+    // Every host check passes, whichever this host's are (host-support.ts).
+    expect(doctor.output).toMatch(/ok +host:/);
     expect(doctor.output).toMatch(/ok +parts:/);
+    expect(doctor.output).not.toMatch(/FAIL/);
 
     project.ok(["up"]);
     expect([project.daemonPid(), project.proxyBoot()]).toEqual([pid, boot]);
