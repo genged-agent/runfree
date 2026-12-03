@@ -4,6 +4,9 @@ import { assertVmBackendHost, type VmPrerequisiteDeps, vmHostPrerequisites, vmPr
 
 const O = { qemuBinary: "/usr/bin/qemu-system-x86_64", accelEnv: "RUNFREE_VM_ACCEL", kvmDevice: "/dev/kvm" };
 
+const MAC = { platform: "darwin" as NodeJS.Platform, arch: "arm64" };
+const MAC_ENV = { PATH: "/usr/local/bin:/usr/bin", RUNFREE_VZ_SPIKE: "1" };
+
 function deps(over: Partial<VmPrerequisiteDeps> = {}): VmPrerequisiteDeps & { looked: string[] } {
   const looked: string[] = [];
   return {
@@ -16,6 +19,7 @@ function deps(over: Partial<VmPrerequisiteDeps> = {}): VmPrerequisiteDeps & { lo
       return `/usr/bin/${name}`;
     },
     canOpenKvm: () => true,
+    devSwitches: true,
     locateParts: () => "/opt/runfree/libexec/runfree/0.1.0",
     ...over,
   };
@@ -30,16 +34,27 @@ describe("VM host prerequisites for runfree doctor (VM-AST-1)", () => {
   });
 
   test.each([
-    ["host", { host: { platform: "darwin" as NodeJS.Platform, arch: "arm64" } }, /Linux x86_64 only/],
+    ["host", { host: { platform: "win32" as NodeJS.Platform, arch: "x64" } }, /win32 x64: the VM backend runs on Linux x86_64 only/],
+    ["host", { host: MAC }, /set RUNFREE_VZ_SPIKE=1 in a developer build/],
+    ["host", { host: MAC, env: MAC_ENV, devSwitches: false }, /not part of this release build/],
+    ["sandbox-exec", { host: MAC, env: MAC_ENV, isExecutable: (): boolean => false }, /part of macOS and confines the dialer/],
+    ["docker", { host: MAC, env: MAC_ENV, findOnPath: () => undefined }, /install Docker Desktop/],
     ["kvm", { canOpenKvm: () => false }, /kvm group/],
     ["kvm", { env: { PATH: "/usr/bin", RUNFREE_VM_ACCEL: "tcg" } }, /unset RUNFREE_VM_ACCEL/],
-    ["qemu", { isExecutable: () => false }, /qemu-system-x86 package/],
+    ["qemu", { isExecutable: (): boolean => false }, /qemu-system-x86 package/],
     ["mkfs.ext4", { findOnPath: (name: string) => (name === "mkfs.ext4" ? undefined : "/usr/bin/docker") }, /install e2fsprogs/],
     ["docker", { findOnPath: (name: string) => (name === "docker" ? undefined : "/usr/sbin/mkfs.ext4") }, /builds the project image only; install Docker Engine/],
     ["parts", { locateParts: () => { throw new Error("refusing to start a VM: no parts. Reinstall runfree"); } }, /Reinstall runfree/],
   ])("a missing %s fails with its hint", (name, over, hint) => {
     const check = vmHostPrerequisites(deps(over as Partial<VmPrerequisiteDeps>), O).find((c) => c.name === name && !c.ok);
     expect(check?.detail).toMatch(hint);
+  });
+
+  test("a ready Mac (developer build, the switch set) passes: the host gate, sandbox-exec for the dialer, docker and parts; no KVM, QEMU or mkfs.ext4 check", () => {
+    const d = deps({ host: MAC, env: MAC_ENV, devSwitches: true, canOpenKvm: () => false });
+    const checks = vmHostPrerequisites(d, O);
+    expect(checks.map((c) => [c.name, c.ok])).toEqual([["host", true], ["sandbox-exec", true], ["docker", true], ["parts", true]]);
+    expect(d.looked).toEqual(["docker@/usr/local/bin:/usr/bin"]);
   });
 
   test("renders one line per check, failures marked", () => {
