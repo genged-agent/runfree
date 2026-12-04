@@ -278,6 +278,7 @@ describe("parts Dockerfile (review S6)", () => {
       "vendor", "rust", "assemble", "parts",
       "rust-arm64", "proxy-tree-darwin-arm64", "proxy-check-darwin-arm64",
       "converter-tree-darwin-arm64", "converter-check-darwin-arm64", "assemble-darwin-arm64", "parts-darwin-arm64",
+      "test-tools-arm64", "test-image-build-darwin-arm64", "test-image-darwin-arm64",
     ]);
     const vendor = stages.find((s) => s.name === "vendor");
     expect(vendor?.runs).toEqual(["RUN cargo vendor --locked --versioned-dirs /vendor > /cargo-vendor.toml"]);
@@ -290,7 +291,12 @@ describe("parts Dockerfile (review S6)", () => {
     expect(dockerfile).toMatch(/cargo build --release --locked --offline --target x86_64-unknown-linux-musl /);
     expect(dockerfile).not.toMatch(/^# syntax=/m);
     expect(dockerfile).not.toMatch(/\b(apt-get|apt|apk add|curl|wget|ADD)\b\s/);
-    for (const s of stages) expect(["${RUNFREE_VM_RUST_IMAGE}", "${RUNFREE_VM_UBUNTU_IMAGE}", "scratch"]).toContain(s.from);
+    // A stage starts from a pinned image, from scratch, or from an earlier stage of this file (pinned through it).
+    const earlier: string[] = [];
+    for (const s of stages) {
+      expect(["${RUNFREE_VM_RUST_IMAGE}", "${RUNFREE_VM_UBUNTU_IMAGE}", "scratch", ...earlier], s.name).toContain(s.from);
+      earlier.push(s.name);
+    }
   });
 
   test("the agent initramfs starts the real bridge CLI, which finds its ports by name", () => {

@@ -45,8 +45,10 @@ const vmRuntimeTests = ["tests/runtime/vm/**/*.vm.test.ts"];
 // Its macOS half (plan phase M, M1; `make test-runtime-vm-mac`): on a Mac the
 // same project runs these files instead, against a darwin-arm64 parts folder;
 // tests/runtime/vm/mac/coverage.ts names why each Linux file is not one of them.
-// The CLI-level files are one set for both hosts (cli-live.ts holds the few host differences).
-const vmBothHostsTests = ["tests/runtime/vm/cli-*.vm.test.ts"];
+// One file for both hosts: the CLI-level files (cli-live.ts holds the few host differences)
+// and the files written against host-fixture.ts. tests/runtime/vm/mac/coverage.ts
+// SAME_FILE_ON_MAC names each one, and its test fails when the two lists differ.
+const vmBothHostsTests = ["tests/runtime/vm/cli-*.vm.test.ts", "tests/runtime/vm/mux.vm.test.ts"];
 const vmMacTests = ["tests/runtime/vm/mac/**/*.vm-mac.test.ts", ...vmBothHostsTests];
 // RUNFREE_TEST_VM_SUITE_HOST=darwin globs the Mac files on any host: the test
 // inventory (scripts/check-test-inventory.ts) checks both halves from Linux.

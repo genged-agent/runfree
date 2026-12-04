@@ -277,7 +277,7 @@ export function builderCreateArgv(inputs: VmPartInputs): string[] {
   return ["buildx", "create", "--name", vmPartsBuilderName(inputs), "--driver", "docker-container", "--driver-opt", `image=${inputs.buildkitImage}`, "--bootstrap"];
 }
 
-function ensureBuilder(inputs: VmPartInputs): void {
+export function ensureBuilder(inputs: VmPartInputs): void {
   const name = vmPartsBuilderName(inputs);
   if (childProcess.spawnSync("docker", ["buildx", "inspect", name], { stdio: "ignore" }).status === 0) return;
   const result = childProcess.spawnSync("docker", builderCreateArgv(inputs), { stdio: "inherit" });

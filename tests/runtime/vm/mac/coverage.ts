@@ -37,20 +37,22 @@ export const PORTED_ON_MAC: Readonly<Record<string, string>> = Object.freeze({
 
 /**
  * Linux VM live files the Mac runs unchanged (vitest.config.ts `vmBothHostsTests`): the
- * CLI-level files, whose every step is a `runfree` command; cli-live.ts and
- * fixture.ts hold the few host differences (process lookup, the terminal, the parts folder).
+ * CLI-level files, whose every step is a `runfree` command (cli-live.ts and fixture.ts
+ * hold the few host differences: process lookup, the terminal, the parts folder), and the
+ * files that boot VMs through host-fixture.ts (QEMU on Linux, rf-vz on macOS).
  */
 export const SAME_FILE_ON_MAC: readonly string[] = Object.freeze([
   "tests/runtime/vm/cli-approvals.vm.test.ts",
   "tests/runtime/vm/cli-commands.vm.test.ts",
   "tests/runtime/vm/cli-host-service.vm.test.ts",
   "tests/runtime/vm/cli-upgrade.vm.test.ts",
+  "tests/runtime/vm/mux.vm.test.ts",
 ]);
 
 const LIVE_PROJECT_MAC = "through MacLiveProject (mac-live-project.ts: the darwin-arm64 parts, the proxy VM through rf-vz, the dialer harness under its Seatbelt profile, D41)";
 const CLI_LIVE =
   "the same file runs on macOS (SAME_FILE_ON_MAC): the compiled CLI (dist/runfree, built by make test-runtime-vm-mac against the darwin parts manifest) with RUNFREE_BACKEND=vm and the launcher's developer gate";
-const X86_TOOLS = "the darwin test image (make vm-test-image-darwin-arm64) carries none of the x86-64 cargo test tools (guest_mux_open, guest_bridge_kill, probe); an aarch64 build of them is owed (M1)";
+const X86_TOOLS = "the darwin test image (make vm-test-image-darwin-arm64) carries guest_mux_open and guest_bridge_kill built for arm64 since 2026-12-03; this file's port to them is owed (M1)";
 
 /** Linux VM live file → why it does not run on a Mac (or which Mac file covers it). */
 export const LINUX_VM_FILES_ON_MAC: Readonly<Record<string, string>> = Object.freeze({
@@ -72,7 +74,7 @@ export const LINUX_VM_FILES_ON_MAC: Readonly<Record<string, string>> = Object.fr
   "tests/runtime/vm/ingress.vm.test.ts": `ported: ${PORTED_ON_MAC["tests/runtime/vm/ingress.vm.test.ts"]} (${LIVE_PROJECT_MAC}, real agent VMs through rf-vz on the darwin test image)`,
   "tests/runtime/vm/initrd.vm.test.ts": `ported: ${PORTED_ON_MAC["tests/runtime/vm/initrd.vm.test.ts"]} (the darwin-arm64 parts: Image, agent initramfs, rf-vz)`,
   "tests/runtime/vm/lifecycle.vm.test.ts": `ported: ${PORTED_ON_MAC["tests/runtime/vm/lifecycle.vm.test.ts"]} (${LIVE_PROJECT_MAC}; the helper scan is darwinProjectVmHelperPids, ps plus lsof on the framework's VM processes, and resident size ps rss; macOS reports no agent root-disk writes)`,
-  "tests/runtime/vm/mux.vm.test.ts": `opens guest mux streams with the guest_mux_open tool; ${X86_TOOLS}`,
+  "tests/runtime/vm/mux.vm.test.ts": "the same file runs on macOS (SAME_FILE_ON_MAC) through host-fixture.ts; the darwin test image carries the guest_mux_open tool built for arm64 (make vm-test-image-darwin-arm64)",
   "tests/runtime/vm/projectd.vm.test.ts":
     "starts projectd as its own process under rfconfine lock (Linux) and proves the /proc/locks holder; on macOS the lock helper is rf-vz lock, proved by the real-rf-vz tests in lock.test.ts and scripts/mac-spike.sh (M1-lock); a separate projectd process on the Mac needs the darwin runfree binary of the cli-* port",
   "tests/runtime/vm/proxy-image.vm.test.ts": `ported: ${PORTED_ON_MAC["tests/runtime/vm/proxy-image.vm.test.ts"]} (D2 against the parts build's proxy-build label instead of a Docker build on the Mac)`,

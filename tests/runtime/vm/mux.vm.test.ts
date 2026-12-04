@@ -6,6 +6,10 @@
 //
 // The relay here is the production `EgressRelay`; only its proxy side (the
 // proxy VM's rf.net mux, phase 2) is a recording stand-in.
+//
+// One file for both hosts (host-fixture.ts): the agent VM boots through
+// QEMU on Linux and through rf-vz on macOS; the bridge and the host mux are
+// the same code on both.
 
 import { Duplex } from "node:stream";
 
@@ -14,12 +18,13 @@ import { afterAll, describe, expect, test } from "vitest";
 
 import type { MuxStream } from "../../../packages/cli/src/vm/mux.ts";
 import { EgressRelay } from "../../../packages/cli/src/vm/projectd/relay.ts";
-import { leftoverFixtureState, VmFixture, waitFor } from "./fixture.ts";
+import { waitFor } from "./fixture.ts";
+import { createHostVmFixture, leftoverHostFixtureState } from "./host-fixture.ts";
 
-const fixture = VmFixture.create();
+const fixture = createHostVmFixture();
 afterAll(async () => {
   await fixture.dispose();
-  expect(leftoverFixtureState()).toEqual([]);
+  expect(leftoverHostFixtureState()).toEqual([]);
 });
 
 const ROOT = { uid: 0, gid: 0 } as const;

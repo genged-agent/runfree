@@ -441,3 +441,36 @@ RUN --network=none set -eu \
 
 FROM scratch AS parts-darwin-arm64
 COPY --from=assemble-darwin-arm64 /parts/ /
+
+# ------------------------------------------------- darwin-arm64 test image
+#
+# Test-only: the agent test image of the macOS VM suite (`make
+# vm-test-image-darwin-arm64`, scripts/vm-test-image.ts). Never a part, never
+# in a release archive; the `parts` and `parts-darwin-arm64` targets read
+# none of these stages. The image is the Linux suite's (tests/runtime/vm/
+# fixture.ts `agentImageTree`, copied into the context as test-image-tree/)
+# with the guest test tools built for arm64, made here because macOS ships no
+# mkfs.ext4. Files belong to uid 1000 (the agent), as when a uid-1000
+# developer makes the Linux image.
+
+FROM rust-arm64 AS test-tools-arm64
+RUN --network=none set -eu \
+ && T=aarch64-unknown-linux-musl \
+ && cargo build --release --locked --offline --target "${T}" -p vsockbridge --examples \
+ && mkdir -p /tools \
+ && for tool in guest_mux_open guest_bridge_kill; do \
+      out="target/${T}/release/examples/${tool}"; \
+      readelf -hW "${out}" | grep -q 'Machine: *AArch64'; \
+      install -m 0755 "${out}" "/tools/${tool}"; \
+    done
+
+FROM ${RUNFREE_VM_UBUNTU_IMAGE} AS test-image-build-darwin-arm64
+COPY test-image-tree/ /tree/
+COPY --from=test-tools-arm64 /tools/ /tree/rftest/
+RUN --network=none set -eu \
+ && chown -hR 1000:1000 /tree \
+ && mkdir /out \
+ && mkfs.ext4 -q -F -E root_owner=0:0 -d /tree /out/agent-test.ext4 64M
+
+FROM scratch AS test-image-darwin-arm64
+COPY --from=test-image-build-darwin-arm64 /out/ /

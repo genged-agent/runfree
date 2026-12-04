@@ -312,11 +312,23 @@ export type ImageOptions = Readonly<{ hostileInit?: boolean }>;
  * The agent image: an ext4 disk with the mount points init needs, a hostile
  * `/init` and `/sbin/init` (they print the marker if anything ever runs
  * them), and the static test tools under `/rftest`. Booted `snapshot=on`.
- * `tools: []` leaves the tools out: the macOS suite's image (`make
- * vm-test-image-darwin-arm64`), whose guest is arm64 and needs none.
  */
 export function makeAgentImage(file: string, work: string, size = "64M", tools: readonly string[] = [PROBE, GUEST_MUX_OPEN, GUEST_BRIDGE_KILL]): void {
   const tree = path.join(work, "image-tree");
+  agentImageTree(tree, tools);
+  fs.rmSync(file, { force: true });
+  const r = childProcess.spawnSync("mkfs.ext4", ["-q", "-F", "-E", "root_owner=0:0", "-d", tree, file, size], { encoding: "utf8" });
+  if (r.status !== 0) throw new Error(`mkfs.ext4 failed: ${r.stderr}`);
+  fs.rmSync(tree, { recursive: true, force: true });
+}
+
+/**
+ * The agent image's file tree, before it becomes an ext4 disk: the one
+ * content of both hosts' test images. The Linux suite formats it with the
+ * host's mkfs.ext4 (`makeAgentImage`); the macOS suite's image is formatted
+ * in the parts Dockerfile, which adds the arm64 tools (scripts/vm-test-image.ts).
+ */
+export function agentImageTree(tree: string, tools: readonly string[]): void {
   fs.rmSync(tree, { recursive: true, force: true });
   for (const d of ["run", "proc", "sys", "dev", "tmp", "sbin", "rftest", "mnt", "home/agent"]) fs.mkdirSync(path.join(tree, d), { recursive: true });
   fs.chmodSync(path.join(tree, "tmp"), 0o1777);
@@ -337,10 +349,6 @@ export function makeAgentImage(file: string, work: string, size = "64M", tools: 
     fs.copyFileSync(tool, path.join(tree, "rftest", path.basename(tool)));
     fs.chmodSync(path.join(tree, "rftest", path.basename(tool)), 0o755);
   }
-  fs.rmSync(file, { force: true });
-  const r = childProcess.spawnSync("mkfs.ext4", ["-q", "-F", "-E", "root_owner=0:0", "-d", tree, file, size], { encoding: "utf8" });
-  if (r.status !== 0) throw new Error(`mkfs.ext4 failed: ${r.stderr}`);
-  fs.rmSync(tree, { recursive: true, force: true });
 }
 
 // ------------------------------------------------------------ helpers

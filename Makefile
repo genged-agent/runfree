@@ -45,7 +45,7 @@ help:
 		'  make vm-parts-darwin-arm64-reproducible  vm-parts-darwin-arm64 twice (second --no-cache); fails unless byte-identical' \
 		'  make test-vm-arm64-guest  Boot the darwin-arm64 guest parts under qemu-system-aarch64 (TCG; guest-image evidence only, never macOS evidence)' \
 		'  make test-runtime-vm      VM live suite (tests/runtime/vm): runs vm-parts, then boots real agent VMs; needs KVM (no TCG yet)' \
-		'  make vm-test-image-darwin-arm64  Linux: the agent test image of the macOS VM suite into dist/vm-test-darwin-arm64' \
+		'  make vm-test-image-darwin-arm64  The agent test image of the macOS VM suite (with the arm64 guest test tools) into dist/vm-test-darwin-arm64; needs Docker' \
 		'  make test-runtime-vm-mac  macOS VM suite (tests/runtime/vm/mac) on an Apple Silicon Mac; needs RUNFREE_VM_PARTS_DIR, RUNFREE_VM_TEST_IMAGE and RUNFREE_VM_MAC_RUNFREE' \
 		'  make bench-vm             VM measurements (tests/runtime/vm/bench): the numbers behind the VM runtime limits (by hand; needs KVM and Docker; BENCH_FILE=<file>, BENCH_IDLE_EXIT=1)' \
 		'  make test-git             Git-dependent tests on every pinned Git (GIT=<version> one lane, GIT_TEST=<file> one file)' \
@@ -420,7 +420,7 @@ test-runtime-vm: vm-parts
 #                          add-helpers <dir> <version>` on the Mac
 #   RUNFREE_VM_PROXY_BUILD that parts build's proxy label
 #                          (dist/vm-parts-darwin-arm64/proxy-build)
-#   RUNFREE_VM_TEST_IMAGE  `make vm-test-image-darwin-arm64` on Linux
+#   RUNFREE_VM_TEST_IMAGE  `make vm-test-image-darwin-arm64`
 #   RUNFREE_VM_MAC_RUNFREE optional: another darwin-arm64 runfree binary for
 #                          the dialer tests (`runfree runtime dialer`);
 #                          default dist/runfree
@@ -438,8 +438,10 @@ test-runtime-vm-mac:
 	pnpm run build:bin
 	RUNFREE_VZ_SPIKE=1 RUNFREE_VM_MAC_RUNFREE="$${RUNFREE_VM_MAC_RUNFREE:-$(CURDIR)/dist/runfree}" pnpm exec vitest run --project runtime-vm $(VM_FILE)
 
-# The agent test image of the macOS VM suite (Linux; mkfs.ext4): the Linux
-# suite's image without its x86-64 test tools. Test-only, never a part.
+# The agent test image of the macOS VM suite, on either host: the Linux
+# suite's image with the guest test tools built for arm64, made in the parts
+# Dockerfile (macOS has no mkfs.ext4; scripts/vm-test-image.ts). Test-only,
+# never a part. Needs Docker.
 vm-test-image-darwin-arm64:
 	pnpm exec tsx scripts/vm-test-image.ts dist/vm-test-darwin-arm64/agent-test.ext4
 
